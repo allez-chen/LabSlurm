@@ -18,6 +18,9 @@ SlurmdSpoolDir=/var/spool/slurmd
 SlurmctldPidFile=/run/slurmctld/slurmctld.pid
 SlurmdPidFile=/run/slurm/slurmd.pid
 SchedulerType=sched/backfill
+# Rebuild the candidate queue after each start in either scheduling loop.
+SchedulerParameters=sched_max_job_start=1,bf_max_job_start=1,sched_interval=5,bf_interval=10
+PriorityCalcPeriod=5
 PriorityType=priority/multifactor
 PriorityWeightAge=1000
 PriorityWeightQOS=5000

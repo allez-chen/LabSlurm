@@ -552,6 +552,7 @@ def ensure_slurm_user(username):
                 "account",
                 acct,
                 "Parent=lab",
+                "GrpJobsAccrue=1",
                 "Fairshare=1",
                 f"QOS=normal,{q_user}",
                 f"DefaultQOS={q_user}",

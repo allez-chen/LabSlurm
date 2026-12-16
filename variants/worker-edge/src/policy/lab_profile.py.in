@@ -209,6 +209,8 @@ def merge(api, a, b):
 
     ops = [
         ('account', ['name=u_' + b], 'parent=u_' + a, 'parent=lab'),
+        # Inherit the parent's single age slot across linked logins.
+        ('account', ['name=u_' + b], 'GrpJobsAccrue=-1', 'GrpJobsAccrue=1'),
         ('account', ['name=u_' + b], 'fairshare=parent', 'fairshare=1'),
     ]
     for x in (a, b):
