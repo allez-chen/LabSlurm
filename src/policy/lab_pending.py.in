@@ -13,6 +13,7 @@ from functools import lru_cache
 import time
 
 import lab_plan as plan
+import lab_forecast as forecast
 from lab_wait_reason import RESOURCE_REASONS, normalize
 import lab_observations as obs
 import lab_drain
@@ -132,7 +133,7 @@ def _release(job, profiles, now):
     return deadline if deadline and deadline > now else None
 
 
-def card_inventory(now, live, devices, allocations, holds, disabled, profiles, unit):
+def card_inventory(now, live, devices, allocations, holds, disabled, profiles, unit, forecasts=None):
     """Estimate when each occupied share will return; never authorize dispatch."""
     retries = defaultdict(list)
     for grant in holds:
@@ -163,7 +164,9 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
                 continue
             if any(live.get(j, {}).get('node') != node for j in occupants):
                 continue
-            times = [_release(live[j], profiles, now) for j in occupants]
+            estimates = {j: (forecasts or {}).get(j, {}) for j in occupants}
+            ends = {j: estimates[j].get('eta') or _release(live[j], profiles, now) for j in occupants}
+            times = list(ends.values())
             if None in times:
                 continue
             capacity = plan.HARDWARE[node][0] // unit
@@ -172,10 +175,13 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
                 continue
             # Each occupied shard contributes its own release time. Falling
             # back to the last occupant is conservative for older snapshots.
-            ends = dict(zip(occupants, times))
+            demand = defaultdict(int)
             available = []
             for x in slot.get('user_jobs', []):
-                available.extend([ends[str(x['id'])]] * int(x.get('shards', 0)))
+                j = str(x['id'])
+                width = capacity if x.get('exclusive') else int(x.get('shards', 0))
+                demand[j] += width
+                available.extend([ends[j]] * width)
             if len(available) != used:
                 available = [max(times, default=now)] * used
             grants = retries[node, idx]
@@ -184,7 +190,14 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
             available.extend([now] * max(0, capacity - len(available)))
             # If a snapshot catches both a redeemed grant and its new job,
             # discard the earliest duplicated availability, never overbook.
-            cards[node, idx] = dict(
+            curves = None
+            if forecasts and sum(demand.values()) == used:
+                jobs = [(amount, estimates[j].get('prob') or
+                         [int(ends[j] <= now+h) for h in forecast.HORIZONS])
+                        for j, amount in demand.items()]
+                retry = [(g['until'], g.get('shards') or capacity) for g in grants]
+                curves = forecast.release_curve(capacity, jobs, retry, now)
+            cards[node, idx] = dict(curves=curves,
                 physical=int(gpu['index']), count=len(occupants), used=used, capacity=capacity,
                 ready=sorted(available)[-capacity:],
                 release=max(max(times, default=now), max(available)),
@@ -203,7 +216,8 @@ def whole_targets(jobs, now, live, devices, allocations, holds, disabled, profil
 def choose_whole(jobs, now, cards):
     choices = {}
     for (node, idx), c in cards.items():
-        score = (c['release'], c['count'], c['used'] / c['capacity'], c['physical'], idx)
+        score = (c['release'], -forecast.benefit(c, c['capacity']),
+                 c['count'], c['used'] / c['capacity'], c['physical'], idx)
         choices[node] = min(choices.get(node, score), score)
     result = {}
     for row in sorted(jobs, key=queue_order):
@@ -215,10 +229,12 @@ def choose_whole(jobs, now, cards):
         if not candidates:
             continue
         node = min(candidates, key=lambda n: (choices[n], n))
-        eta, _, _, physical, index = choices[node]
+        eta, _, _, _, physical, index = choices[node]
+        card = cards[node, index]
         result[node] = dict(id=row['id'], submitted=row['start'], index=index,
                             physical=physical, eta=eta, phase=2 if age >= 1800 else 1,
-                            retry_until=cards[node, index]['retry_until'])
+                            retry_until=card['retry_until'],
+                            probabilities=card['curves'][-1] if card.get('curves') else None)
     return result
 
 
@@ -253,10 +269,11 @@ def shard_targets(jobs, now, cards, whole, unit=4, fit=None):
                 continue
             eta = card['ready'][need - 1]
             mixed = (bool(card['modes'] - {mode}) or waiting_modes.get(key, mode) != mode)
-            # Prefer a fit now, then the earliest release. For equal fits,
+            # Prefer an immediate fit, then likely near-term releases. For ties,
             # pack reservations and leave the largest contiguous gaps intact.
             can_run = eta == now and ready(node, idx, width, mode)
-            score = (not can_run, eta, mixed, fence.get('index') == idx, not reserved[key],
+            score = (not can_run, eta, -forecast.benefit(card, need),
+                     mixed, fence.get('index') == idx, not reserved[key],
                      max(0, card['capacity'] - card['used'] - need), card['physical'], key)
             choices.append(score)
         if not choices:
@@ -268,7 +285,9 @@ def shard_targets(jobs, now, cards, whole, unit=4, fit=None):
         reserved[key] += width
         waiting_modes.setdefault(key, mode)
         placements[row['id']] = dict(node=node, index=idx, physical=cards[key]['physical'],
-                                     submitted=row['start'], width=width, eta=eta, whole=not row['width'])
+                                     submitted=row['start'], width=width, eta=eta, whole=not row['width'],
+                                     probabilities=(cards[key]['curves'][reserved[key]]
+                                                    if cards[key].get('curves') else None))
     return placements
 
 
@@ -401,7 +420,7 @@ def amend(job, spec, secret, submitted_plan, retries=2):
     return 'not-updated'
 
 
-def tick(now, unit, *, snapshot=None, resources=None):
+def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
     jobs = query() if snapshot is None else list(pending(snapshot))
     press = pressure(jobs, unit, now)
     excluded = set()
@@ -445,7 +464,7 @@ def tick(now, unit, *, snapshot=None, resources=None):
         from lab_job_events import gpu_retries
         held = gpu_retries(now).values()
         profiles = estimates.get('profiles', {}) if 0 <= now - estimates.get('ts', 0) <= 900 else {}
-        cards = card_inventory(now, *resources, held, disabled | excluded, profiles, unit)
+        cards = card_inventory(now, *resources, held, disabled | excluded, profiles, unit, forecasts)
         targets = choose_whole(jobs, now, cards)
         aged = shard_targets(jobs, now, cards, targets, unit, plan.read_fit)
     publish_whole(targets, now)

@@ -2324,5 +2324,49 @@
     "source": "src/dashboard/lab_metrics.py.in",
     "path": "/opt/lab-slurm/bin/lab_metrics.py",
     "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_forecast.py",
+    "source": "src/policy/lab_forecast.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/local/bin/lab-progress",
+    "source": "src/commands/lab-progress",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-progress.socket",
+    "source": "systemd/lab-progress.socket",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-progress.service",
+    "source": "systemd/lab-progress.service",
+    "mode": "0o644"
   }
 ]

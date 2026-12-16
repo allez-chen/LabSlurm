@@ -1,0 +1,89 @@
+#!/usr/bin/python3 -IB
+"""Optional training progress. No file paths or training data are accepted."""
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import struct
+import sys
+import tempfile
+import time
+
+SOCKET = '/run/lab-progress.sock'
+STATE = Path('/run/lab-progress/points.json')
+PATTERN = re.compile(rb'([1-9][0-9]{0,8}) ([0-9]{1,16}) ([0-9]{1,16})')
+
+
+def update(state, data, pid, now, member):
+    match = PATTERN.fullmatch(data)
+    if not match:
+        return False
+    job = match[1].decode()
+    step, total = int(match[2]), int(match[3])
+    if not 0 <= step <= total <= 10**15 or not total:
+        return False
+    if not member(job, Path('/proc', str(pid), 'cgroup').read_text()):
+        return False
+    for j in list(state):
+        if state[j][-1][0] < now - 1800:
+            del state[j]
+    points = state.get(job, [])
+    if points:
+        t, previous, target = points[-1]
+        if now - t < 30:
+            return True
+        if step < previous or total != target or now - t > 180:
+            points = []
+        elif step == previous:
+            return True
+    state[job] = [p for p in points if p[0] >= now - 1800][-60:] + [[now, step, total]]
+    with tempfile.NamedTemporaryFile(dir=STATE.parent, mode='w', delete=False) as out:
+        json.dump(state, out, separators=(',', ':'))
+    os.replace(out.name, STATE)
+    return True
+
+
+def serve():
+    from lab_failure import batch_member
+
+    sock = socket.socket(fileno=3)
+    history = {}
+    while True:
+        conn, _ = sock.accept()
+        with conn:
+            try:
+                conn.settimeout(0.3)
+                peer = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                pid, _, _ = struct.unpack('3i', peer)
+                data = conn.recv(80)
+                ok = update(history, data, pid, int(time.time()), batch_member)
+                conn.sendall(b'1' if ok else b'0')
+            except (ValueError, OSError, UnicodeError):
+                continue
+
+
+def main():
+    if sys.argv[1:] == ['--serve'] and os.getenv('LISTEN_PID') == str(os.getpid()):
+        sys.path.insert(0, '/opt/lab-slurm/bin')
+        serve()
+        return
+    if len(sys.argv) != 3:
+        raise SystemExit('usage: lab-progress CURRENT TOTAL')
+    raw = ' '.join([os.getenv('SLURM_JOB_ID', ''), *sys.argv[1:]]).encode()
+    if not PATTERN.fullmatch(raw):
+        raise SystemExit('run inside a Slurm batch job with two integer counters')
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
+            client.settimeout(0.75)
+            client.connect(SOCKET)
+            client.sendall(raw)
+            if client.recv(1) == b'1':
+                return
+    except OSError:
+        pass
+    raise SystemExit('progress not accepted')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,8 @@
+[Unit]
+Description=Local Slurm batch progress input
+[Socket]
+ListenSequentialPacket=/run/lab-progress.sock
+SocketMode=0666
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target

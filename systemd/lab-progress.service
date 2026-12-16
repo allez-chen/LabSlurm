@@ -1,0 +1,21 @@
+[Unit]
+Description=Verify and collect optional Slurm job progress
+Requires=lab-progress.socket
+After=lab-progress.socket
+[Service]
+User=slurm
+Group=slurm
+ExecStart=/usr/bin/python3 -IB /usr/local/bin/lab-progress --serve
+RuntimeDirectory=lab-progress
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=64M
+Restart=on-failure

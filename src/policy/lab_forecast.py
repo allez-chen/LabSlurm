@@ -1,0 +1,271 @@
+"""Conditional runtime and physical-card release estimates for ranking only."""
+
+from collections import Counter, defaultdict
+import datetime
+import math
+import re
+from statistics import median
+
+HORIZONS = (1800, 3600, 7200, 14400, 28800, 86400)
+WEIGHTS = (30, 25, 20, 12, 8, 5)
+
+
+def keys(strict, aliases, node, mps, cpus, vram, limit):
+    # Exact and repeat keys are private, cross-owner pools contain only shape.
+    budget = 'short' if 0 < limit <= 1800 else 'medium' if 0 < limit <= 21600 else 'long'
+    shape = (mps, min(5, max(0, cpus - 1).bit_length()), math.ceil(vram / 8), budget)
+    groups = [f'exact:{strict}.{node}.{mps}']
+    for prefix in ('repeat:', 'family:', 'hardware_pool:', 'cohort:'):
+        groups.extend(k for k in aliases if k.startswith(prefix))
+    groups.extend(
+        [
+            f'node:{node}:{shape}',
+            f'pool:{shape}',
+            f'device:{node}:{mps}:{budget}',
+            f'mode:{mps}:{budget}',
+            f'limit:{budget}',
+            'global:all',
+        ]
+    )
+    return groups
+
+
+def samples(rows, now, owner_parser, uid, nodes, families):
+    """Keep neither raw names nor SubmitLine. Right-censor active and timed-out runs."""
+    records = {}
+    for line in rows:
+        parts = line.split('|', 12)
+        if len(parts) != 13:
+            continue
+        j, state, begin, end, elapsed, node, user_id, restarts, user, cpu, limit, name, cmd = parts
+        if (
+            not j.isdigit()
+            or user_id != uid
+            or node not in nodes
+            or restarts != '0'
+            or user != '_labdispatch'
+            or state not in ('RUNNING', 'COMPLETED', 'TIMEOUT')
+        ):
+            continue
+        label = cmd.rsplit('--comment=', 1)[-1]
+        owner = owner_parser(cmd)
+        key = re.search(r';LAB_KEY=([a-f0-9]{32});', label)
+        width = re.search(r';LAB_VRAM=(\d+);', label)
+        if not owner or not width or not key or 'LEGACY_HOLD' in label:
+            continue
+        try:
+            start = int(datetime.datetime.fromisoformat(begin).timestamp())
+            finish = (
+                now if state == 'RUNNING' else int(datetime.datetime.fromisoformat(end).timestamp())
+            )
+            duration = int(elapsed)
+            cpus, vram = int(cpu), int(width[1])
+            seconds = int(limit) * 60
+        except (ValueError, OverflowError, OSError):
+            continue
+        if not (
+            0 < duration <= 30 * 86400
+            and now - 30 * 86400 < finish <= now + 5
+            and abs(finish - start - duration) <= (60 if state == 'RUNNING' else 5)
+        ):
+            continue
+        mps = int(';LAB_MPS=1;' in label)
+        aliases = families(owner, name, cpus, vram, mps, node)
+        groups = keys(key[1], aliases, node, mps, cpus, vram, seconds)
+        records[j, start] = [j, start, duration, state == 'COMPLETED', groups]
+    return list(records.values())
+
+
+def index(rows):
+    pools = defaultdict(list)
+    for job, start, duration, event, groups in rows:
+        for group in groups:
+            pools[group].append((duration, event, job, start))
+    return pools
+
+
+def conditional(rows, age, skip):
+    # KM conditional on T > age. Tied failures leave the risk set after events.
+    counts = Counter()
+    events = Counter()
+    for duration, observed, job, start in rows:
+        if duration <= age or (job, start) == skip:
+            continue
+        counts[duration] += 1
+        events[duration] += int(observed)
+    risk = n = sum(counts.values())
+    completed = sum(events.values())
+    survival = 1.0
+    curve = []
+    for duration in sorted(counts):
+        if events[duration]:
+            survival *= 1 - events[duration] / risk
+            curve.append((duration - age, 1 - survival))
+        risk -= counts[duration]
+    return n, completed, curve
+
+
+def progress(points, start, now):
+    """Use only recent, increasing wall-clock observations for this incarnation."""
+    if not isinstance(points, list) or not points:
+        return None
+    if any(
+        not isinstance(p, list)
+        or len(p) != 3
+        or not all(type(x) is int for x in p)
+        or not 0 <= p[1] <= p[2] <= 10**15
+        or p[2] == 0
+        for p in points
+    ):
+        return None
+    rows = [p for p in points if max(start, now - 1800) <= p[0] <= now]
+    if len(rows) < 3 or now - rows[-1][0] > 120 or rows[-1][0] - rows[0][0] < 60:
+        return None
+    last, current, total = rows[-1]
+    if current >= total or any(
+        a[0] >= b[0] or b[0] - a[0] > 180 or a[1] >= b[1] or a[2] != total
+        for a, b in zip(rows, rows[1:])
+    ):
+        return None
+    rates = []
+    for width in (300, 900, 1800):
+        first = next(p for p in rows if last - p[0] <= width)
+        if last - first[0] >= 60:
+            rates.append((current - first[1]) / (last - first[0]))
+    if not rates or max(rates) > 3 * min(rates):
+        return None
+    return max(1, math.ceil((total - current) / median(rates)) - (now - last))
+
+
+def sharing(past):
+    """Matched solo/shared wall times. Count concurrent duplicates once."""
+    rows = defaultdict(list)
+    for r in sorted(past, key=lambda x: x['end']):
+        if not r.get('perf_group') or not r.get('perf') or not r.get('seconds'):
+            continue
+        key = (r['perf'], len(r['perf_group']))
+        if rows[key] and rows[key][-1][0] > r['end'] - r['seconds']:
+            continue
+        rows[key].append((r['end'], r['seconds']))
+    ratios = {}
+    for (key, count), values in rows.items():
+        if count < 2:
+            continue
+        solo = [s for _, s in rows.get((key, 1), [])[-20:]]
+        shared = [s for _, s in values[-20:]]
+        if (
+            min(len(solo), len(shared)) >= 3
+            and max(solo) <= 2 * min(solo)
+            and max(shared) <= 2 * min(shared)
+        ):
+            factor = min(2.0, max(1.0, median(shared) / median(solo)))
+            # Apply contention only to a known solo baseline, never to a mixed pool.
+            ratios[key, count] = (factor, solo)
+    return ratios
+
+
+def history(groups, pools, age, skip, matched):
+    if matched:
+        factor, solo = matched
+        baseline = [(round(t * factor), True, None, None) for t in solo]
+        n, done, curve = conditional(baseline, age, skip)
+        if done >= 3:
+            return 'matched', n, curve, factor
+    for group in groups:
+        method = group.partition(':')[0]
+        n, done, curve = conditional(pools.get(group, ()), age, skip)
+        if done >= (3 if method in ('exact', 'repeat') else 6):
+            return method, n, curve, 1.0
+    return None
+
+
+def forecast(job, start, now, deadline, groups, pools, points=(), matched=None):
+    """A probability curve is not an earliest-start guarantee."""
+    age, cap = now - start, deadline - now
+    if cap <= 0 or age < 0:
+        return None
+    slowdown = 1.0
+    remaining = progress(points, start, now)
+    if remaining:
+        # Observed speed already includes contention. Use a wide planning band.
+        probs = [min(1.0, max(0.0, h / remaining - 0.5)) for h in HORIZONS]
+        method, n = 'progress', len(points)
+    else:
+        prior = history(groups, pools, age, (job, start), matched)
+        if prior is None:
+            return None
+        method, n, curve, slowdown = prior
+        probs = [max((v for t, v in curve if t <= h), default=0.0) for h in HORIZONS]
+        remaining = next((t for t, v in curve if v >= 0.5), cap)
+    return dict(
+        method=method,
+        n=n,
+        eta=now + min(remaining, cap),
+        slowdown=1.0 if method == 'progress' else round(slowdown, 3),
+        prob=[1.0 if h >= cap else round(p, 5) for h, p in zip(HORIZONS, probs)],
+    )
+
+
+def prepare(live, allocations, ram, past, now, rows, parse_limit, record_key):
+    pools = index(rows)
+    known = {(j, start): groups for j, start, _, _, groups in rows}
+    factors = sharing(past.values())
+    result = {}
+    for (node, _), slot in allocations.items():
+        jobs = {str(x['id']) for x in slot.get('user_jobs', [])}
+        for j in jobs:
+            v = live.get(j)
+            if not v or v['st'] != 'R' or v['node'] != node or not v.get('start'):
+                continue
+            limit = parse_limit(v['limit'])
+            if not limit or limit <= 0:
+                continue
+            groups = known.get((j, v['start'])) or keys(
+                v['key'], (), node, v['mps'], v['cpus'], v['vram'], limit
+            )
+            key = record_key(v['perf'], node, v['mps'])
+            data = ram.get(node, {})
+            points = (
+                data.get('items', {}).get('_progress', {}).get(j, [])
+                if (-3 <= now - data.get('ts', 0) <= 60)
+                else []
+            )
+            estimate = forecast(
+                j,
+                v['start'],
+                now,
+                v['start'] + limit,
+                groups,
+                pools,
+                points,
+                factors.get((key, len(jobs))),
+            )
+            if estimate:
+                result[j] = dict(estimate, start=v['start'], node=node)
+    return result
+
+
+def release_curve(capacity, jobs, grants, now):
+    """One Bernoulli trial per job, NOT per shard. Return P(free >= k)."""
+    tails = [[] for _ in range(capacity + 1)]
+    for i, h in enumerate(HORIZONS):
+        held = sum(width for until, width in grants if until > now + h)
+        dist = {0: 1.0}
+        for width, probs in jobs:
+            nxt = defaultdict(float)
+            for used, mass in dist.items():
+                nxt[used] += mass * probs[i]
+                nxt[used + width] += mass * (1 - probs[i])
+            dist = nxt
+        for k in range(capacity + 1):
+            tails[k].append(
+                round(sum(v for used, v in dist.items() if capacity - held - used >= k), 5)
+            )
+    return tails
+
+
+def benefit(card, need):
+    curves = card.get('curves')
+    if not curves:
+        return 0
+    return round(sum(p * w for p, w in zip(curves[need], WEIGHTS)), 2)

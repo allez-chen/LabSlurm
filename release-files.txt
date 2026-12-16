@@ -47,6 +47,7 @@ src/commands/lab-mps-run
 src/commands/lab-pool-balancer.py.in
 src/commands/lab-pool-exec.in
 src/commands/lab-pool-mkdir
+src/commands/lab-progress
 src/commands/lab-shared-mps-inner.in
 src/commands/lab-shared-mps.in
 src/commands/lab-submit.in
@@ -129,6 +130,7 @@ src/policy/lab_enrollment.py.in
 src/policy/lab_failure.py.in
 src/policy/lab_failure_feed.py
 src/policy/lab_failure_history.py
+src/policy/lab_forecast.py
 src/policy/lab_gpu_admit.py
 src/policy/lab_identity.py.in
 src/policy/lab_idle.py.in
@@ -198,6 +200,8 @@ systemd/lab-pool-balancer.service.d/40-transfer.conf
 systemd/lab-pool-balancer.timer
 systemd/lab-pool-pressure.service.in
 systemd/lab-pool-pressure.timer
+systemd/lab-progress.service
+systemd/lab-progress.socket
 systemd/lab-reboot-handoff.service.in
 systemd/lab-reboot-handoff.timer.in
 systemd/lab-share-guard.service
@@ -220,6 +224,7 @@ tests/test_direct_warning.py
 tests/test_disk_walk.py
 tests/test_distribution.py
 tests/test_enrollment.py
+tests/test_forecast.py
 tests/test_input_check.py
 tests/test_links.py
 tests/test_log_cache.py

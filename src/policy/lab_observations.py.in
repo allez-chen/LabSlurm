@@ -202,11 +202,11 @@ def learn(rows, now, owner_parser):
 def durations(now):
     path = PRIVATE / 'duration.json'
     meta = read(path)
-    if meta.get('completed') and 0 <= now - meta.get('ts', 0) < 300:
+    if (PRIVATE / 'survival.json').is_file() and meta.get('completed') and 0 <= now - meta.get('ts', 0) < 300:
         return meta
     import lab_billing_identity
 
-    fields = 'JobIDRaw,State,Start,End,ElapsedRaw,NodeList,UID,Restarts,User,ReqCPUS,JobName,SubmitLine'
+    fields = 'JobIDRaw,State,Start,End,ElapsedRaw,NodeList,UID,Restarts,User,ReqCPUS,TimelimitRaw,JobName,SubmitLine'
     raw = subprocess.check_output(
         [BIN + 'sacct', '-aXnDP', '-S', 'now-30days', '-o', fields],
         timeout=4,
@@ -214,7 +214,16 @@ def durations(now):
         errors='replace',
         stderr=subprocess.DEVNULL,
     )
-    data = learn(raw.splitlines(), now, lab_billing_identity.dispatch_owner)
+    import lab_forecast
+
+    rows = raw.splitlines()
+    owner = lab_billing_identity.dispatch_owner
+    records = lab_forecast.samples(rows, now, owner, '@@DISPATCH_UID@@', NODESET, families)
+    write(PRIVATE / 'survival.json', dict(ts=now, records=records))
+    # Preserve the original duration profiles used by submission advice.
+    legacy = ('|'.join(parts[:10] + parts[11:]) for parts in
+              (line.split('|', 12) for line in rows) if len(parts) == 13)
+    data = learn(legacy, now, owner)
     write(path, data)
     return data
 

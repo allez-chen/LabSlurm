@@ -121,6 +121,12 @@ def sample(node=None):
             out['_idle_v1'] = lab_idle.sample(groups, node)
         except Exception as e:
             print('idle sample unavailable', type(e).__name__, flush=True)
+    try:
+        points = json.loads(Path('/run/lab-progress/points.json').read_bytes())
+        out['_progress'] = {j: points[j] for j in groups if j in points
+                            and 0 <= time.time() - points[j][-1][0] <= 120}
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        pass
     return out
 
 
