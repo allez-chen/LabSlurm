@@ -14,7 +14,7 @@ import subprocess
 import tarfile
 import tempfile
 
-from lab import ROOT, external, require
+from lab import ROOT, check_sources, external, require
 
 INDEX = 'release-files.txt'
 DOC_IMAGES_INDEX = 'docs/images/MANIFEST.txt'
@@ -256,6 +256,8 @@ def write_archive(handle, files: dict[str, bytes]) -> None:
 
 def pack(path: Path | None) -> None:
     files = approved()
+    if 'config/layout.json' in files or 'tools/lab.py' in files:
+        check_sources(json.loads(files['config/layout.json']))
     if path is None:
         print(len(files), 'approved text files')
         return

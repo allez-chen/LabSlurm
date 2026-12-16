@@ -84,10 +84,44 @@ def check_file(path, text):
         )
 
 
+# Only reviewed role-specific implementations may share an installation path.
+# Remove an exception when consolidating its sources. Never split billing identity.
+ROLE_SOURCES = {
+    '/etc/slurm/cgroup.conf': ('config/files/slurm/cgroup.conf', 'variants/worker/config/files/slurm/cgroup.conf'),
+    '/etc/systemd/system/lab-gpu-activity.service': ('systemd/lab-gpu-activity.service', 'variants/worker/systemd/lab-gpu-activity.service'),
+    '/etc/systemd/system/lab-slurm-web.service': ('systemd/lab-slurm-web.service.in', 'variants/standby/systemd/lab-slurm-web.service.in'),
+    '/opt/lab-slurm/bin/lab-gpu-probe.py': ('src/telemetry/lab-gpu-probe.py.in', 'variants/edge/src/telemetry/lab-gpu-probe.py.in'),
+    '/opt/lab-slurm/bin/lab-pool-balancer.py': ('src/commands/lab-pool-balancer.py.in', 'variants/standby/src/commands/lab-pool-balancer.py.in'),
+    '/opt/lab-slurm/bin/lab_gpu_activity.py': ('src/telemetry/lab_gpu_activity.py', 'variants/worker/src/telemetry/lab_gpu_activity.py'),
+    '/opt/lab-slurm/bin/lab_job_events.py': ('src/policy/lab_job_events.py.in', 'variants/worker-edge/src/policy/lab_job_events.py.in'),
+    '/opt/lab-slurm/bin/lab_profile.py': ('src/policy/lab_profile.py.in', 'variants/worker-edge/src/policy/lab_profile.py.in'),
+    '/opt/lab-slurm/bin/lab_ram.py': ('src/policy/lab_ram.py.in', 'variants/worker-edge/src/policy/lab_ram.py.in'),
+    '/opt/lab-slurm/bin/lab_storage_view.py': ('src/policy/lab_storage_view.py.in', 'variants/worker-edge/src/policy/lab_storage_view.py.in'),
+    '/usr/libexec/lab-broker-submit.py': ('src/dispatch/lab-broker-submit.py.in', 'variants/worker-edge/src/dispatch/lab-broker-submit.py.in'),
+    '/usr/local/lib/lab-storage-guard/guard.py': ('src/guards/lab-storage-guard/guard.py.in', 'variants/edge/src/guards/lab-storage-guard/guard.py.in'),
+}
+
+
+def check_sources(rows):
+    sources = {}
+    for row in rows:
+        if 'source' in row:
+            sources.setdefault(row['path'], set()).add(row['source'])
+    for path, names in sources.items():
+        require(len(names) == 1 or names == set(ROLE_SOURCES.get(path, ())),
+                'Unexpected role-specific source: ' + path)
+    identity = [row for row in rows if row['path'] == '/opt/lab-slurm/bin/lab_billing_identity.py']
+    require(len(identity) == 1 and set(identity[0]['nodes']) == set(NODES)
+            and identity[0].get('source') == 'src/policy/lab_billing_identity.py',
+            'Every role must share the billing identity implementation')
+
+
 def layout():
     """Reject malformed layouts before creating any output paths."""
     seen = set()
-    for spec in topo.read_json(ROOT / 'config/layout.json'):
+    rows = topo.read_json(ROOT / 'config/layout.json')
+    check_sources(rows)
+    for spec in rows:
         kind = set(spec) & {'source', 'build', 'link'}
         require(len(kind) == 1, 'Exactly one of source, build and link is required')
         required = kind | {'path', 'nodes'} | (set() if 'link' in kind else {'mode'})

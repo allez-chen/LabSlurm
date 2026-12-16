@@ -1069,19 +1069,12 @@
   {
     "nodes": [
       "head",
-      "standby"
-    ],
-    "path": "/opt/lab-slurm/bin/lab_billing_identity.py",
-    "source": "src/policy/lab_billing_identity.py",
-    "mode": "0o644"
-  },
-  {
-    "nodes": [
+      "standby",
       "worker",
       "edge"
     ],
     "path": "/opt/lab-slurm/bin/lab_billing_identity.py",
-    "source": "variants/worker-edge/src/policy/lab_billing_identity.py",
+    "source": "src/policy/lab_billing_identity.py",
     "mode": "0o644"
   },
   {

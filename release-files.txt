@@ -235,6 +235,7 @@ tests/test_mps_runtime.py
 tests/test_output_check.py
 tests/test_packaging.py
 tests/test_plan.py
+tests/test_progress_audit.py
 tests/test_queue_view.py
 tests/test_release.py
 tests/test_release_agent.py
@@ -250,6 +251,7 @@ tools/lab-release.service
 tools/lab-release.timer
 tools/lab.py
 tools/package.py
+tools/progress_audit.py
 tools/release_agent.py
 tools/release_setup.py
 tools/resources.py
@@ -261,7 +263,6 @@ variants/edge/src/telemetry/lab-gpu-probe.py.in
 variants/standby/src/commands/lab-pool-balancer.py.in
 variants/standby/systemd/lab-slurm-web.service.in
 variants/worker-edge/src/dispatch/lab-broker-submit.py.in
-variants/worker-edge/src/policy/lab_billing_identity.py
 variants/worker-edge/src/policy/lab_job_events.py.in
 variants/worker-edge/src/policy/lab_profile.py.in
 variants/worker-edge/src/policy/lab_ram.py.in

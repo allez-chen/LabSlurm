@@ -276,6 +276,21 @@ def deploy(policy, packet, changes):
     print('Applied', packet['tag'], packet['commit'], len(changes), 'backup', tx.name)
 
 
+def check_installed(policy):
+    # Run even without a new release. Keep the old service running on any mismatch.
+    targets = policy['targets']
+    identity = '/opt/lab-slurm/bin/lab_billing_identity.py'
+    require(targets.get(identity, {}).get('source') == 'src/policy/lab_billing_identity.py',
+            'noncanonical billing identity source')
+    for name, spec in targets.items():
+        p = Path(name)
+        meta = p.lstat()
+        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == meta.st_gid == 0
+                and meta.st_nlink == 1 and stat.S_IMODE(meta.st_mode) == spec['mode']
+                and meta.st_size <= MAX and digest(p.read_bytes()) == spec['sha256'],
+                'installed target drift: ' + name)
+
+
 def main():
     os.umask(0o077)
     lock = (ROOT / 'lock').open('a')
@@ -289,6 +304,7 @@ def main():
         return
     if (ROOT / 'paused').exists() or list(Path('/etc/slurm').glob('lab-controller-*.json')):
         return
+    check_installed(policy)
     publish_version(policy)
     public = bytes.fromhex(policy['public'])
     outgoing = ROOT / 'outgoing'
