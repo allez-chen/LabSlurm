@@ -2411,5 +2411,21 @@
     "path": "/etc/systemd/system/lab-vram.service",
     "source": "systemd/lab-vram.service",
     "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/etc/systemd/system/lab-vram.service.d/ada.conf",
+    "source": "variants/worker/systemd/lab-vram.service.d/ada.conf",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/usr/local/libexec/lab-gpu-activity/lab_vram_probe.py",
+    "source": "src/telemetry/lab_vram_probe.py",
+    "mode": "0o644"
   }
 ]

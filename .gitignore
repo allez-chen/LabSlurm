@@ -281,3 +281,4 @@
 !/variants/worker/config/files/slurm/cgroup.conf
 !/variants/worker/src/telemetry/lab_gpu_activity.py
 !/variants/worker/systemd/lab-gpu-activity.service
+!/variants/worker/systemd/lab-vram.service.d/ada.conf
