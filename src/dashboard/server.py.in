@@ -1257,7 +1257,7 @@ def render_nav(active="", sess=None, current_path="/"):
         '<rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/>'
         '<rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/>'
         '</svg></span>'
-        f'<span class="brand-name mono">lab-gpu</span><span class="lab-version mono" title="实验室调度平台版本">{dashboard.VERSION}</span>'
+        f'<span class="brand-name mono">lab-gpu</span><span class="lab-version mono" title="实验室调度平台版本">V0.4.3</span>'
         '<span class="brand-sep"></span>'
         '<span class="cluster-live num"><span class="dot ok"></span>@@NODE_COUNT@@ Nodes · Slurm</span>'
         '</a>'
