@@ -48,6 +48,39 @@ class Whole(unittest.TestCase):
     def grant(until, index=1):
         return dict(node='gpub', index=index, until=until, shards=2)
 
+    def test_confidence_changes_whole_and_shard_targets(self):
+        for slot in self.alloc.values():
+            slot['user_jobs'][0]['shards'] = 3
+        forecasts = {j: dict(start=v['start'], node=v['node'], eta=NOW+500,
+                             prob=[1.0]*6, low_confidence=False) for j,v in self.live.items()}
+        forecasts['1']['eta'] = NOW+400
+        def targets():
+            cards = pending.card_inventory(NOW, self.live, self.devices, self.alloc, [],
+                                           set(), {}, 4, forecasts)
+            whole = pending.choose_whole([self.job], NOW, cards)['gpub']
+            width = cards['gpub', 0]['capacity']-1
+            shard = dict(self.job, width=width, start=NOW-7300)
+            part = pending.shard_targets([shard], NOW, cards, {})['42']
+            return whole['index'], part['index']
+        self.assertEqual(targets(), (0,0))
+        forecasts['1']['low_confidence'] = True
+        self.assertEqual(targets(), (1,1))
+        self.assertEqual(forecasts['1']['eta'], NOW+400)
+
+    def test_confidence_limits_and_fallback(self):
+        job = dict(self.live['1'],limit='240')
+        raw = dict(start=job['start'],node=job['node'],eta=NOW+2100,
+                   prob=[.2,.6,.8,1,1,1],low_confidence=True)
+        eta, prob = pending.ranking_estimate(job,raw,{},NOW)
+        self.assertEqual(eta,NOW+3000)
+        self.assertEqual(prob,[.1,.3,.8,1,1,1])
+        self.assertEqual(pending.ranking_estimate(job,dict(raw,low_confidence=False),{},NOW),
+                         (raw['eta'],raw['prob']))
+        for patch in (dict(capped=True),dict(node='other'),dict(start=NOW),dict(eta=NOW)):
+            self.assertEqual(pending.ranking_estimate(job,dict(raw,**patch),{},NOW),
+                             (NOW+14100,None))
+        self.assertIsNone(pending.ranking_estimate(dict(job,st='ST'),raw,{},NOW)[0])
+
     def test_hold_and_drain_overlap(self):
         # A 5-minute retry hold ends before the incumbent's 15 minutes.
         g = self.grant(NOW + 300)

@@ -19,6 +19,18 @@ def mark(stage, reason='ok'):
 KEY_PATH = Path("/etc/slurm/dispatch_hmac.key")
 
 
+def launches_mps(cmd):
+    """Match the broker's launcher grammar, not arbitrary training arguments."""
+    i = 0
+    if cmd and cmd[0] == '/opt/lab-slurm/bin/lab-pool-exec' and '--' in cmd:
+        i = cmd.index('--') + 1
+    if i < len(cmd) and cmd[i] in ('env', '/usr/bin/env', '/bin/env'):
+        i += 1
+        while i < len(cmd) and re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', cmd[i]):
+            i += 1
+    return i < len(cmd) and cmd[i] == '/opt/lab-slurm/bin/lab-shared-mps'
+
+
 def main():
     global phase
     import lab_route as route
@@ -198,7 +210,9 @@ def main():
         except Exception as exc:
             print('[lab-cpu] fixed fallback:', type(exc).__name__, file=sys.stderr)
     os.environ.update(restored)
-    if cmd[0] != '/opt/lab-slurm/bin/lab-shared-mps':
+    # The MPS inner launcher creates its own private defaults after the UID switch.
+    mps = launches_mps(cmd)
+    if not mps:
         try:
             private = route.cache_root(job_id)
             if private:
@@ -206,7 +220,7 @@ def main():
         except OSError as exc:
             print('[lab-cache] local defaults unavailable:', type(exc).__name__, file=sys.stderr)
     phase = 'command'
-    mark('acl' if cmd[0] == '/opt/lab-slurm/bin/lab-shared-mps' else 'exec')
+    mark('acl' if mps else 'exec')
     try:
         os.execvp(cmd[0], cmd)
     except FileNotFoundError as e:

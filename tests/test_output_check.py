@@ -1,6 +1,7 @@
 """Output authorization and classification regressions. No live broker, scheduler or GPU."""
 
 import json
+import runpy
 import os
 import tempfile
 import unittest
@@ -17,6 +18,17 @@ import lab_job_events as events
 
 
 class OutputTests(unittest.TestCase):
+    def test_cache_identity_through_wrappers(self):
+        launcher = Path(__file__).resolve().parent / 'source/lab-dispatch-exec.py'
+        check = runpy.run_path(str(launcher))['launches_mps']
+        mps = '/opt/lab-slurm/bin/lab-shared-mps'
+        pool = '/opt/lab-slurm/bin/lab-pool-exec'
+        for prefix in ([], [pool, '--local-first', '--'], [pool, '--out-dir', 'logs', '--']):
+            for env in ([], ['env'], ['/usr/bin/env', 'X=a=b'], ['env', 'A=', 'LAB_ACL_LAYOUT=2']):
+                self.assertTrue(check(prefix + env + [mps, 'python']))
+                self.assertFalse(check(prefix + env + ['python', mps]))
+        self.assertFalse(check(['env', 'A=1']))
+
     def test_readonly_and_cleanup(self):
         with tempfile.TemporaryDirectory() as td:
             with patch.object(out, 'check_directory', side_effect=AssertionError('read-only')):

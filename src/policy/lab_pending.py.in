@@ -133,6 +133,31 @@ def _release(job, profiles, now):
     return deadline if deadline and deadline > now else None
 
 
+def ranking_estimate(job, estimate, profiles, now):
+    """Use a bounded downside scenario for uncertain release times, never for admission."""
+    eta = estimate.get('eta')
+    if (job.get('st') != 'R' or not job.get('start') or job['start'] > now
+            or estimate.get('start') != job['start'] or estimate.get('node') != job['node']
+            or type(eta) is not int or eta <= now or estimate.get('capped')):
+        return _release(job, profiles, now), None
+    limit = seconds(job.get('limit', ''))
+    deadline = job['start'] + limit if limit else None
+    if deadline and eta >= deadline:
+        return _release(job, profiles, now), None
+    probs = estimate.get('prob')
+    if estimate.get('low_confidence') is False:
+        return eta, probs
+    # 50% raw, 50% delayed by up to one remaining duration (at most 30 min).
+    # The conservative scenario gives no release credit until that time.
+    delayed = eta + min(eta - now, 1800)
+    if deadline:
+        delayed = min(deadline, delayed)
+    if probs:
+        probs = [p * 0.5 if now + h < delayed else p
+                 for h, p in zip(forecast.HORIZONS, probs)]
+    return (eta + delayed + 1) // 2, probs
+
+
 def card_inventory(now, live, devices, allocations, holds, disabled, profiles, unit, forecasts=None):
     """Estimate when each occupied share will return; never authorize dispatch."""
     retries = defaultdict(list)
@@ -164,8 +189,9 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
                 continue
             if any(live.get(j, {}).get('node') != node for j in occupants):
                 continue
-            estimates = {j: (forecasts or {}).get(j, {}) for j in occupants}
-            ends = {j: estimates[j].get('eta') or _release(live[j], profiles, now) for j in occupants}
+            ranked = {j: ranking_estimate(live[j], (forecasts or {}).get(j, {}), profiles, now)
+                      for j in occupants}
+            ends = {j: value[0] for j, value in ranked.items()}
             times = list(ends.values())
             if None in times:
                 continue
@@ -192,7 +218,7 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
             # discard the earliest duplicated availability, never overbook.
             curves = None
             if forecasts and sum(demand.values()) == used:
-                jobs = [(amount, estimates[j].get('prob') or
+                jobs = [(amount, ranked[j][1] or
                          [int(ends[j] <= now+h) for h in forecast.HORIZONS])
                         for j, amount in demand.items()]
                 retry = [(g['until'], g.get('shards') or capacity) for g in grants]
