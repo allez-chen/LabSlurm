@@ -89,26 +89,13 @@ def setup(cache, argv):
         ):
             del os.environ[k]
     if os.environ.pop('LAB_ACL_LAYOUT', None) == '2' and job.isdigit():
-        # Preserve explicitly selected cache locations and app-managed output paths.
-        for key, leaf in (
-            ('XDG_CACHE_HOME', 'xdg'),
-            ('WARP_CACHE_PATH', 'warp'),
-            ('TORCHINDUCTOR_CACHE_DIR', 'inductor'),
-            ('TRITON_CACHE_DIR', 'triton'),
-            ('MPLCONFIGDIR', 'mpl'),
-            ('TORCH_EXTENSIONS_DIR', 'extensions'),
-            ('CUDA_CACHE_PATH', 'cuda'),
-            ('PYTHONPYCACHEPREFIX', 'pycache'),
-            ('TMPDIR', 'tmp'),
-        ):
-            if os.environ.get(key):
-                continue
-            folder = home / leaf
-            folder.mkdir(mode=0o700)
-            os.environ[key] = str(folder)
-        for key in ('TEMP', 'TMP'):
-            os.environ.setdefault(key, os.environ['TMPDIR'])
-        os.environ['LAB_JOB_CACHE_DIR'] = str(home)
+        private = route.cache_root(job, home)
+        try:
+            route.local_caches(os.environ, private, mps_home=home)
+        except OSError:
+            if private == home:
+                raise
+            route.local_caches(os.environ, home, mps_home=home)
     xdg = home / '.config'
     xdg.mkdir(mode=0o700)
     conf = str(home / '.gitconfig')

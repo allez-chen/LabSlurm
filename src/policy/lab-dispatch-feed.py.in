@@ -19,7 +19,7 @@ def publish(name, body):
     os.replace(f.name, BASE / name)
 
 
-def card(g, slot, blocked):
+def card(g, slot, blocked, held=()):
     idx = int(g['slurm_idx'])
     used = int(slot.get('used_shards', 0))
     jobs = {str(j['id']) for j in slot.get('user_jobs', [])}
@@ -36,7 +36,7 @@ def card(g, slot, blocked):
         if seen.setdefault(jid, mode) != mode:
             seen[jid] = -1
     modes = set(seen.values())
-    if blocked or leg or slot.get('exclusive') or slot.get('hold_jids'):
+    if blocked or g.get('uuid') in held or leg or slot.get('exclusive') or slot.get('hold_jids'):
         kind = -1
     elif jobs != pids or -1 in modes or bool(jobs) != bool(used):
         kind = -1
@@ -338,7 +338,14 @@ def main():
                 raise ValueError('stale/invalid GPU samples')
             storage = d.get('storage', {})
             blocked = any(x.get('level') == 'block' for x in storage.get('disks', {}).values())
-            rows = sorted(card(g, alloc.get((n, int(g['slurm_idx'])), {}), blocked) for g in d['gpus'])
+            try:
+                held = set(json.loads((Path('/run/lab-gpu-holds') / (n + '.json')).read_text())['held'])
+            except FileNotFoundError:
+                held = set()
+            rows = sorted(
+                card(g, alloc.get((n, int(g['slurm_idx'])), {}), blocked, held)
+                for g in d['gpus']
+            )
             if not rows or [r[0] for r in rows] != list(range(len(rows))):
                 raise ValueError('bad GPU indices')
             rows = rolling(n, d['gpus'], rows, ts)

@@ -148,3 +148,102 @@ class OutputTests(unittest.TestCase):
             self.assertRaises(subprocess.CalledProcessError, c.request_check, 'broker', {})
             self.assertEqual(run.call_count, 3)
             self.assertTrue(all(a.args[0] == ['broker', '--check-nodes'] for a in run.call_args_list))
+
+
+class RuntimeSafetyTests(unittest.TestCase):
+    def test_xid_teardown(self):
+        import time
+        import lab_failure_feed as feed
+
+        ts = 1700000000
+        prefix = time.strftime('[%Y-%m-%d %H:%M:%S', time.localtime(ts))
+        lines = [
+            prefix + '.001 Server 8] Client {PID: 1, Context: 2} encountered a fatal GPU error.',
+            prefix + '.001 Server 9] Client {PID: 3, Context ID: 2} on device 0 to be torn down',
+            prefix + '.001 Server 8] Client {PID: 2, Context ID: 2} on device 0 to be torn down',
+        ]
+        self.assertEqual(feed.teardown(lines, ts, 1), {1: 'fatal', 2: 'impact'})
+        self.assertFalse(feed.teardown(lines, ts + 5, 1))
+        self.assertFalse(feed.teardown(lines, ts, 2))
+        snap = dict(hist=[[ts-1, {'g': [[i, str(i), True] for i in (1, 2, 3)]}]])
+        journal = [dict(MESSAGE='NVRM: Xid (PCI:0000:ab:00): 31, pid=1, name=python',
+                        __REALTIME_TIMESTAMP=ts * 1000000)]
+        with patch.object(feed, 'mps_tail', return_value=lines):
+            out = feed.update(snap, {}, journal, {'0000:ab:00': 'g'}, ts)
+        self.assertEqual(set(out['events']), {('1', ts, 'xid_fatal:31'),
+                         ('2', ts, 'xid_impact:31'), ('3', ts, 'xid_peer:31')})
+        row = dict(st='FAILED', exit='1:0', machine=False, node='a', j='2',
+                   start=ts-100, end=ts+4, reason='', elapsed=104)
+        self.assertEqual(events.classification(row, [('a', ts, 'xid_impact:31')])[0], 'MPS 同卡连带退出')
+        row['end'] += 40
+        self.assertNotEqual(events.classification(row, [('a', ts, 'xid_impact:31')])[0], 'MPS 同卡连带退出')
+
+    def test_quarantine(self):
+        import lab_failure_feed as feed
+
+        d = dict(probe_ok=True, apps_query_ok=True, gpus=[
+            dict(uuid='g', mem_total_mib=5000, mem_free_mib=4000, compute_default=True)])
+        journal = [dict(MESSAGE='NVRM: Xid (PCI:ab:00): 31', __REALTIME_TIMESTAMP=100000000)]
+        state = {}
+
+        def sample(now, ts, ok=True):
+            nonlocal state
+            d['data_timestamp'] = ts
+            state = feed.health(state, d, journal, {'ab:00': 'g'}, now, ok)
+            return state['g']['count']
+
+        with patch.object(feed, 'recovered', return_value={'g'}), patch.object(feed, 'mps_ready', return_value=True):
+            self.assertEqual(sample(100, 100), 0)
+            self.assertEqual(sample(115, 115), 1)
+            self.assertEqual(sample(120, 115), 1)
+            self.assertEqual(sample(130, 130), 2)
+            self.assertEqual(sample(145, 145), 2)
+            self.assertEqual(sample(160, 160, False), 0)
+            self.assertEqual(sample(175, 175), 1)
+            self.assertEqual(sample(190, 190), 2)
+            self.assertEqual(sample(205, 205), 3)
+            self.assertEqual(sample(220, 220), 3)
+            journal[0]['__REALTIME_TIMESTAMP'] = 221000000
+            self.assertEqual(sample(221, 221), 0)
+
+    def test_startup_shared_gpu(self):
+        import lab_idle as idle
+
+        prev = {}
+        for ts in (100, 115, 130):
+            prev = idle.transition(prev, ts, ['a', 90], [1, ts, 0, True, 0], [(93, [1200])])
+        self.assertEqual(idle.alerts({'1': prev}, 131)['1']['reason'], 'startup_nfs')
+        self.assertFalse(idle.alerts({'1': prev}, 180))
+        self.assertNotIn('reason', idle.transition(prev, 145, ['a', 90], [1, 1, 0, False], [(93, [1200])]))
+
+    def test_cgroup_io_only(self):
+        import lab_idle as idle
+
+        prev = {}
+        for ts in (100, 115, 130, 145):
+            prev = idle.transition(prev, ts, ['a', 90], [1, ts, 0, False, ts*250000], [(90, [])])
+        self.assertEqual(prev['reason'], 'startup_io')
+        self.assertNotEqual(idle.transition(prev, 210, ['a', 90], [1, 5, 0, False], [(90, [])])['reason'], 'startup_io')
+
+    def test_local_cache_no_override(self):
+        import lab_route as route
+
+        with tempfile.TemporaryDirectory() as d:
+            env = dict(WARP_CACHE_PATH='custom', WANDB_DIR='keep')
+            root = Path(d)
+            home = root / 'home'
+            home.mkdir()
+            route.local_caches(env, root, mps_home=home)
+            self.assertEqual(env['WARP_CACHE_PATH'], 'custom')
+            self.assertEqual(env['WANDB_DIR'], 'keep')
+            self.assertEqual(Path(env['TMPDIR']).parent, home)
+            self.assertEqual(Path(env['PYTHONPYCACHEPREFIX']).stat().st_mode & 0o777, 0o700)
+
+    def test_hold_follows_uuid_not_slot(self):
+        import runpy
+
+        feed = runpy.run_path(str(Path(__file__).parent / 'source' / 'lab-dispatch-feed.py'))
+        gpu = dict(slurm_idx=2, slurm_pids=[], legacy_pids=[], uuid='g', mem_free_mib=500,
+                   mem_total_mib=600, power_w=5, power_limit_w=100, util_gpu=0)
+        self.assertEqual(feed['card'](gpu, {}, False, {'g'})[3], -1)
+        self.assertEqual(feed['card'](gpu, {}, False, {'other'})[3], 0)

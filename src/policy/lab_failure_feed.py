@@ -16,6 +16,127 @@ def pci_map():
     return result
 
 
+# A fault is a card-level observation, never an attribution of user blame.
+FAULT = re.compile(r'NVRM: Xid \(PCI:([a-fA-F0-9:]+)(?:\.\d+)?\): (\d{1,4})\b')
+FATAL = {13, 31, 43, 48, 61, 62, 64, 74, 79, 94, 95, 109, 119, 120}
+MPS_LINE = re.compile(
+    r'^\[([0-9-]+ [0-9:]+)\.\d+ Server (\d+)\] Client \{PID: (\d+), Context(?: ID)?: \d+\} '
+    r'(encountered a fatal GPU error\.|on device \d+ to be torn down)$'
+)
+
+
+def teardown(lines, when, pid):
+    """Pair only a kernel-matched fatal client and its own server's teardown."""
+    server = None
+    result = {}
+    for line in lines:
+        m = MPS_LINE.match(line)
+        if not m:
+            continue
+        try:
+            ts = time.mktime(time.strptime(m[1], '%Y-%m-%d %H:%M:%S'))
+        except (ValueError, OverflowError):
+            continue
+        if abs(ts - when) > 2:
+            continue
+        client = int(m[3])
+        if m[4].startswith('encountered'):
+            server = m[2] if client == pid else None
+            if server:
+                result[pid] = 'fatal'
+        elif server == m[2] and client != pid:
+            result[client] = 'impact'
+    return result
+
+
+def mps_tail(uuid):
+    import pwd
+
+    if not re.fullmatch('GPU-[a-fA-F0-9-]{36}', uuid):
+        return []
+    try:
+        uid = pwd.getpwnam('_labmps').pw_uid
+        directory = '/tmp/mps-shared-log-' + uuid[4:16]
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        parent = os.open(directory, flags | os.O_DIRECTORY)
+        try:
+            if os.fstat(parent).st_uid != uid:
+                return []
+            fd = os.open('server.log', flags, dir_fd=parent)
+        finally:
+            os.close(parent)
+        with os.fdopen(fd, 'rb') as f:
+            st = os.fstat(fd)
+            if st.st_uid != uid or not stat.S_ISREG(st.st_mode):
+                return []
+            f.seek(max(0, st.st_size - 65536))
+            return f.read(65536).decode(errors='replace').splitlines()
+    except (OSError, KeyError):
+        return []
+
+
+def mps_ready(uuid):
+    if not re.fullmatch('GPU-[a-fA-F0-9-]{36}', uuid):
+        return False
+    try:
+        result = subprocess.run(
+            ['/usr/bin/setpriv', '--reuid=_labmps', '--regid=_labmps', '--clear-groups',
+             '/usr/bin/nvidia-cuda-mps-control'],
+            env={'CUDA_MPS_PIPE_DIRECTORY': '/tmp/mps-shared-' + uuid[4:16], 'PATH': '/usr/bin:/bin'},
+            input='get_server_list\n', stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=0.5,
+        )
+        return result.returncode == 0 and all(p.isdigit() for p in result.stdout.split())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def recovered():
+    """One bounded read for all affected GPUs. Never create a CUDA context."""
+    try:
+        rows = subprocess.check_output(
+            ['/usr/bin/nvidia-smi', '--query-gpu=uuid,gpu_recovery_action,temperature.gpu,'
+             'ecc.errors.uncorrected.volatile.total', '--format=csv,noheader,nounits'],
+            text=True, timeout=2, stderr=subprocess.DEVNULL,
+        )
+        fields = ([v.strip() for v in line.split(',')] for line in rows.splitlines())
+        return {u for u, action, temp, ecc in fields if action == 'None' and temp.isdigit()
+                and int(temp) < 90 and ecc in ('0', '[N/A]', 'N/A')}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return set()
+
+
+def health(previous, data, events, pcis, now, journal_ok):
+    # Keep the last event even after recovery so overlapping journal reads
+    # cannot re-arm the hold. A repeated or stale probe never advances it.
+    state = {u: dict(v) for u, v in previous.items()}
+    for row in events:
+        m = FAULT.search(row.get('MESSAGE', ''))
+        if not m or int(m[2]) not in FATAL:
+            continue
+        u = pcis.get(m[1].lower())
+        t = int(row['__REALTIME_TIMESTAMP'])
+        if u and t > state.get(u, {}).get('fault', 0):
+            state[u] = dict(fault=t, count=0, last=0)
+    pending = {u for u, v in state.items() if v['count'] < 3}
+    stamp = int(data.get('data_timestamp', 0))
+    valid = (journal_ok and data.get('probe_ok') and data.get('apps_query_ok')
+             and 0 <= now - stamp <= 30)
+    good = recovered() if pending and valid else set()
+    cards = {g['uuid']: g for g in data.get('gpus', [])}
+    for u in pending:
+        v = state[u]
+        g = cards.get(u, {})
+        if (u not in good or not g.get('compute_default') or not mps_ready(u) or not g.get('mem_total_mib')
+                or not isinstance(g.get('mem_free_mib'), int) or stamp <= v['fault'] / 1e6):
+            v.update(count=0, last=0)
+        elif stamp > v['last']:
+            count = v['count'] if stamp - v['last'] <= 45 else 0
+            if stamp - v['last'] >= 10:
+                v.update(count=min(2 if stamp - v['fault'] / 1e6 < 60 else 3, count + 1), last=stamp)
+    return state
+
+
 def update(snap, data, events, pcis, now):
     stamp = int(data.get('data_timestamp', 0))
     hist = snap.get('hist', [])
@@ -33,7 +154,7 @@ def update(snap, data, events, pcis, now):
             hist.append([stamp, jobs])
     saved = {tuple(row) for row in snap.get('events', []) if now - row[1] < 8 * 86400}
     for row in events:
-        m = re.search(r'NVRM: Xid \(PCI:([a-fA-F0-9:]+)\): (\d{1,4})\b', row.get('MESSAGE', ''))
+        m = FAULT.search(row.get('MESSAGE', ''))
         if not m:
             continue
         t = int(row['__REALTIME_TIMESTAMP']) // 1000000
@@ -43,7 +164,20 @@ def update(snap, data, events, pcis, now):
         if not uuid or not frames:
             continue
         clients = frames[-1][1].get(uuid, [])
+        if pid and not any(p == int(pid[1]) for p, _, _ in clients):
+            # A probe taken in the fault second may already have lost all clients.
+            before = [slots.get(uuid, []) for ts, slots in frames if ts < t]
+            if before and any(p == int(pid[1]) for p, _, _ in before[-1]):
+                clients = before[-1]
+        # Never infer that an unrelated MPS process sharing a mixed GPU
+        # was torn down solely because a non-MPS PID encountered a fault.
+        roles = {}
+        if pid and any(mps and p == int(pid[1]) for p, _, mps in clients):
+            roles = teardown(mps_tail(uuid), t, int(pid[1]))
         for p, j, mps in clients:
+            if mps and p in roles:
+                saved.add((j, t, 'xid_' + roles[p] + ':' + m[2]))
+                continue
             match = pid and p == int(pid[1])
             if not match and not mps:
                 continue
@@ -108,7 +242,7 @@ def launch_sample(now):
     return sorted(result, key=lambda row: row[1])[-1500:]
 
 
-def sample(node):
+def sample(node, report=None):
     if node != NODE:
         return []
     now = int(time.time())
@@ -162,7 +296,13 @@ def sample(node):
         rows = query.stdout
         if query.returncode not in (0, 1) or (query.returncode == 1 and query.stderr.strip()):
             print('Xid journal unavailable', query.returncode, flush=True)
-        state = update(prev, d, [json.loads(l) for l in rows.splitlines() if l], pci_map(), now)
+        events = [json.loads(l) for l in rows.splitlines() if l]
+        pcis = pci_map()
+        state = update(prev, d, events, pcis, now)
+        ok = query.returncode == 0 or (query.returncode == 1 and not query.stderr.strip())
+        state['health'] = health(prev.get('health', {}), d, events, pcis, now, ok)
+        if report is not None:
+            report['_gpu_holds'] = sorted(u for u, v in state['health'].items() if v['count'] < 3)
         store(f, state)
         out.extend(state['events'])
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:

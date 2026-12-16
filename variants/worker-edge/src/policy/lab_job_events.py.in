@@ -208,6 +208,8 @@ def read_events():
                                     'diag:',
                                     'xid_pid:',
                                     'xid_peer:',
+                                    'xid_impact:',
+                                    'xid_fatal:',
                                 )
                             )
                         )
@@ -327,9 +329,18 @@ def classification(x, events):
             m = re.fullmatch(r'diag:([0-9]+):([a-z_]+)', k)
             if m and int(m[1]) == x['start'] and m[2] in LABELS and abs(t - x['end']) <= 3:
                 hints.add(m[2])
-            z = re.fullmatch(r'xid_(pid|peer):([0-9]{1,4})', k)
-            if z:
+            z = re.fullmatch(r'xid_(pid|peer|fatal|impact):([0-9]{1,4})', k)
+            if z and z[1] in ('fatal', 'impact') and 0 <= x['end'] - t <= 30:
                 xids.add((z[1], int(z[2])))
+            elif z and z[1] in ('pid', 'peer'):
+                xids.add((z[1], int(z[2])))
+        for role, label, detail in (
+            ('fatal', 'MPS 首报进程', '驱动与 MPS 首报进程匹配，根因待核实'),
+            ('impact', 'MPS 同卡连带退出', 'MPS 记录同卡故障后清理本任务客户端'),
+        ):
+            codes = sorted(num for kind, num in xids if kind == role)
+            if codes and hints <= {'cuda_device', 'cuda_timeout', 'mps_service'}:
+                return label, 'err', f'Xid {codes[0]} · {detail}'
         back = HISTORY.get((x['j'], x['node'], x['start'], x['end']))
         if back == 'mps_output' and hints == {'access'}:
             hints.clear()

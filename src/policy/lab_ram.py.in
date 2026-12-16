@@ -112,7 +112,7 @@ def sample(node=None):
         try:
             import lab_failure_feed
 
-            out.setdefault('_job_events', []).extend(lab_failure_feed.sample(node))
+            out.setdefault('_job_events', []).extend(lab_failure_feed.sample(node, out))
         except Exception as exc:
             print('failure diagnostics unavailable', type(exc).__name__, flush=True)
         try:
@@ -158,6 +158,17 @@ def receive(key, node, token, writer):
         return
     PRIVATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     writer(PRIVATE, node + '.json', {'ts': t, 'items': items}, mode=0o600)
+    # Publish only the GPU quarantine list from the authenticated node.
+    if node in @@NODE_NAMES@@ and '_gpu_holds' in items:
+        dest = Path('/run/lab-gpu-holds')
+        dest.mkdir(exist_ok=True, mode=0o755)
+        path = dest / (node + '.json')
+        try:
+            previous = json.loads(path.read_text())['ts']
+        except (FileNotFoundError, ValueError, KeyError):
+            previous = 0
+        if previous < t:
+            writer(dest, path.name, {'ts': t, 'held': items['_gpu_holds']}, mode=0o644)
     # Expose only aggregate headroom for in-controller E2 admission.
     a = items.get('_elastic', {}).get('admission', {})
     if node in @@NODE_NAMES@@ and -3 <= time.time() - a.get('ts', 0) <= 45:

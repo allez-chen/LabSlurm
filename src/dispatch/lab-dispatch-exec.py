@@ -198,6 +198,13 @@ def main():
         except Exception as exc:
             print('[lab-cpu] fixed fallback:', type(exc).__name__, file=sys.stderr)
     os.environ.update(restored)
+    if cmd[0] != '/opt/lab-slurm/bin/lab-shared-mps':
+        try:
+            private = route.cache_root(job_id)
+            if private:
+                route.local_caches(os.environ, private)
+        except OSError as exc:
+            print('[lab-cache] local defaults unavailable:', type(exc).__name__, file=sys.stderr)
     phase = 'command'
     mark('acl' if cmd[0] == '/opt/lab-slurm/bin/lab-shared-mps' else 'exec')
     try:

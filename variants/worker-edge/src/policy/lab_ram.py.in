@@ -105,7 +105,7 @@ def sample(node=None):
         try:
             import lab_failure_feed
 
-            out.setdefault('_job_events', []).extend(lab_failure_feed.sample(node))
+            out.setdefault('_job_events', []).extend(lab_failure_feed.sample(node, out))
         except Exception as exc:
             print('failure diagnostics unavailable', type(exc).__name__, flush=True)
         try:

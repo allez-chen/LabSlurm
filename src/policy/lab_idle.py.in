@@ -14,6 +14,8 @@ LABEL = {
     'start': '尚未检测到 GPU 进程',
     'low': '显存已占用，整卡计算活跃度低',
     'quiet': '计算和读写活动低',
+    'startup_nfs': '启动阶段反复观察到线程等待 NFS',
+    'startup_io': '启动阶段 I/O 等待压力较高',
     'nfs': '持续等待 NFS 存储',
 }
 
@@ -24,6 +26,32 @@ def read(p):
         return v if isinstance(v, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def thread_wait(pid_path, stop, budget):
+    # Only inspect stacks of blocked threads. Vanishing threads are normal.
+    try:
+        for task in (pid_path / 'task').iterdir():
+            if budget[0] <= 0 or time.monotonic() >= stop:
+                break
+            budget[0] -= 1
+            try:
+                if (task / 'stat').read_text().rsplit(')', 1)[1].split()[0] == 'D':
+                    if 'nfs' in (task / 'stack').read_text().lower():
+                        return True
+            except (OSError, IndexError):
+                continue
+    except OSError:
+        pass
+    return False
+
+
+def io_pressure(path):
+    try:
+        line = (path / 'io.pressure').read_text().splitlines()[0]
+        return int(line.split('total=')[1])
+    except (OSError, ValueError, IndexError):
+        return None
 
 
 def observe(groups):
@@ -42,6 +70,7 @@ def observe(groups):
                 continue
             cpu = io = 0
             nfs = False
+            budget = [512]
             count = 0
             for pid in sorted(pids):
                 if time.monotonic() > stop:
@@ -57,12 +86,12 @@ def observe(groups):
                     cpu += int(fields[11]) + int(fields[12])
                     io += int(usage['rchar']) + int(usage['wchar'])
                     count += 1
-                    if fields[0] == 'D' and 'nfs' in (p / 'stack').read_text().lower():
-                        nfs = True
+                    if not nfs:
+                        nfs = thread_wait(p, stop, budget)
                 except (FileNotFoundError, ProcessLookupError):
                     pass
             if count:
-                result[jid] = [path.stat().st_ino, cpu / ticks, io, nfs]
+                result[jid] = [path.stat().st_ino, cpu / ticks, io, nfs, io_pressure(path)]
         except (OSError, IndexError, ValueError, KeyError):
             continue
     return result
@@ -95,7 +124,8 @@ def running():
 
 
 def transition(prev, ts, identity, metrics, cards):
-    inode, cpu, io, nfs = metrics
+    inode, cpu, io, nfs = metrics[:4]
+    pressure = metrics[4] if len(metrics) > 4 else None
     if prev.get('key') != identity or not 0 <= ts - prev.get('ts', 0) <= GAP:
         prev = {}
     if prev.get('ts') == ts:
@@ -114,10 +144,28 @@ def transition(prev, ts, identity, metrics, cards):
         reason = 'low'
     elif low and quiet:
         reason = 'quiet'
+    curr['pressure'] = pressure
+    old = prev.get('pressure')
+    stalled = (dt > 0 and old is not None and pressure is not None
+               and 0.20 <= (pressure - old) / (dt * 1000000) <= 1.05)
+    # A busy neighbour masks low card utilization. The early warning only
+    # claims observed waits, never absence of progress or individual GPU load.
+    if 0 <= ts - identity[1] < 1800:
+        observations = [(t, kind) for t, kind in prev.get('waits', []) if ts - t <= 90]
+        observations.append((ts, 'nfs' if nfs else 'io' if stalled else ''))
+        curr['waits'] = observations[-8:]
+        hits = [t for t, kind in observations if kind]
+        if (nfs or stalled) and len(hits) >= 3 and hits[-1] - hits[0] >= 30:
+            explicit = sum(kind == 'nfs' for _, kind in observations)
+            curr['reason'] = 'startup_nfs' if explicit >= 3 else 'startup_io'
+            curr['since'] = prev.get('since', hits[0]) if prev.get('reason') == curr['reason'] else hits[0]
+            return curr
     if nfs and (not context or low):
         curr['nfs_since'] = prev.get('nfs_since', ts)
         if ts - curr['nfs_since'] >= 300:
             reason = 'nfs'
+    if prev.get('reason', '').startswith('startup_'):
+        prev = {}
     if reason:
         curr['reason'] = reason
         curr['since'] = prev.get('since', curr.get('nfs_since', ts) if reason == 'nfs' else ts)
@@ -181,7 +229,7 @@ def alerts(rows=None, now=None):
     return {
         j: r
         for j, r in rows.items()
-        if r.get('reason') in LABEL and -2 <= now - r['ts'] <= GAP and r['ts'] - r['since'] >= WEB
+        if r.get('reason') in LABEL and -2 <= now - r['ts'] <= GAP and r['ts'] - r['since'] >= (30 if r['reason'].startswith('startup_') else WEB)
     }
 
 
@@ -201,7 +249,8 @@ def badge(j, rows):
     age = r['ts'] - r['since']
     label = LABEL[r['reason']]
     color = 'var(--warn-fg)' if age < MAIL else 'var(--err-fg)'
-    return f'<span class="td-sub" style="display:block;color:{color}">#{jid} · {label} · {age//60} 分钟</span>'
+    duration = f'{age} 秒' if age < 60 else f'{age//60} 分钟'
+    return f'<span class="td-sub" style="display:block;color:{color}">#{jid} · {label} · {duration}</span>'
 
 
 def poll():
