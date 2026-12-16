@@ -225,6 +225,7 @@ tests/test_direct_warning.py
 tests/test_disk_walk.py
 tests/test_distribution.py
 tests/test_enrollment.py
+tests/test_eta_shadow.py
 tests/test_forecast.py
 tests/test_input_check.py
 tests/test_links.py
@@ -247,6 +248,12 @@ tests/test_web_policy.py
 tests/test_web_session.cjs
 tests/test_whole_gpu.py
 tools/dependencies.py
+tools/eta-probe.service
+tools/eta-probe.timer
+tools/eta-shadow.service
+tools/eta-shadow.timer
+tools/eta_probe.py
+tools/eta_shadow.py
 tools/lab-release.service
 tools/lab-release.timer
 tools/lab.py

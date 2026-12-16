@@ -1,0 +1,6 @@
+[Unit]
+Description=Sample current log counters once per minute
+[Timer]
+OnActiveSec=1
+OnUnitActiveSec=60
+AccuracySec=2

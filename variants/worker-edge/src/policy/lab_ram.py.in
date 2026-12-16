@@ -120,6 +120,15 @@ def sample(node=None):
                             and 0 <= time.time() - points[j][-1][0] <= 120}
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         pass
+    # Isolated shadow measurements. Never write these to the scheduling progress channel.
+    try:
+        raw = Path('/run/lab-eta-probe/sample.json').read_bytes()
+        if len(raw) <= 16384:
+            measured = json.loads(raw)
+            out['_eta_shadow'] = {j: measured[j] for j in groups if j in measured
+                                  and 0 <= time.time() - measured[j][1] <= 120}
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        pass
     return out
 
 

@@ -1,0 +1,21 @@
+[Unit]
+Description=Sample training counters for offline ETA evaluation
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/eta/eta_probe.py
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+NoNewPrivileges=yes
+ReadWritePaths=/run/lab-eta-probe
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_SETGID CAP_SETUID CAP_CHOWN
+UMask=0077
+MemoryMax=96M
+CPUQuota=20%
+IOSchedulingClass=idle
+Nice=18
+TimeoutStartSec=15
+LimitCORE=0
