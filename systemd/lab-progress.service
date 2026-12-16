@@ -5,7 +5,7 @@ After=lab-progress.socket
 [Service]
 User=slurm
 Group=slurm
-ExecStart=/usr/bin/python3 -IB /usr/local/bin/lab-progress --serve
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab-progress --serve
 RuntimeDirectory=lab-progress
 RuntimeDirectoryMode=0700
 UMask=0077

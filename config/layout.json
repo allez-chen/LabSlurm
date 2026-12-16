@@ -2343,7 +2343,7 @@
       "worker",
       "edge"
     ],
-    "path": "/usr/local/bin/lab-progress",
+    "path": "/opt/lab-slurm/bin/lab-progress",
     "source": "src/commands/lab-progress",
     "mode": "0o755"
   },
