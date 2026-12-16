@@ -88,6 +88,23 @@ class Forecast(unittest.TestCase):
         self.assertEqual(f.forecast('1', 0, 500, 9999, [], {}, matched=matched)['eta'], 1500)
         self.assertIsNone(f.forecast('1', 0, 1600, 9999, [], {}, matched=matched))
 
+    def test_display_quality_is_not_a_scheduling_override(self):
+        def estimate(key, times, deadline=2000):
+            pool = {key: [(x, True, str(i), 0) for i, x in enumerate(times)]}
+            return f.forecast('a', 0, 100, deadline, [key], pool)
+
+        self.assertTrue(estimate('node:x', [500] * 8)['low_confidence'])
+        self.assertTrue(estimate('exact:x', [500] * 3)['low_confidence'])
+        self.assertTrue(estimate('repeat:x', [200] * 4 + [800] * 4)['low_confidence'])
+        exact = estimate('exact:x', [500] * 6)
+        self.assertFalse(exact['low_confidence'])
+        self.assertFalse(exact['capped'])
+        self.assertEqual(exact['eta'], 500)
+        self.assertTrue(estimate('exact:x', [500] * 6, 450)['capped'])
+        points = [[60 * i, i, 20] for i in range(6)]
+        self.assertTrue(f.forecast('a', 0, 120, 2000, [], {}, points[:3])['low_confidence'])
+        self.assertFalse(f.forecast('a', 0, 300, 2000, [], {}, points)['low_confidence'])
+
     def test_pipeline(self):
         live = {
             '1': dict(

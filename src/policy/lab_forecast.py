@@ -105,7 +105,7 @@ def conditional(rows, age, skip):
     return n, completed, curve
 
 
-def progress(points, start, now):
+def _progress_signal(points, start, now):
     """Use only recent, increasing wall-clock observations for this incarnation."""
     if not isinstance(points, list) or not points:
         return None
@@ -134,7 +134,14 @@ def progress(points, start, now):
             rates.append((current - first[1]) / (last - first[0]))
     if not rates or max(rates) > 3 * min(rates):
         return None
-    return max(1, math.ceil((total - current) / median(rates)) - (now - last))
+    seconds = max(1, math.ceil((total - current) / median(rates)) - (now - last))
+    weak = len(rows) < 6 or last - rows[0][0] < 300 or max(rates) > 1.5 * min(rates)
+    return seconds, weak
+
+
+def progress(points, start, now):
+    signal = _progress_signal(points, start, now)
+    return signal[0] if signal else None
 
 
 def sharing(past):
@@ -185,8 +192,9 @@ def forecast(job, start, now, deadline, groups, pools, points=(), matched=None):
     if cap <= 0 or age < 0:
         return None
     slowdown = 1.0
-    remaining = progress(points, start, now)
-    if remaining:
+    signal = _progress_signal(points, start, now)
+    if signal:
+        remaining, weak = signal
         # Observed speed already includes contention. Use a wide planning band.
         probs = [min(1.0, max(0.0, h / remaining - 0.5)) for h in HORIZONS]
         method, n = 'progress', len(points)
@@ -197,10 +205,17 @@ def forecast(job, start, now, deadline, groups, pools, points=(), matched=None):
         method, n, curve, slowdown = prior
         probs = [max((v for t, v in curve if t <= h), default=0.0) for h in HORIZONS]
         remaining = next((t for t, v in curve if v >= 0.5), cap)
+        # Display flags only. Keep the existing queue ranking and probability curve.
+        lower = next((t for t, v in curve if v >= 0.25), 0)
+        upper = next((t for t, v in curve if v >= 0.75), None)
+        weak = (method not in ('exact', 'repeat', 'matched') or n < 6
+                or upper is None or upper > 2 * lower)
     return dict(
         method=method,
         n=n,
         eta=now + min(remaining, cap),
+        capped=remaining >= cap,
+        low_confidence=weak,
         slowdown=1.0 if method == 'progress' else round(slowdown, 3),
         prob=[1.0 if h >= cap else round(p, 5) for h, p in zip(HORIZONS, probs)],
     )

@@ -403,11 +403,19 @@ COMMON_CSS += r"""
   [data-lab-scroll=queue] td:nth-child(4){grid-area:who}
   [data-lab-scroll=queue] td:nth-child(5){grid-area:status;max-width:37vw}
   [data-lab-scroll=queue] td:nth-child(6){grid-area:time}
-  [data-lab-scroll=queue] td:nth-child(6):before{content:"时长"}
+  [data-lab-scroll=queue] td:nth-child(6):before{content:"已用时间";margin-right:6px}
+  [data-queue=running] td:nth-child(5):before{content:"已运行 ";min-width:0}
+  [data-queue=running] td:nth-child(6):before{content:"预计剩余时间"}
+  [data-queue=pending] td:nth-child(5):before{content:"提交 ";min-width:0}
+  [data-queue=pending] td:nth-child(6):before{content:"累计排队"}
+  [data-queue=pending] td:nth-child(6) .lab-timing+.lab-timing{margin-left:6px}
   [data-lab-scroll=queue] td:nth-child(7){grid-area:node}
   [data-lab-scroll=queue] td:nth-child(7):before{content:"节点"}
   [data-lab-scroll=queue] td:nth-child(8){grid-area:mode}
   [data-lab-scroll=queue] td:nth-child(8):before{content:"并行"}
+  [data-queue=paused] td:nth-child(8):before,[data-queue=other] td:nth-child(8):before{content:"执行"}
+  [data-queue=configuring] td:nth-child(8):before{content:"配置"}
+  [data-queue=finishing] td:nth-child(8):before{content:"释放"}
   [data-lab-scroll=queue] td:nth-child(9){grid-area:res;text-align:left!important}
   [data-lab-scroll=queue] td:nth-child(9):before{content:"资源"}
   [data-lab-scroll=queue] td:before{display:inline-block;min-width:40px}
@@ -866,6 +874,9 @@ COMMON_JS += r"""<script>
       tr.hidden=!!q&&!Array.from(tr.cells).some(td=>td.textContent.toLowerCase().includes(q));
       if(!tr.hidden)found=true;
     }
+    for(const panel of document.querySelectorAll('.queue-section')){
+      panel.hidden=!!q&&!panel.querySelector('tbody tr:not([hidden])');
+    }
     document.getElementById('mobile-empty').hidden=!q||found;
   }
   function refreshMobile(){
@@ -899,3 +910,9 @@ COMMON_JS += r"""<script>
   window.refreshLabMobile=prepare;
 })();
 </script>"""
+
+COMMON_CSS += """
+.queue-section[hidden]{display:none}
+.queue-section .eta-warning{color:var(--warn-fg);white-space:nowrap}
+.queue-section th:last-child{text-align:right}
+"""

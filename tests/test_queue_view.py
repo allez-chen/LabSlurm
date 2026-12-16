@@ -78,6 +78,34 @@ class Queue(unittest.TestCase):
         block.start()
         self.addCleanup(block.stop)
 
+    def test_estimate_scope_freshness_and_rounding(self):
+        entry = dict(start=NOW-100, node=A, eta=NOW+3782, capped=False, low_confidence=False)
+        with tempfile.TemporaryDirectory() as folder, patch.object(views, 'FORECAST_FILE', Path(folder)/'forecast'):
+            self.assertEqual(views.forecasts(NOW), {})
+            views.FORECAST_FILE.write_text(views.json.dumps(dict(ts=NOW, jobs={'1': entry})))
+            self.assertEqual(views.forecasts(NOW+61), {})
+            self.assertEqual(views.forecasts(NOW-1), {})
+            data = views.forecasts(NOW)
+            show = lambda: views.remaining(job(1), NOW-100, NOW, data)
+            self.assertIn('1 小时 3 分钟', show())
+            self.assertNotIn('高偏差', show())
+            data['1'].update(low_confidence=True, eta=NOW+15)
+            self.assertIn('不足 1 分钟', show())
+            self.assertIn('高偏差', show())
+            for bad in [dict(start=NOW-200), dict(node=B), dict(eta=NOW), dict(capped=True)]:
+                data['1'] = dict(entry, **bad)
+                self.assertIn('暂无估计', show())
+
+    def test_sections(self):
+        codes = ['ST','S','R','PD','CF','CG','UNKNOWN']
+        rows = {}
+        for code in codes:
+            rows.setdefault(views.section(code), []).append('<tr></tr>')
+        html = views.panels(rows)
+        self.assertEqual(html.count('<thead>'), 6)
+        self.assertLess(html.index('queue-paused'), html.index('queue-running'))
+        self.assertNotIn('queue-paused', views.panels({'pending': ['<tr></tr>']}))
+
     def test_active_order_no_truncation(self):
         running = [job(i) for i in range(63, 2, -1)]
         rows = running + [
@@ -334,6 +362,14 @@ class Preferences(unittest.TestCase):
                     'class="seg-btn active" name="view" type="submit" value="all">全集群队列', initial
                 )
                 self.assertEqual(len(ended_ids(initial)), 10)
+                running = initial.split('id="queue-running">')[1].split('</section>')[0]
+                pending = initial.split('id="queue-pending">')[1].split('</section>')[0]
+                self.assertIn('预计剩余时间', running)
+                self.assertNotIn('排队', running)
+                self.assertIn('累计排队', pending)
+                self.assertNotIn('预计剩余时间', pending)
+                self.assertEqual(running.count('id="job-'), 25)
+                self.assertEqual(pending.count('id="job-'), 2)
                 self.assertFalse(views.snapshot())
                 self.request(module, post, dict(self.form, page='/', view='mine'))
                 personal = self.request(module, '/jobs').body

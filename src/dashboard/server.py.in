@@ -1271,14 +1271,14 @@ TABLE_SCROLL_JS = r'''
   function tableOffsets() {
     const offsets = {};
     for (const el of document.querySelectorAll('[data-lab-scroll]')) {
-      offsets[el.dataset.labScroll] = el.scrollLeft;
+      offsets[el.dataset.queue || el.dataset.labScroll] = el.scrollLeft;
     }
     return offsets;
   }
   function restoreTables(offsets) {
     if (!offsets) return;
     for (const el of document.querySelectorAll('[data-lab-scroll]')) {
-      const x = offsets[el.dataset.labScroll];
+      const x = offsets[el.dataset.queue || el.dataset.labScroll];
       if (Number.isFinite(x)) el.scrollLeft = x;
     }
   }
@@ -1839,23 +1839,31 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
         if st.get('queue_error')
         else ''
     )
-    job_rows = []
+    job_rows = {}
+    estimates = views.forecasts(now)
     wait_cells = lab_queue_wait.cells(real_jobs, st.get('slurm_nodes', {}), now, st.get('nodes'))
     ref_data = storage_view.reports(real_jobs)
     idle_rows = lab_idle.alerts()
     for j in real_jobs:
-        waiting = je.live_wait(j, snap['rows'].get(str(j['id'])), now)
-        timing = (
-            f'<span class="lab-timing">已等 {waiting}</span>'
-            if j['state'] == 'PD'
-            else f'<span class="lab-timing">{html.escape(j["time"])}</span><span class="td-sub">排队 {waiting}</span>'
-        )
-        if mine_mode:
-            timing = views.position(j, ranks) + timing
         st_code = (j["state"] or "").strip().upper()
-        j_st_lbl, j_st_kind, j_st_tip = state_meta_map.get(
-            st_code, (j["state"], "warn", "Slurm 作业状态")
-        )
+        section = views.section(st_code)
+        elapsed = f'<span class="lab-timing">{html.escape(j["time"])}</span>'
+        if st_code == 'R':
+            status_cell = elapsed
+            timing = views.remaining(j, je.epoch(j.get('started')), now, estimates)
+        elif st_code == 'PD':
+            status_cell = je.stamp(je.epoch(j.get('submitted')), True)
+            waiting = je.live_wait(j, snap['rows'].get(str(j['id'])), now)
+            timing = f'<span class="lab-timing">{waiting}</span>'
+            if mine_mode:
+                timing = views.position(j, ranks) + timing
+        else:
+            label, kind, tip = state_meta_map.get(st_code, (st_code, "warn", "Slurm 作业状态"))
+            status_cell = (
+                f'<span class="chip {kind}" title="{html.escape(tip)}">'
+                f'<span class="dot {kind}"></span>{html.escape(label)}</span>'
+            )
+            timing = elapsed
         u_disp = identity_label(j["user"], j.get("node", ""))
         cpu_text = ''
         if mine_mode and sess and j.get('user') == sess.get('primary_user') and st_code == 'R':
@@ -1930,10 +1938,10 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
                 '<span class="chip violet"><span class="dot violet"></span>未开启 · 申请整卡</span>'
             )
         else:
-            sh_lbl = f"预设 {j_sh} 分片" if j_sh else "排队中"
-            j_par_td = (
-                f'<span class="chip neutral"><span class="dot neutral"></span>排队中 · {sh_lbl}</span>'
-            )
+            sh_lbl = f"申请 {j_sh} 分片" if j_sh else "待分配"
+            if st_code != 'PD':
+                sh_lbl = '待检测'
+            j_par_td = f'<span class="chip neutral">{sh_lbl}</span>'
 
         res_parts = []
         if jc.get("req_gpu"):
@@ -1975,13 +1983,12 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
         if location is None:
             note = storage_view.job_note(j, ref_data.get(str(j["id"])))
             location = f"<td class='mono'>{html.escape(node_gpu_disp)}{note}</td>"
-        job_rows.append(
+        job_rows.setdefault(section, []).append(
             f"{row_tag}<td class='mono num'>{html.escape(j['id'])}</td>"
             f"{part_td}"
             f"<td class='mono'>{html.escape(j['name'])}</td>"
             f"<td class='mono' title='登录名 {html.escape(j['user'])}'>{html.escape(u_disp)}</td>"
-            f"<td><span class='chip {j_st_kind}' title='{html.escape(j_st_tip)}'><span class='dot {j_st_kind}'></span>{html.escape(j_st_lbl)}</span>"
-            + "</td>"
+            f"<td class='num'>{status_cell}</td>"
             f"<td class='mono num'>{timing}</td>"
             f"{location}"
             f"<td>{j_par_td}{cpu_text}{lab_idle.badge(j,idle_rows)}</td>"
@@ -2007,15 +2014,6 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
             "<a class='btn btn-primary' href='/account'>登录查看用卡统计</a></div>"
         )
 
-    queue_title = (
-        f"Slurm 作业队列 — {html.escape(identity_label(selected_user))}"
-        if selected_user
-        else "Slurm 作业队列"
-    )
-    queue_meta = "" if selected_user else f"已折叠 {len(hold_jobs)} 条系统存量保护占位"
-    stopped_count = sum(j["state"] in ("ST", "S") for j in real_jobs)
-    if stopped_count:
-        queue_meta = f"暂停或挂起 {stopped_count} 项" + (" · " + queue_meta if queue_meta else "")
     cur_jobs_path = (
         "/jobs?mine=1"
         if mine_mode
@@ -2041,16 +2039,7 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
   <div class="kpi-cell"><div class="kpi-label"><span class="dot ok"></span>MPS 并行作业</div><div class="kpi-val num">{mps_cnt}</div><div class="kpi-foot">已启用跨用户共享 MPS 与显存硬隔离</div></div>
   <div class="kpi-cell"><div class="kpi-label"><span class="dot neutral"></span>系统存量保护占位</div><div class="kpi-val num">{len(hold_jobs)}</div><div class="kpi-foot">已自动从下方用户队列折叠</div></div>
 </div>
-<div class="panel">
-  <div class="panel-head">
-    <div class="panel-title-group"><h3 class="panel-title">{queue_title}</h3>{f'<span class="panel-meta">{queue_meta}</span>' if queue_meta else ''}</div>
-    <span class="tag-mono">CR_LLN · LL_SHARED_GRES</span>
-  </div>
-  <div class="table-wrap" data-lab-scroll="queue"><table class="data-table">
-    <thead><tr><th>JobID</th><th>分区</th><th>任务名</th><th>用户</th><th>状态</th><th title="从提交到实际启动，未启动则统计至当前时间，含挂起等待">运行 / 累计排队</th><th>节点 / 等待原因</th><th>并行优化 (MPS)</th><th class="text-right">分配资源</th></tr></thead>
-    <tbody>{''.join(job_rows) or '<tr><td colspan=9 style="color:var(--text-muted)">当前无用户排队或运行任务</td></tr>'}</tbody>
-  </table></div>
-</div>
+{views.panels(job_rows)}
 {recent_html}
 {history_card}
 </div>

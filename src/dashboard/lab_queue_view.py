@@ -159,3 +159,75 @@ def switch(page, sess, selected, mine_mode, label):
       <button class="{public_class}" name="view" type="submit" value="all">{public_label}</button>
       <button class="{mine_class}" name="view" type="submit" value="mine">仅看我的任务 ({title})</button>
     </form>"""
+
+
+FORECAST_FILE = Path('/var/lib/lab-auto/forecast.json')
+
+
+def forecasts(now):
+    """One local snapshot per page. Do not append the private file to the public API."""
+    try:
+        data = json.loads(FORECAST_FILE.read_bytes())
+        if (isinstance(data, dict) and type(data.get('ts')) is int
+                and 0 <= now - data['ts'] <= 60 and isinstance(data.get('jobs'), dict)):
+            return data['jobs']
+    except (OSError, ValueError, RecursionError):
+        pass
+    return {}
+
+
+def remaining(job, start, now, estimates):
+    row = estimates.get(str(job['id']))
+    if (not start or start > now or not isinstance(row, dict)
+            or row.get('start') != start or row.get('node') != job.get('node')
+            or row.get('capped') is not False or type(row.get('eta')) is not int
+            or row['eta'] <= now):
+        return '<span class="td-sub">暂无估计</span>'
+    seconds = row['eta'] - now
+    hours, minutes = divmod((seconds + 30) // 60, 60)
+    parts = []
+    if hours:
+        parts.append(f'{hours} 小时')
+    if minutes:
+        parts.append(f'{minutes} 分钟')
+    text = ' '.join(parts) if seconds >= 60 else '不足 1 分钟'
+    hint = '' if row.get('low_confidence') is False else (
+        '<span class="td-sub eta-warning">高偏差</span>'
+    )
+    return f'<span class="lab-timing">{text}</span>{hint}'
+
+
+# Keep the first four columns stable across desktop tables and mobile cards.
+_SECTIONS = {
+    'paused': ('已暂停与挂起', '状态', '已运行', '节点 / GPU', '执行情况', '占用资源'),
+    'running': ('运行中', '已运行', '预计剩余时间', '节点 / GPU', '并行优化 (MPS)', '分配资源'),
+    'pending': ('排队中', '提交时间', '累计排队', '等待原因', '并行请求', '申请资源'),
+    'configuring': ('配置中', '状态', '已用时间', '目标节点', '配置情况', '申请资源'),
+    'finishing': ('收尾中', '状态', '已运行', '节点 / GPU', '释放情况', '分配资源'),
+    'other': ('其他状态', '状态', '已用时间', '节点', '执行情况', '资源'),
+}
+_BY_STATE = {'ST': 'paused', 'S': 'paused', 'R': 'running', 'PD': 'pending',
+             'CF': 'configuring', 'CG': 'finishing'}
+
+
+def section(state_code):
+    return _BY_STATE.get(state_code, 'other')
+
+
+def panels(rows):
+    sections = []
+    for key, (title, *fields) in _SECTIONS.items():
+        jobs = rows.get(key)
+        if not jobs:
+            continue
+        headers = ''.join(f'<th scope="col">{name}</th>' for name in
+                          ['作业号', '分区', '任务名', '用户', *fields])
+        sections.append(
+            f'<section class="panel queue-section" id="queue-{key}">'
+            f'<div class="panel-head"><h3 class="panel-title">{title}'
+            f' <span class="panel-meta num">{len(jobs)} 项</span></h3></div>'
+            f'<div class="table-wrap" data-lab-scroll="queue" data-queue="{key}">'
+            f'<table class="data-table" aria-label="{title}"><thead><tr>{headers}</tr></thead>'
+            f'<tbody>{"".join(jobs)}</tbody></table></div></section>'
+        )
+    return ''.join(sections) or '<div class="notice info">当前没有符合条件的作业</div>'
