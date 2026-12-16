@@ -250,6 +250,19 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
                 if(sscanf(p,"%u %d",&id,&tag)==2 && id==job->job_id) {mps=tag;break;}
         }
     }
+    /* Only the controller can set AdminComment. A loan uses the last free
+     * physical shares and must fit exactly one additional 4 GiB share. */
+    bool loan=job->admin_comment && !strncmp(job->admin_comment,"lv1:",4);
+    unsigned lid=0,li=0,lwidth=0,lsig=0;
+    long lsubmit=0,expires=0;
+    char lnode[72],extra_char;
+    if(loan && (whole || !auto_mode || mps!=1 || job->restart_cnt || !job->details ||
+       job->user_id!=@@DISPATCH_UID@@ ||
+       sscanf(job->admin_comment,"lv1:%u:%ld:%71[a-zA-Z0-9_.-]:%u:%u:%u:%ld%c",
+              &lid,&lsubmit,lnode,&li,&lwidth,&lsig,&expires,&extra_char)!=7 ||
+       lid!=job->job_id || job->details->submit_time!=lsubmit || strcmp(lnode,node) ||
+       expires<now || expires>now+25 || li>=32 || lwidth<2 || lwidth>24 ||
+       js->gres_per_node!=lwidth-1 || (vram+3)/4!=lwidth))return -1;
     unsigned allowed=lab_allowed_cards(job,node);
     retry_grant grants[LAB_RETRIES],who={0};
     int length=lab_load_grants(grants);
@@ -319,7 +332,12 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
         bool full_width=whole || (js->gres_per_node==ns->topo_gres_cnt_avail[t]);
         int nominal=hw->vram_gib;
         if(full_width && (n || shards || mode!=0)) LAB_DENY("full_busy")
-        if(vram>nominal || (!whole && vram>4*js->gres_per_node)) LAB_DENY("request_width")
+        if(loan && (t!=li || mode!=1 || !n || external || sig!=lsig || !sig ||
+           held || waiting || claim>=0 || (fence.stage && fence.index==t) ||
+           ns->topo_gres_cnt_avail[t]!=shards+lwidth-1 ||
+           observed>now || now-observed>20 || free_mb<(int)(lwidth+1)*4096))
+            LAB_DENY("vram_loan")
+        if(vram>nominal || (!whole && !loan && vram>4*js->gres_per_node)) LAB_DENY("request_width")
         if(full_width && external==1) LAB_DENY("external_busy")
         if(external && !full_width &&
            (uint64_t)free_mb < (js->gres_per_node+held+waiting)*LAB_SLICE_GIB*1024+2048)
@@ -448,7 +466,7 @@ static bool lab_ram_admit(job_record_t *job,const char *node,uint64_t allocated)
 
 static bool lab_filter(list_t *socks,job_record_t *job,const char *node,uint64_t allocated)
 {
-    if(!lab_active()) return true;
+    if(!lab_active())return !(job->admin_comment && !strncmp(job->admin_comment,"lv1:",4));
     if(!lab_ram_admit(job,node,allocated)){info("lab-placement job=%u node=%s reject=ram_admission",job->job_id,node);return false;}
     list_itr_t *it=list_iterator_create(socks);
     sock_gres_t *sg;

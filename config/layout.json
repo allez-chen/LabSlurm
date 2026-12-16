@@ -2427,5 +2427,27 @@
     "path": "/usr/local/libexec/lab-gpu-activity/lab_vram_probe.py",
     "source": "src/telemetry/lab_vram_probe.py",
     "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_vram_loan.py",
+    "source": "src/policy/lab_vram_loan.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-vram-guard.service",
+    "source": "systemd/lab-vram-guard.service.in",
+    "mode": "0o644"
   }
 ]

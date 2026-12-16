@@ -1,4 +1,4 @@
-"""Private VRAM profiles and counterfactuals. Never publish scheduler offers."""
+"""Private VRAM measurements; any live offer requires separate controller validation."""
 import math
 from collections import Counter, defaultdict
 from statistics import median
@@ -73,11 +73,11 @@ def finish(r, end, state):
 
 
 def predict(history):
-    # No extrapolation from censored or still-running jobs. This is advice only.
+    # Incomplete runs can raise the safety floor but cannot certify a profile.
     peaks = [v['peak'] for v in history if v['complete']]
-    bad = any(v.get('oom') or v.get('rising') for v in history)
+    bad = any(v.get('oom') or v.get('rising') or v.get('clients', 1) != 1 for v in history)
     high = max((v['peak'] for v in history), default=0)
-    return dict(runs=len(peaks), peak_p95=quant(peaks, .95), observed_max=high,
+    return dict(oom=any(v.get('oom') for v in history), runs=len(peaks), peak_p95=quant(peaks, .95), observed_max=high,
                 predicted_mib=max(high + 1024, math.ceil(high * 1.1)) if high else None,
                 evidence='risk' if bad else 'limited' if len(peaks) < 3 else 'historical')
 
@@ -126,8 +126,8 @@ def ingest_packets(state, now, live, ram):
                         ingest(r, ts, mib, clients)
         for j, t, code in payload.get('_job_events', []):
             if isinstance(code, str) and code.endswith(':gpu_oom'):
-                for r in active.values():
-                    if r['node'] == node and r['job'] == str(j) and r['start'] <= t:
+                for r in list(active.values()) + list(state.get('past', {}).values()):
+                    if r['node'] == node and r['job'] == str(j) and code == 'diag:' + str(r['start']) + ':gpu_oom' and r['start'] <= t:
                         r['oom'] = True
 
 
@@ -148,6 +148,9 @@ def advance(state, live, ram, done, now):
     for r in state['past'].values():
         by_key[r['key']].append(r)
     profiles = {k: predict(group) for k, group in by_key.items()}
+    for key, expiry in state.get('prior_oom', {}).items():
+        if expiry > now:
+            profiles.setdefault(key, predict([])).update(oom=True, evidence='risk')
     current = {}
     for r in active.values():
         if now - r['last'] > 45:
@@ -162,7 +165,7 @@ def advance(state, live, ram, done, now):
     return dict(ts=now, active=current, profiles=profiles, archived=len(state['past']))
 
 
-def shadow(now, report, traces, queue, gpu, alloc, reserve=3072):
+def shadow(now, report, traces, queue, gpu, alloc, reserve=4096):
     rows = []
     for node, packet in gpu.items():
         if not packet.get('probe_ok') or not packet.get('apps_query_ok'):
@@ -200,6 +203,10 @@ def shadow(now, report, traces, queue, gpu, alloc, reserve=3072):
                     notes.append('capacity')
                 if len(series) < 300:
                     notes.append('short_window')
+                if any(now - r.get('start', now) < 900 for r in resident):
+                    notes.append('startup')
+                if any(r.get('oom') for r in resident):
+                    notes.append('gpu_oom')
                 if any(r.get('rising') for r in resident):
                     notes.append('growth')
                 if any(r.get('evidence') != 'historical' for r in resident):
@@ -208,17 +215,20 @@ def shadow(now, report, traces, queue, gpu, alloc, reserve=3072):
                     notes.append('client_count')
                 if g.get('legacy_pids'):
                     notes.append('external_context')
-                if sum(r.get('projection_mib', 0) for r in resident) + incoming + reserve > total:
+                overhead = max(0, series[0][1] - sum(r.get('current', 0) for r in resident))
+                if overhead + sum(r.get('projection_mib', 0) for r in resident) + incoming + reserve > total:
                     notes.append('projected_peak')
-                if not request.get('mps') or not all('M' in p.get('type','') for p in g['slurm_pids']):
+                if not request.get('mps') or not g['slurm_pids'] or not all('M' in p.get('type','') for p in g['slurm_pids']):
                     notes.append('mode')
                 key = request.get('key', '') + '.' + node + '.' + str(request.get('mps'))
                 candidate = report['profiles'].get(key, {})
+                if candidate.get('oom'):
+                    notes.append('candidate_oom')
                 if candidate.get('evidence') != 'historical':
                     notes.append('candidate_history')
                 if (candidate.get('predicted_mib') or 0) > incoming:
                     notes.append('candidate_peak')
-                rows.append(dict(node=node, gpu=g['index'], pending=request['id'], members=members,
+                rows.append(dict(node=node, gpu=g['index'], slot=int(g['slurm_idx']), pending=request['id'], members=members,
                                  request=incoming, reserved=committed, capacity=total, reasons=notes,
                                  **test))
     return dict(ts=now, memory_only=True, reserve_mib=reserve, rows=rows,

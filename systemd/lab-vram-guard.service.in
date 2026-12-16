@@ -1,0 +1,13 @@
+[Unit]
+Description=Reclaim only authorized VRAM loans at 100 MiB
+After=slurmd.service
+[Service]
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab_vram_loan.py @@LOCAL_NODE@@
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+[Install]
+WantedBy=multi-user.target

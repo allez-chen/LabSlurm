@@ -106,7 +106,12 @@ def queue_snapshot():
             start = int(datetime.datetime.fromisoformat(t).timestamp())
         except ValueError:
             start = 0
+        try:
+            submit = int(datetime.datetime.fromisoformat(submitted).timestamp())
+        except ValueError:
+            submit = 0
         out[j] = dict(
+            submitted=submit,
             st=st,
             node=n,
             start=start,
@@ -434,18 +439,21 @@ def main():
         import lab_pending as queue_parser
 
         vram = read(ROOT / 'vram-state.json')
+        vram['prior_oom'] = read(ROOT / 'vram-oom.json')
         report = lab_vram.advance(vram, live, ram, completed, now)
         save(ROOT / 'vram-state.json', vram)
         save(ROOT / 'vram-report.json', report)
-        # No hints, reservations or priority updates are derived from this replay.
+        # Keep the replay separate from authenticated, controller-only admission.
         queue = list(queue_parser.pending(snapshot))
         for request in queue:
             v = live.get(request['id'], {})
             request.update(mps=v.get('mps'), key=v.get('key', ''))
         replay = lab_vram.shadow(now, report, vram['traces'], queue, gpu, allocations)
         save(ROOT / 'vram-shadow.json', replay)
+        import lab_vram_loan
+        lab_vram_loan.dispatch(now, queue_parser, live, report, ram, queue, replay)
     except Exception:
-        logging.exception('VRAM advisory skipped')
+        logging.exception('VRAM observation or loan reconciliation skipped')
 
 
 if __name__ == '__main__':

@@ -47,6 +47,12 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(report['profiles']['h.n.1']['evidence'], 'risk')
         self.assertFalse(report['active'])
 
+    def test_historical_failure_floor(self):
+        state = dict(prior_oom={'b': 110, 'c': 108})
+        report = v.advance(state, {}, {}, {}, 109)
+        self.assertEqual(report['profiles']['b']['evidence'], 'risk')
+        self.assertNotIn('c',report['profiles'])
+
     def test_replay(self):
         self.assertIsNone(v.replay([], 96, 16, 4))
         self.assertEqual(v.replay([76], 96, 16, 4)['unsafe_samples'], 0)
@@ -71,3 +77,84 @@ class MemoryTests(unittest.TestCase):
         self.assertIn('candidate_history', row['reasons'])
         slot['hold_jids'] = ['1']
         self.assertFalse(run(points))
+
+
+class RealLoans(unittest.TestCase):
+    def setUp(self):
+        import lab_vram_loan as loan
+        self.loan = loan
+        self.tag = 'lv1:27:1700000000:gpua:0:3:997:1700000130'
+        self.jobs = {'27': ('R', 0, self.tag), '31': ('R', 0, '(null)')}
+        self.calls = []
+
+    def protect(self, free, jobs=None):
+        def ctl(uuid, command):
+            if command.startswith('terminate_client'):
+                self.calls.append(command)
+                return []
+            return ['5'] if command == 'get_server_list' else ['41', '42']
+        return self.loan.protect('gpua', 'GPU', lambda: free,
+                                 lambda pid: {41:'31', 42:'27'}[pid],
+                                 lambda: self.jobs if jobs is None else jobs, ctl,
+                                 lambda *args: self.calls.append(args))
+
+    def test_only_extra_at_threshold(self):
+        self.protect(100*1024**2+1)
+        self.protect(0, {'31': self.jobs['31']})
+        self.protect(0, {'27': ('R', 1, self.tag)})
+        self.protect(0, {'27': ('R', 0, self.tag.replace('gpua','gpub'))})
+        self.assertFalse(self.calls)
+        self.assertEqual(self.protect(100*1024**2), '27')
+        self.assertEqual(self.calls, ['terminate_client 5 42',
+                                     ('scontrol','requeuehold','incomplete','27')])
+
+    def test_token_requires_matching_alloc(self):
+        from unittest.mock import patch
+        for width, ok in [(2, True), (3, False)]:
+            data = f"{'27':14}{'R':8}{'0':8}{'gres/shard:'+str(width):36}{self.tag}"
+            with patch.object(self.loan, 'run', return_value=data):
+                self.assertEqual(self.loan.tokens()['27'][2] == self.tag, ok)
+        self.assertIsNone(self.loan.parse('28', self.tag))
+
+    def test_retry_once_with_full_allocation(self):
+        from unittest.mock import patch
+        l = self.loan
+        grant = l.parse('27', self.tag)
+        with patch.object(l, 'tokens', return_value=self.jobs), patch.object(l, 'run') as call:
+            self.jobs['27'] = ('F', 0, self.tag)
+            for code in ('host_oom:1700000120','diag:1700000120:access','xid_pid:31'):
+                l.recover('27', 'F', 0, self.tag, grant, 1700002001, [('27',1700002000,code)])
+            call.assert_not_called()
+            l.recover('27','F',0,self.tag,grant,1700002001,[('27',1700002000,'diag:1700000120:gpu_oom')])
+            call.assert_called_once_with('scontrol','requeuehold','27')
+            self.jobs['27'] = ('PD', 1, self.tag)
+            l.recover('27','PD',1,self.tag,grant,1700002010,[])
+            self.assertIn('Gres=shard:3',call.call_args_list[-2].args)
+            self.assertIn('Nice=-20000',call.call_args_list[-2].args)
+            call.assert_called_with('scontrol','release','27')
+            call.reset_mock()
+            l.recover('27','F',1,self.tag,grant,1700002001,[('27',1700002000,'diag:1700000120:gpu_oom')])
+            call.assert_not_called()
+
+    def test_admit_and_deny(self):
+        row = dict(reasons=[],request=12288,reserved=24576,capacity=32607,
+                   worst_free=4096,samples=301,members=['31'],node='gpua')
+        req = dict(id='27',mps=1,width=3,start=1000,priority=42)
+        live = {'27':dict(auto=True,vram=12),'31':dict(st='R',start=200,submitted=150,mps=1,node='gpua')}
+        report = dict(active={'31':dict(start=200,evidence='historical',clients=1,growth_mib_h={'300':0})})
+        self.jobs['27']=('PD',0,'(null)')
+        def ok(t=1100, **changes):
+            return self.loan.eligible(dict(row,**changes), req, live, report, self.jobs, 100, t)
+        self.assertTrue(ok())
+        self.assertFalse(ok(1099))
+        self.assertFalse(ok(worst_free=4095))
+        self.assertFalse(ok(reserved=28672))
+        self.assertFalse(ok(reasons=['candidate_history']))
+        for key,val in [('rising',True),('oom',True),('clients',2),('evidence','limited')]:
+            r=report['active']['31']
+            old=r.get(key)
+            r[key]=val
+            self.assertFalse(ok())
+            r[key]=old
+        live['31']['submitted']=99
+        self.assertFalse(ok())

@@ -55,7 +55,7 @@ static const char *lab_card_model(node_record_t *nr)
 static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_t demand)
 {
     if(!job->account || strncmp(job->account,"u_",2)) return ~0U;
-    unsigned masks[LAB_MAX_CARDS]={0}, used=0;
+    unsigned masks[LAB_MAX_CARDS]={0}, used=0, loans=0;
     struct lab_card cards[LAB_MAX_CARDS];
     bool incomplete=false;
     int idx;
@@ -73,10 +73,11 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
         if(j==job || !j->node_bitmap || !j->gres_list_alloc ||
            !(IS_JOB_RUNNING(j)||IS_JOB_SUSPENDED(j)||IS_JOB_COMPLETING(j)||
              IS_JOB_CONFIGURING(j))) continue;
+        bool loan=j->admin_comment && !strncmp(j->admin_comment,"lv1:",4);
         bool mine=j->account && !strcmp(j->account,job->account);
         int k=0;
         for(idx=0;(nr=next_node_bitmap(j->node_bitmap,&idx));idx++,k++){
-            if(!mine && (idx>=LAB_MAX_CARDS || !masks[idx]))continue;
+            if(!mine && !loan && (idx>=LAB_MAX_CARDS || !masks[idx]))continue;
             const char *model=mine ? lab_card_model(nr) : NULL;
             list_itr_t *gi=list_iterator_create(j->gres_list_alloc);
             gres_state_t *gs;
@@ -86,6 +87,7 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
                 gres_job_state_t *g=gs->gres_data;
                 if(!g || k>=g->node_cnt || !g->gres_bit_alloc || !g->gres_bit_alloc[k]){
                     if(idx<LAB_MAX_CARDS)masks[idx]=0;
+                    if(loan && !strcmp(nr->name,node)) loans=~0U;
                     if(mine) incomplete=true;
                     continue;
                 }
@@ -93,6 +95,7 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
                 for(int t=0;t<32 && t<bit_size(bits);t++){
                     if(!bit_test(bits,t))continue;
                     if(idx<LAB_MAX_CARDS)masks[idx]&=~(1U<<t);
+                    if(loan && !strcmp(nr->name,node))loans|=1U<<t;
                     if(!mine)continue;
                     struct lab_card item={idx,t,j->start_time,j->job_id,
                                           !strcmp(nr->name,node),model};
@@ -106,7 +109,7 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
     unsigned idle=0;
     for(unsigned i=0;i<LAB_MAX_CARDS && idle<LAB_IDLE_RELAX;i++)
         for(unsigned bits=masks[i];bits;bits&=bits-1)idle++;
-    return lab_retained(cards,used,idle,incomplete,demand);
+    return lab_retained(cards,used,idle,incomplete,demand) & ~loans;
 }
 
 static unsigned lab_allowed_cards(job_record_t *job,const char *node)

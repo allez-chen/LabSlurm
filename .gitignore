@@ -152,6 +152,7 @@
 !/src/policy/lab_slurm_gres.py
 !/src/policy/lab_storage_view.py.in
 !/src/policy/lab_vram.py
+!/src/policy/lab_vram_loan.py
 !/src/policy/lab_wait_reason.py
 !/src/telemetry/lab-gpu-probe.py.in
 !/src/telemetry/lab_cpu_agent.py.in
@@ -225,6 +226,7 @@
 !/systemd/lab-storage-guard.service.in
 !/systemd/lab-storage-guard.timer
 !/systemd/lab-vram.service
+!/systemd/lab-vram-guard.service.in
 !/systemd/slurmctld.service
 !/systemd/slurmctld.service.d/30-lan-network.conf.in
 !/systemd/slurmctld.service.d/40-ha-preflight.conf

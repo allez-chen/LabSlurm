@@ -221,17 +221,26 @@ def collect(ctx, now, alloc, prev):
         '-S',
         'now-15minutes',
         '-o',
-        'JobIDRaw,Start,End,State,AllocTRES,Account,QOS,NodeList,ElapsedRaw,Partition,JobName',
+        'JobIDRaw,Start,End,State,AllocTRES,Account,QOS,NodeList,ElapsedRaw,Partition,AdminComment,JobName',
     )
     history = {}
     holds = set()
     for x in df.splitlines():
-        j, start, end, st, t, a, q, n, sec, part, name = x.split('|', 10)
+        j, start, end, st, t, a, q, n, sec, part, admin, name = x.split('|', 11)
         if name.startswith('legacy-gpu-hold-'):
             holds.add(j)
         if n not in PART or not j.isdigit() or not epoch(start):
             continue
-        history[j] = (epoch(start), epoch(end), st, tres(t), a, q, n, part)
+        alloc_tres = tres(t)
+        if admin.startswith('lv1:'):
+            from lab_vram_loan import parse
+            loan = parse(j, admin)
+            if (loan and loan['node'] == n and
+                    str(alloc_tres.get('gres/shard')) == str(loan['width'] - 1)):
+                # Keep the original GPU price; native billing is still the
+                # smaller physical GRES allocation used for QoS conversion.
+                alloc_tres['gres/shard'] = str(loan['width'])
+        history[j] = (epoch(start), epoch(end), st, alloc_tres, a, q, n, part)
     current = {}
     starts = {}
     cards = {}
