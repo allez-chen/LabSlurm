@@ -88,3 +88,31 @@ class Release(unittest.TestCase):
                     if Path(path).name in ('AGENTS.md', 'README_SLURM.md', 'AGENT_SLURM_GUIDE.md',
                                            'nvidia-smi','install-ai-rule.sh') and 'source' in record:
                         self.assertIn('VERSION: V9.7.32', (stage/role/path[1:]).read_text())
+
+    def test_exact_release_reconciliation(self):
+        old = agent.digest(b'installed')
+        agent.approved_bytes(b'installed', old, b'new', '/target')
+        agent.approved_bytes(b'new', old, b'new', '/target')
+        with self.assertRaisesRegex(ValueError, 'local changes'):
+            agent.approved_bytes(b'unknown', old, b'new', '/target')
+        with self.assertRaisesRegex(ValueError, 'maintenance needed'):
+            agent.plan(dict(values={}, tag='v1.0', manual={'manual':old}, targets={}),
+                       {'manual':b'changed'})
+
+    def test_protect_local_fixes(self):
+        import json
+        info = dict(tag_name='v1.1', author={'id':1}, published_at='today')
+        policy = dict(owner=1, repo='demo/test', local_revision='a'*40)
+        answers = [info, {'sha':'b'*40}, {'status':'ahead'}, {'status':'behind'}]
+        with patch.object(agent, 'get', side_effect=[json.dumps(x) for x in answers]):
+            with self.assertRaisesRegex(ValueError, 'predates'):
+                agent.fetch(policy,'v1.0')
+
+    def test_wrong_role_or_tag_never_rebaselines(self):
+        import release_maintain as maintain
+        policy = dict(repo='demo/test', values=dict(LOCAL_NODE='a'),tag='v1.0',commit='b'*40)
+        evidence = dict(repo='demo/test',node='b',tag='v1.1',installed='v1.0')
+        with self.assertRaisesRegex(ValueError,'wrong repository or node'):
+            maintain.inspect(policy, evidence, vars(agent))
+        with self.assertRaisesRegex(ValueError,'retagged'):
+            maintain.inspect(policy, dict(evidence,node='a',tag='v1.0',commit='d'*40),vars(agent))

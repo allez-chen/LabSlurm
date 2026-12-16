@@ -258,6 +258,7 @@ tools/lab-release.timer
 tools/lab.py
 tools/package.py
 tools/release_agent.py
+tools/release_maintain.py
 tools/release_setup.py
 tools/repair_bound_acl.py
 tools/resources.py

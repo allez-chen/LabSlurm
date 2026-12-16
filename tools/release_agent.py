@@ -106,6 +106,11 @@ def fetch(policy, installed):
     require(re.fullmatch('[0-9a-f]{40}', commit), 'invalid revision')
     compare = json.loads(get(url + '/compare/' + commit + '...main?per_page=1'))
     require(compare['status'] in ('ahead', 'identical'), 'release not on main')
+    floor = policy.get('local_revision') or policy.get('commit')
+    if floor and floor != commit:
+        require(re.fullmatch('[0-9a-f]{40}', floor), 'invalid installed revision')
+        relation = json.loads(get(url + '/compare/' + floor + '...' + commit + '?per_page=1'))
+        require(relation['status'] in ('ahead', 'identical'), 'release predates installed fixes')
     raw = get('https://codeload.github.com/' + repo + '/tar.gz/' + commit)
     return dict(repo=repo, tag=tag, commit=commit, archive=base64.b64encode(raw).decode())
 
@@ -173,7 +178,12 @@ def replace_target(path, before, data, mode, identity):
         os.close(fd)
 
 
-def plan(policy, sources, tag=None):
+def approved_bytes(installed, expected, incoming, path):
+    """A reviewed release may already be in place. Unknown local bytes are never adopted."""
+    require(digest(installed) == expected or installed == incoming, 'local changes ' + path)
+
+
+def plan(policy, sources, tag=None, *, verified=None):
     values = dict(policy['values'], RELEASE_VERSION=display_version(tag or policy['tag']))
     # The repository cannot choose paths, permissions, command lines or site values.
     for name, expected in policy['manual'].items():
@@ -191,7 +201,9 @@ def plan(policy, sources, tag=None):
         require(stat.S_ISREG(st.st_mode) and st.st_uid == st.st_gid == 0 and st.st_nlink == 1
                 and stat.S_IMODE(st.st_mode) == spec['mode'] and not os.listxattr(p), 'metadata drift ' + path)
         old = p.read_bytes()
-        require(digest(old) == spec['sha256'], 'local changes ' + path)
+        approved_bytes(old, spec['sha256'], data, path)
+        if verified is not None:
+            verified[path] = digest(data)
         if old == data:
             continue
         if p.suffix == '.py' or 'python' in text.splitlines()[0]:
@@ -244,7 +256,7 @@ def rollback(tx):
     (ROOT / 'pending').unlink()
 
 
-def deploy(policy, packet, changes):
+def deploy(policy, packet, changes, *, reviewed=None, verified=None):
     web = policy['web'] if any(p.endswith('.py') for p in changes) else 0
     healthy(policy['web'])
     tx = Path(tempfile.mkdtemp(prefix='rollback-', dir=ROOT))
@@ -264,8 +276,15 @@ def deploy(policy, packet, changes):
         if web:
             reload_web(web)
         healthy(policy['web'])
+        if reviewed is not None:
+            policy = reviewed
+        else:
+            for path, spec in policy['targets'].items():
+                spec['sha256'] = (verified or {}).get(path, spec['sha256'])
+            policy.pop('local_revision', None)
         policy.update(tag=packet['tag'], commit=packet['commit'])
-        policy.pop('local_revision', None)
+        if policy.get('targets'):
+            check_installed(policy)
         policy.pop('local_header', None)
         atomic(ROOT / 'policy.json', canonical(policy))
         publish_version(policy)
@@ -276,7 +295,7 @@ def deploy(policy, packet, changes):
     print('Applied', packet['tag'], packet['commit'], len(changes), 'backup', tx.name)
 
 
-def check_installed(policy):
+def check_installed(policy, metadata_only=False):
     # Run even without a new release. Keep the old service running on any mismatch.
     targets = policy['targets']
     identity = '/opt/lab-slurm/bin/lab_billing_identity.py'
@@ -285,9 +304,12 @@ def check_installed(policy):
     for name, spec in targets.items():
         p = Path(name)
         meta = p.lstat()
+        parent = p.parent.stat()
+        require([parent.st_dev, parent.st_ino] == spec['parent'] and parent.st_uid == 0
+                and not parent.st_mode & 0o022, 'target directory changed ' + name)
         require(stat.S_ISREG(meta.st_mode) and meta.st_uid == meta.st_gid == 0
                 and meta.st_nlink == 1 and stat.S_IMODE(meta.st_mode) == spec['mode']
-                and meta.st_size <= MAX and digest(p.read_bytes()) == spec['sha256'],
+                and meta.st_size <= MAX and (metadata_only or digest(p.read_bytes()) == spec['sha256']),
                 'installed target drift: ' + name)
 
 
@@ -304,7 +326,7 @@ def main():
         return
     if (ROOT / 'paused').exists() or list(Path('/etc/slurm').glob('lab-controller-*.json')):
         return
-    check_installed(policy)
+    check_installed(policy, metadata_only=True)
     publish_version(policy)
     public = bytes.fromhex(policy['public'])
     outgoing = ROOT / 'outgoing'
@@ -320,20 +342,24 @@ def main():
         ), 'shared storage unavailable')
         packet = fetch(policy, policy['tag'])
         if not packet:
+            check_installed(policy)
             return
         raw = sign(packet, (ROOT / 'signing.key').read_bytes())
     else:
         if not CACHE.exists():
+            check_installed(policy)
             return
         with CACHE.open('rb') as f:
             raw = f.read(MAX + 1)
     packet = verify(raw, public, policy['repo'])
     if version(packet['tag']) <= version(policy['tag']):
+        check_installed(policy)
         return
-    changes = plan(policy, files(packet), packet['tag'])
+    verified = {}
+    changes = plan(policy, files(packet), packet['tag'], verified=verified)
     if policy['hub']:
         atomic(outgoing, raw)
-    deploy(policy, packet, changes)
+    deploy(policy, packet, changes, verified=verified)
     if policy['hub']:
         atomic(CACHE, raw, 0o644)
         outgoing.unlink()
