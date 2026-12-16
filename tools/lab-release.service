@@ -1,0 +1,18 @@
+[Unit]
+Description=Check signed LabSlurm stable releases
+After=network-online.target
+ConditionPathExists=/var/lib/lab-release/policy.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /usr/local/libexec/lab-release-agent.py
+TimeoutStartSec=180
+Nice=15
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+LimitCORE=0

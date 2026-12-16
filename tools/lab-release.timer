@@ -1,0 +1,10 @@
+[Unit]
+Description=Check LabSlurm official releases every 15 minutes
+
+[Timer]
+OnCalendar=*-*-* *:00,15,30,45:00
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

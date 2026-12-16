@@ -1,0 +1,58 @@
+import base64
+import io
+import sys
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import release_agent as agent
+
+
+class Release(unittest.TestCase):
+    def test_policy(self):
+        release = dict(tag_name='v0.4.1', author={'id':1}, published_at='today')
+        self.assertEqual(agent.select_release(release, 1, 'v0.4'), 'v0.4.1')
+        self.assertIsNone(agent.select_release(release, 1, 'v0.4.1'))
+        for key in ('draft','prerelease'):
+            self.assertIsNone(agent.select_release(dict(release, **{key:True}), 1, 'v0.4'))
+        self.assertRaises(ValueError, agent.select_release, release, 2, 'v0.4')
+        self.assertRaises(ValueError, agent.version, '../main')
+
+    def test_signed_lan_packet(self):
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+        from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+        from cryptography.exceptions import InvalidSignature
+        private = bytes(range(32))
+        public = Ed25519PrivateKey.from_private_bytes(private).public_key().public_bytes(
+            Encoding.Raw, PublicFormat.Raw)
+        packet = dict(repo='demo/lab', tag='v1.0')
+        raw = agent.sign(packet, private)
+        self.assertEqual(agent.verify(raw, public, packet['repo']), packet)
+        self.assertRaises(InvalidSignature, agent.verify, raw.replace(b'v1.0', b'v2.0'), public, packet['repo'])
+        self.assertRaises(ValueError, agent.verify, raw, public, 'another/project')
+
+    def test_no_extraction(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf,mode='w:gz') as tar:
+            tar.addfile(tarfile.TarInfo('lab-hash/../other'))
+        packet = dict(repo='demo/lab',commit='hash',archive=base64.b64encode(buf.getvalue()))
+        self.assertRaises(ValueError, agent.files, packet)
+
+    def test_failed_health_reverts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'file.py'
+            target.write_bytes(b'old')
+            policy = dict(web=0, targets={str(target):dict(parent=[0,0], sha256=agent.digest(b'old'))})
+            def write(p, before, data, mode, parent):
+                self.assertEqual(agent.digest(p.read_bytes()), before)
+                agent.atomic(p,data,mode)
+            with patch.object(agent, 'ROOT', root), patch.object(agent,'replace_target',write), \
+                    patch.object(agent,'healthy',side_effect=[None,ValueError('unhealthy')]):
+                self.assertRaises(ValueError, agent.deploy, policy, {},
+                                  {str(target):(b'old',b'new',0o600)})
+            self.assertEqual(target.read_bytes(), b'old')
+            self.assertFalse((root/'pending').exists())

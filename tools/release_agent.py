@@ -1,0 +1,308 @@
+"""Poll a stable GitHub release on the hub and apply signed LAN snapshots locally."""
+import base64
+import fcntl
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+ROOT = Path('/var/lib/lab-release')
+CACHE = Path('/shared/tools/lab-release/current.json')
+MAX = 8 * 1024 * 1024
+MARK = re.compile(r'@@([A-Z_0-9]+)@@')
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def canonical(obj):
+    return json.dumps(obj, sort_keys=True, separators=(',', ':')).encode()
+
+
+def version(tag):
+    require(re.fullmatch(r'[vV]?[0-9]{1,6}\.[0-9]{1,6}(?:\.[0-9]{1,6})?', tag), 'expected vX.Y.Z')
+    parts = [int(x) for x in tag.lstrip('vV').split('.')]
+    return tuple(parts + [0] * (3 - len(parts)))
+
+
+def atomic(path, data, mode=0o600):
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix='.release-')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        os.replace(name, path)
+        fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def get(url):
+    request = urllib.request.Request(url, headers={'User-Agent': 'LabSlurm-Release'})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        require(response.url == url, 'unexpected release redirect')
+        data = response.read(MAX + 1)
+    require(len(data) <= MAX, 'oversize response')
+    return data
+
+
+def select_release(info, owner_id, installed):
+    if info.get('draft') or info.get('prerelease') or not info.get('published_at'):
+        return None
+    require(info['author']['id'] == owner_id, 'unapproved release author')
+    tag = info['tag_name']
+    return tag if version(tag) > version(installed) else None
+
+
+def fetch(policy, installed):
+    repo = policy['repo']
+    url = 'https://api.github.com/repos/' + repo
+    try:
+        info = json.loads(get(url + '/releases/latest'))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            print('No stable release visible')
+            return
+        raise
+    tag = select_release(info, policy['owner'], installed)
+    if not tag:
+        return
+    commit = json.loads(get(url + '/commits/' + tag))['sha']
+    require(re.fullmatch('[0-9a-f]{40}', commit), 'invalid revision')
+    compare = json.loads(get(url + '/compare/' + commit + '...main?per_page=1'))
+    require(compare['status'] in ('ahead', 'identical'), 'release not on main')
+    raw = get('https://codeload.github.com/' + repo + '/tar.gz/' + commit)
+    return dict(repo=repo, tag=tag, commit=commit, archive=base64.b64encode(raw).decode())
+
+
+def sign(packet, private):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    signature = Ed25519PrivateKey.from_private_bytes(private).sign(canonical(packet))
+    return canonical(dict(packet=packet, signature=signature.hex()))
+
+
+def verify(raw, public, repo):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    require(len(raw) <= MAX, 'oversize LAN packet')
+    envelope = json.loads(raw)
+    packet = envelope['packet']
+    Ed25519PublicKey.from_public_bytes(public).verify(
+        bytes.fromhex(envelope['signature']), canonical(packet))
+    require(packet['repo'] == repo, 'wrong repository')
+    version(packet['tag'])
+    return packet
+
+
+def files(packet):
+    result = {}
+    total = 0
+    buf = base64.b64decode(packet['archive'], validate=True)
+    prefix = packet['repo'].split('/')[-1] + '-' + packet['commit'] + '/'
+    with tarfile.open(fileobj=io.BytesIO(buf), mode='r:gz') as archive:
+        for member in archive:
+            if member.isdir():
+                continue
+            name = member.name[len(prefix):]
+            total += member.size
+            require(member.name.startswith(prefix) and member.type in (tarfile.REGTYPE, tarfile.AREGTYPE)
+                    and name and not name.startswith('/') and '..' not in name.split('/')
+                    and name not in result and len(result) < 2048 and 0 <= member.size <= MAX
+                    and total <= MAX, 'invalid release member')
+            result[name] = archive.extractfile(member).read()
+    return result
+
+
+def pin(policy):
+    """Pin installation directories during trusted bootstrap, never from release input."""
+    for name, spec in policy['targets'].items():
+        p = Path(name)
+        parent = p.parent.stat()
+        require(parent.st_uid == 0 and not parent.st_mode & 0o022, 'untrusted target directory')
+        spec['parent'] = [parent.st_dev, parent.st_ino]
+        require(digest(p.read_bytes()) == spec['sha256'], 'initial file mismatch ' + name)
+
+
+def replace_target(path, before, data, mode, identity):
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        st = os.fstat(fd)
+        require([st.st_dev, st.st_ino] == identity and st.st_uid == 0 and not st.st_mode & 0o022,
+                'target directory changed')
+        pinned = Path('/proc/self/fd') / str(fd) / path.name
+        meta = pinned.lstat()
+        require(stat.S_ISREG(meta.st_mode) and meta.st_uid == meta.st_gid == 0 and meta.st_nlink == 1,
+                'target replaced')
+        require(digest(pinned.read_bytes()) == before, 'concurrent change')
+        atomic(pinned, data, mode)
+    finally:
+        os.close(fd)
+
+
+def plan(policy, sources):
+    # The repository cannot choose paths, permissions, command lines or site values.
+    for name, expected in policy['manual'].items():
+        require(name in sources and digest(sources[name]) == expected, 'maintenance needed: ' + name)
+    changes = {}
+    for path, spec in policy['targets'].items():
+        src = spec['source']
+        text = sources[src].decode()
+        if src.endswith('.in'):
+            text = MARK.sub(lambda m: policy['values'][m[1]], text)
+        data = text.encode()
+        require(not MARK.search(text), 'unresolved placeholder')
+        p = Path(path)
+        st = p.lstat()
+        require(stat.S_ISREG(st.st_mode) and st.st_uid == st.st_gid == 0 and st.st_nlink == 1
+                and stat.S_IMODE(st.st_mode) == spec['mode'] and not os.listxattr(p), 'metadata drift ' + path)
+        old = p.read_bytes()
+        require(digest(old) == spec['sha256'], 'local changes ' + path)
+        if old == data:
+            continue
+        if p.suffix == '.py' or 'python' in text.splitlines()[0]:
+            compile(text, path, 'exec')
+        elif text.startswith('#!'):
+            subprocess.run(['/bin/bash', '--noprofile', '--norc', '-n'], input=data, check=True, timeout=5)
+        changes[path] = (old, data, spec['mode'])
+    return changes
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True, timeout=20).strip()
+
+
+def healthy(web):
+    if not web:
+        return
+    require(run('/opt/lab-slurm/25.11.9/bin/scontrol', 'ping').count('is UP') == 2, 'controller unavailable')
+    sync = json.loads(Path('/run/lab-ha-last-sync.json').read_bytes())
+    require(sync['ok'] and -5 <= time.time() - sync['ts'] < 85, 'stale HA sync')
+    require(run('curl', '--noproxy', '*', '-fsS', '--max-time', '4', '-o', '/dev/null',
+                '-w', '%{http_code}', 'http://127.0.0.1:%d/api/status' % web) == '200', 'dashboard unhealthy')
+
+
+def reload_web(port):
+    run('systemctl', 'restart', 'lab-slurm-web.service')
+    for attempt in range(15):
+        time.sleep(.5)
+        try:
+            healthy(port)
+            return
+        except (ValueError, subprocess.SubprocessError, OSError):
+            if attempt == 14:
+                raise
+
+
+def rollback(tx):
+    meta = json.loads((tx / 'changes').read_bytes())
+    original = json.loads((tx / 'policy').read_bytes())
+    for path, (before, after, mode) in reversed(list(meta['files'].items())):
+        p = Path(path)
+        saved = (tx / before).read_bytes()
+        require(digest(saved) == before and digest(p.read_bytes()) in (before, after), 'rollback drift')
+        if digest(p.read_bytes()) == after:
+            replace_target(p, after, saved, mode, original['targets'][path]['parent'])
+    if meta['web']:
+        reload_web(meta['web'])
+    atomic(ROOT / 'policy.json', (tx / 'policy').read_bytes())
+    (ROOT / 'pending').unlink()
+
+
+def deploy(policy, packet, changes):
+    web = policy['web'] if any(p.endswith('.py') for p in changes) else 0
+    healthy(policy['web'])
+    tx = Path(tempfile.mkdtemp(prefix='rollback-', dir=ROOT))
+    atomic(tx / 'policy', canonical(policy))
+    table = {}
+    for path, (before, after, mode) in changes.items():
+        atomic(tx / digest(before), before)
+        table[path] = [digest(before), digest(after), mode]
+    atomic(tx / 'changes', canonical(dict(files=table, web=web)))
+    atomic(ROOT / 'pending', tx.name.encode())
+    try:
+        for path, (before, after, mode) in changes.items():
+            require(Path(path).read_bytes() == before, 'concurrent change')
+            replace_target(Path(path), digest(before), after, mode, policy['targets'][path]['parent'])
+            require(Path(path).read_bytes() == after, 'write verification failed')
+            policy['targets'][path]['sha256'] = digest(after)
+        if web:
+            reload_web(web)
+        healthy(policy['web'])
+        policy.update(tag=packet['tag'], commit=packet['commit'])
+        atomic(ROOT / 'policy.json', canonical(policy))
+        (ROOT / 'pending').unlink()
+    except Exception:
+        rollback(tx)
+        raise
+    print('Applied', packet['tag'], packet['commit'], len(changes), 'backup', tx.name)
+
+
+def main():
+    os.umask(0o077)
+    lock = (ROOT / 'lock').open('a')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    policy = json.loads((ROOT / 'policy.json').read_bytes())
+    if policy['web']:
+        handoff = open('/run/lab-controller-handoff/operation.lock', 'r+')
+        fcntl.flock(handoff, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    if (ROOT / 'pending').exists():
+        rollback(ROOT / (ROOT / 'pending').read_text())
+        return
+    if (ROOT / 'paused').exists() or list(Path('/etc/slurm').glob('lab-controller-*.json')):
+        return
+    public = bytes.fromhex(policy['public'])
+    outgoing = ROOT / 'outgoing'
+    if policy['hub'] and outgoing.exists():
+        staged = outgoing.read_bytes()
+        saved = verify(staged, public, policy['repo'])
+        if saved['tag'] == policy['tag'] and saved['commit'] == policy.get('commit'):
+            atomic(CACHE, staged, 0o644)
+        outgoing.unlink()
+    if policy['hub']:
+        require(os.path.ismount('/shared') or any(
+            entry.split()[4] == '/shared' for entry in Path('/proc/self/mountinfo').read_text().splitlines()
+        ), 'shared storage unavailable')
+        packet = fetch(policy, policy['tag'])
+        if not packet:
+            return
+        raw = sign(packet, (ROOT / 'signing.key').read_bytes())
+    else:
+        if not CACHE.exists():
+            return
+        with CACHE.open('rb') as f:
+            raw = f.read(MAX + 1)
+    packet = verify(raw, public, policy['repo'])
+    if version(packet['tag']) <= version(policy['tag']):
+        return
+    changes = plan(policy, files(packet))
+    if policy['hub']:
+        atomic(outgoing, raw)
+    deploy(policy, packet, changes)
+    if policy['hub']:
+        atomic(CACHE, raw, 0o644)
+        outgoing.unlink()
+
+
+if __name__ == '__main__':
+    main()

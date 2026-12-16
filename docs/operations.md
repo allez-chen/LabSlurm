@@ -39,3 +39,34 @@
 当前配置针对 Slurm 25.11.9。该版本的本地分配函数在候选号达到 10000 时回到 1，跳过占用或仍有作业文件的编号。历史记录应同时核对提交时间，计费采样按实际开始时间区分。主备只在快照时间严格前进且序列跨越半个编号空间时接受下降。离线超过半个编号周期的备控可能需要人工核对后恢复。升级 Slurm 时请重新验证边界。
 
 个人邮件以任务名辅助识别，名称查不到或同一时刻匹配多条记录时只显示编号。外部 HTTPS 接收端需先兼容以下两种事件格式。单条事件的 data 示例为 `["42", 1760000000, "gpua", "baseline"]`。批量事件的每条记录在前面加事件类型，例如 `["done", "42", 1760000000, "gpua", "baseline"]`。最后的名称字段可省略。验证签名和事件字段后，去除控制字符再生成纯文本标题和正文。验证码不附加名称。私有发件服务及其凭据不随仓库分发。
+
+## 由一台机器分发正式版本
+
+平时向 GitHub 提交代码即可。准备上线时，在主分支选择通过测试的提交，手动创建正式 Release，例如 `v0.4.1`。使用新的数字版本号，不要移动已经发布的标签。普通 push、单独创建标签、草稿和预发布版不会触发升级。
+
+- 分发机每 15 分钟查询一次 GitHub Latest Release，核对仓库、发布人数字 ID、版本和提交是否在 main 上，再按提交下载源码。只有分发机需要访问 GitHub。请保护发布账号、标签和主分支，指定发布人有权向集群发布代码。
+- 每台机器预先持有本机专用的配置和公钥。分发机先安装并检查自己的版本，成功后用 Ed25519 签名，通过 `/shared/tools/lab-release/current.json` 分发公开源码。其他机器只从共享目录读包，验签后按本地模板变量、路径和权限安装。签名保护局域网传输，不能替代对上游代码的审核。
+- 兼容的脚本、文档和面板可自动更新。安装清单、硬件配置、原生源码、系统服务、控制器交接逻辑、关键权限程序或更新器发生变化时，需要维护人员单独审核和更新基线。外部邮件服务单独部署。更新器只重载需要更新的网页，其他常驻进程在正常重启后加载；不会重启 Slurm 或 MPS。
+- 各节点独立检查，发现文件漂移、异常包或版本倒退时不覆盖。写入前备份，单机失败后回退；断电留下的未完成事务在下次检查时回退。集群没有全局原子切换，发布时要兼容短暂的混合版本。
+
+### 初始安装
+
+先在隔离环境试运行。要求所有节点有 Python 3.8+ 和支持 Ed25519 的 cryptography，控制器有 curl 和现成的主备健康检查。分发目录仅允许分发机的 root 写入，其他节点只需读取。将下列操作放在可信管理环境中完成。
+
+1. 在分发机创建仅 root 可读写的 `/var/lib/lab-release`，生成随机 32 字节 Ed25519 私钥 `signing.key`，输出原始公钥的十六进制值。私钥只留在分发机，不放在共享目录。创建可读的 `/shared/tools/lab-release` 目录。
+2. 在本地可信检出上运行 `python3 -B tools/release_setup.py --site "$site" --repo OWNER/REPO --owner 数字账号ID --floor v0.4.0 --public 公钥十六进制 --out "$work/plans"`。生成结果含站点信息，按节点私下分发。
+3. 将 `tools/release_agent.py` 安装到各节点的 `/usr/local/libexec/lab-release-agent.py`，将对应角色 JSON 安装为 `/var/lib/lab-release/policy.json`，目录权限 0700，配置权限 0600。可信部署后用下列命令固定目标文件的父目录和基准摘要，禁止从下载包重新生成信任配置。
+
+```sh
+python3 -IB - <<'PY'
+import runpy, json
+a = runpy.run_path('/usr/local/libexec/lab-release-agent.py')
+p = a['ROOT'] / 'policy.json'
+policy = json.loads(p.read_bytes())
+a['pin'](policy)
+a['atomic'](p, a['canonical'](policy))
+PY
+```
+
+4. 将 `tools/lab-release.service` 和 `tools/lab-release.timer` 安装到 `/etc/systemd/system`，运行 `systemctl daemon-reload` 和 `systemctl enable --now lab-release.timer`。可给接收端的定时器添加本机 drop-in，错开分发时间。
+5. 检查 `systemctl list-timers lab-release.timer` 及 `journalctl -u lab-release.service`。创建 `/var/lib/lab-release/paused` 可暂停应用新版本。手动维护前请先暂停并确认更新服务已退出。

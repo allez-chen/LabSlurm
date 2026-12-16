@@ -68,3 +68,7 @@ python3 -B tools/verify.py
 ## 许可
 
 独立自研部分采用 Apache-2.0。Slurm 补丁和相关组件适用 GPL-2.0-or-later 及相应上游条款，具体范围见 [LICENSE.md](LICENSE.md)。
+
+## 怎么更新集群
+
+日常开发可以直接推送到 GitHub。要让集群跟进某个版本时，再手动发布正式 Release。启用[局域网更新服务](docs/operations.md#由一台机器分发正式版本)后，一台服务器每 15 分钟检查一次 GitHub，其他服务器从共享目录获取签名包。涉及 Slurm 插件、系统配置等变更的版本需要安排维护。

@@ -229,6 +229,7 @@
 !/tests/test_plan.py
 !/tests/test_queue_view.py
 !/tests/test_release.py
+!/tests/test_release_agent.py
 !/tests/test_retry_view.py
 !/tests/test_snapshot.py
 !/tests/test_topology.py
@@ -236,8 +237,12 @@
 !/tests/test_web_policy.py
 !/tests/test_web_session.cjs
 !/tools/dependencies.py
+!/tools/lab-release.service
+!/tools/lab-release.timer
 !/tools/lab.py
 !/tools/package.py
+!/tools/release_agent.py
+!/tools/release_setup.py
 !/tools/resources.py
 !/tools/test.py
 !/tools/topology.py
