@@ -14,7 +14,7 @@ import lab_notice_state as state
 
 ROOT = Path("/var/lib/lab-slurm-notices")
 MODES = {"all", "mine"}
-PUBLIC_RECENT = 20
+RECENT_LIMIT = 10
 _ORDER = {"ST": 0, "S": 1, "CG": 2, "R": 3, "CF": 4, "PD": 5}
 
 

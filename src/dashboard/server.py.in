@@ -1832,7 +1832,7 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
         identity_label,
         alias_names,
         now,
-        limit=None if selected_user else views.PUBLIC_RECENT,
+        limit=views.RECENT_LIMIT,
     )
     warning = (
         '<div class="notice warn">暂时无法读取实时队列，不能据此判断作业已结束。</div>'

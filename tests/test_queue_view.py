@@ -121,10 +121,10 @@ class Queue(unittest.TestCase):
             result(i, 90000 + i, ('FAILED', 'CANCELLED', 'COMPLETED')[i % 3]) for i in range(30, 0, -1)
         ]
         rows += [result(57, 0), result(58, 0), result(59, -20), result(60, 0, 'PENDING')]
-        body = events.recent(snapshot(rows), [job(1)], label, set(), NOW, limit=views.PUBLIC_RECENT)
-        self.assertEqual(ended_ids(body), ['58', '57'] + list(map(str, range(2, 20))))
-        self.assertIn('最近 20 条', body)
-        self.assertEqual(ended_ids(events.recent(snapshot([]), [], label, set(), NOW, limit=20)), [])
+        body = events.recent(snapshot(rows), [job(1)], label, set(), NOW, limit=views.RECENT_LIMIT)
+        self.assertEqual(ended_ids(body), ['58', '57'] + list(map(str, range(2, 10))))
+        self.assertIn('最近 10 条', body)
+        self.assertEqual(ended_ids(events.recent(snapshot([]), [], label, set(), NOW, limit=10)), [])
 
     def test_recent_private_boundaries_no_public_count_cap(self):
         rows = [result(j, 100) for j in range(25, 51)]
@@ -333,13 +333,15 @@ class Preferences(unittest.TestCase):
                 self.assertIn(
                     'class="seg-btn active" name="view" type="submit" value="all">全集群队列', initial
                 )
-                self.assertEqual(len(ended_ids(initial)), 20)
+                self.assertEqual(len(ended_ids(initial)), 10)
                 self.assertFalse(views.snapshot())
                 self.request(module, post, dict(self.form, page='/', view='mine'))
                 personal = self.request(module, '/jobs').body
                 self.assertEqual(len(re.findall('<tr id="job-', personal)), 26)
                 self.assertIn('全队列第 2 位 / 共 2 个', personal)
-                self.assertEqual(ended_ids(personal), ['400'])
+                self.assertEqual(ended_ids(personal), ['400'] + list(map(str, range(332, 323, -1))))
+                self.assertIn('最近 10 条', personal)
+                self.assertNotIn('失败显示 24 小时', personal)
                 self.assertIn('排队第 2 位', self.request(module, '/').body)
                 self.assertEqual(
                     self.request(module, post, self.form, 'http://other.invalid').status, 403
@@ -349,18 +351,19 @@ class Preferences(unittest.TestCase):
                 self.assertEqual((reply.status, reply.body), (303, '/'))
                 public = self.request(module, '/jobs').body
                 self.assertEqual(len(re.findall('<tr id="job-', public)), 27)
-                self.assertEqual(len(ended_ids(public)), 20)
+                self.assertEqual(len(ended_ids(public)), 10)
                 self.assertNotIn('全队列第', public)
                 self.assertIn('value="all">全集群视图', self.request(module, '/').body)
                 other = self.request(module, '/jobs?user=beta').body
+                self.assertEqual(ended_ids(other), [])
                 self.assertIn('id="job-100"', other)
                 self.assertNotIn('id="job-101"', other)
-                self.assertEqual(len(ended_ids(self.request(module, '/jobs').body)), 20)
+                self.assertEqual(len(ended_ids(self.request(module, '/jobs').body)), 10)
                 self.request(module, post, dict(self.form, view='mine'))
                 self.assertIn('排队第 2 位', self.request(module, '/').body)
                 guest = self.renderers(branch, None)
                 self.assertEqual(self.request(guest, '/jobs?mine=1').status, 302)
-                self.assertEqual(len(ended_ids(self.request(guest, '/jobs').body)), 20)
+                self.assertEqual(len(ended_ids(self.request(guest, '/jobs').body)), 10)
 
 
 if __name__ == '__main__':
