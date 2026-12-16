@@ -126,6 +126,7 @@ def eligible_contexts(cfg, gpus, windows, now):
 
 def apply_contexts(gpus, windows):
     for g in gpus:
+        g.pop('verified_idle_context', None)
         g.get("legacy_proof", {}).pop("waiver_uuid", None)
     try:
         cfg = json.loads(LEASE.read_text())
@@ -141,6 +142,11 @@ def apply_contexts(gpus, windows):
         return
     for g in gpus:
         proof = g.get('legacy_proof', {})
+        # An enrolled process can outlive the last Slurm job. Require the same
+        # verified PID incarnation, owner, GPU and memory ceiling on every probe.
+        if (g['uuid'] in valid and len(g['legacy_pids']) == 1
+                and g['legacy_pids'][0]['pid'] == cfg['pid']):
+            g['verified_idle_context'] = True
         if (
             g['uuid'] in valid
             and len(proof.get('ids', [])) == 1

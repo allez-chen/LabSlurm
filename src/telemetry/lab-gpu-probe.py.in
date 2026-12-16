@@ -267,7 +267,7 @@ try:
     raw = run_cmd(
         [
             "nvidia-smi",
-            "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,power.draw,power.limit,utilization.memory,compute_mode",
+            "--query-gpu=index,uuid,name,memory.used,memory.total,utilization.gpu,power.draw,power.limit,utilization.memory,compute_mode,memory.free",
             "--format=csv,noheader,nounits",
         ]
     )
@@ -286,6 +286,7 @@ try:
                     "name": p[2],
                     "mem_used_mib": float(p[3]),
                     "mem_total_mib": float(p[4]),
+                    "mem_free_mib": int(p[10]) if len(p) > 10 and p[10].isdigit() else None,
                     "util_gpu": float(p[5]),
                     "util_mem_pct": int(p[8]) if len(p) > 8 and p[8].isdigit() else None,
                     "power_w": float(p[6]) if p[6] not in ("N/A", "[N/A]", "") else 0.0,

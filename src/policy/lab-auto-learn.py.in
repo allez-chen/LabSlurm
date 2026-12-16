@@ -108,6 +108,7 @@ def queue_snapshot():
             st=st,
             node=n,
             start=start,
+            limit=limit,
             auto=match[1] == '1',
             key=match[2],
             perf=a.perf_key(acct, name, cpus, gres, match[2]),
@@ -393,7 +394,7 @@ def main():
     try:
         import lab_pending
 
-        lab_pending.tick(now, 4, snapshot=snapshot)
+        lab_pending.tick(now, 4, snapshot=snapshot, resources=(live, gpu, allocations))
     except Exception:
         logging.exception("pending plan tick skipped")
     # Run advisory work last. A bad sample must not suppress the existing

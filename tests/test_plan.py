@@ -201,6 +201,17 @@ class Submission(unittest.TestCase):
                             if unit == 2:
                                 self.assertNotEqual(unit * w, size - 2)
 
+    def test_exclusive_budget_is_not_card_size(self):
+        req = dry('source', '--vram', '12', '--exclusive-gpu')
+        self.assertEqual(req['vram_gib'], 12)
+        self.assertEqual(req['gres'], 'gpu:1')
+        self.assertFalse(req['use_mps'])
+        for node, width in req['placement']['widths'].items():
+            self.assertEqual(width * req['placement']['unit'], plan.HARDWARE[node][0])
+        rc, call = broker('source', req)
+        self.assertEqual(rc, 0)
+        self.assertIn('LAB_VRAM=12;', call.call_args.args[0][-1])
+
     def test_guaranteed_gap(self):
         p = dict(prefer='', whole=False, widths={A: 2, B: 2}, mps=True, unit=4)
         q = {B: dict(width=21, expected=now + 800)}

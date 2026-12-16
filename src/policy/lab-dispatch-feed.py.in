@@ -42,7 +42,11 @@ def card(g, slot, blocked):
         kind = -1
     else:
         kind = 3 if modes == {1, 2} else next(iter(modes), 0)
-    free = math.floor(g['mem_total_mib'] - g['mem_used_mib'])
+    free = g.get('mem_free_mib')
+    if type(free) is not int or not 0 <= free <= g['mem_total_mib']:
+        if g.get('legacy_pids'):
+            kind = -1
+        free = math.floor(g['mem_total_mib'] - g['mem_used_mib'])
     return (
         idx,
         used,
@@ -298,6 +302,17 @@ def extra(row, g, slot, d, storage):
     )
 
 
+def external_mode(g):
+    """Field 25. Unknown telemetry must never become a clean card."""
+    if not isinstance(g.get('legacy_pids'), list):
+        return -1
+    if not g['legacy_pids']:
+        return 0
+    if g.get('verified_idle_context') is True and len(g['legacy_pids']) == 1:
+        return 2
+    return 1
+
+
 def main():
     alloc = query_slurm_gres_allocations(timeout=3)
     if not alloc:
@@ -335,6 +350,7 @@ def main():
                     *status.get(byidx[r[0]]['uuid'], (0, 0, 0, 0, -1))[:4],
                     int(byidx[r[0]].get('compute_default') is True),
                     status.get(byidx[r[0]]['uuid'], (-1,))[-1],
+                    external_mode(byidx[r[0]]),
                 )
                 for r in rows
             ]

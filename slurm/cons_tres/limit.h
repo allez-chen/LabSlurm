@@ -21,8 +21,12 @@ static unsigned lab_idle_mask(const char *node)
         row=strtok_r(NULL,"\n",&save);
         if(!row || sscanf(row,"%d %d %d %d %d %d %d %d",&t,&shards,&n,&mode,
                            &free_mb,&watts,&cap,&sm)!=8 || t!=i) return 0;
+        /* External status is the final field of the new 25-column feed.
+         * Unverified cards must not relax a per-account physical card cap. */
+        char *external = strrchr(row, ' ');
         if(!shards && !n && mode==0 && cap>0 && watts>=0 && sm>=0 && sm<=100 &&
-           free_mb>=6144) idle|=1U<<i;
+           free_mb>=0 && external && (!strcmp(external," 0") || !strcmp(external," 2")))
+            idle|=1U<<i;
     }
     return idle & ~lab_reserved_mask(node);
 }

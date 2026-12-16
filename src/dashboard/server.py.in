@@ -827,9 +827,10 @@ def _read_status():
             slr, active_leg, _ = split_gpu_procs(g)
             real_slr = [x for x in slr if int(x.get("pid", 0)) > 0]
             starting_slr = [x for x in slr if int(x.get("pid", 0)) == 0]
-            free_vram_gib = round(
-                max(0.0, (g.get("mem_total_mib", 0.0) - g.get("mem_used_mib", 0.0)) / 1024.0), 1
-            )
+            reported_free = g.get("mem_free_mib")
+            free_mib = (reported_free if type(reported_free) is int else
+                        g.get("mem_total_mib", 0.0) - g.get("mem_used_mib", 0.0))
+            free_vram_gib = round(max(0.0, free_mib / 1024.0), 1)
             is_excl = bool(slot.get("exclusive") or slot.get("full_width")) and not bool(
                 slot.get("hold_jids")
             )
@@ -881,7 +882,9 @@ def _read_status():
                     g_mode, g_par = "no_mps", False
                 elif free_shards <= 0:
                     g_mode, g_par = "mps_full", False
-                elif free_vram_gib < 3.5:
+                elif g.get("legacy_pids") and (
+                    type(reported_free) is not int or reported_free < (reserved + 1) * 4096 + 2048
+                ):
                     g_mode, g_par = "mps_vram_low", False
                 else:
                     g_mode, g_par = "mps_open", True

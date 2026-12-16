@@ -42,7 +42,10 @@ LABEL = {
     "mixed_gpu_busy": "近期 GPU 平均利用率超过 50%，暂不新增异模式混跑",
     "mixed_load_missing": "等待异模式混跑所需的 GPU 负载记录",
     "mixed_compute_mode": "未确认 GPU 处于允许混跑的默认计算模式",
-    "vram": "可用显存不足，含安全余量",
+    "whole_drain": "正在为等待整卡的作业留卡，暂不接收可能延迟释放的作业",
+    "external_busy": "存在未通过整卡空闲确认的非 Slurm 进程",
+    "external_unknown": "等待确认非 Slurm 显存占用",
+    "vram": "存在非 Slurm 占用，实际空闲显存不足（含余量）",
     "whole_busy": "整卡已被占用",
     "full_busy": "尚未完全空闲",
     "retry_hold": "失败重试预留中",
@@ -277,6 +280,9 @@ def explanation(job, history, nodes, devices=None, now=0):
                 "short": "单卡剩余分片不足",
                 "drain": "等待节点恢复",
                 "card_limit": "已达用卡上限",
+                "whole_drain": "等待整卡保护解除",
+                "external_busy": "等待非 Slurm 任务释放",
+                "external_unknown": "等待进程确认",
                 "vram": "等待显存余量",
                 "ram_admission": "等待主机内存检查",
                 "retry_hold": "等待重试预留释放",
@@ -299,14 +305,39 @@ def explanation(job, history, nodes, devices=None, now=0):
     return summary, details
 
 
+def whole_note(job, targets_by_node):
+    if (job.get("colocate") or {}).get("req_gpu") != 1:
+        return None
+    try:
+        submitted = int(datetime.datetime.fromisoformat(job["submitted"]).timestamp())
+        for n in targets(job):
+            row = targets_by_node.get(n, {})
+            if str(job["id"]) != row.get("id") or submitted != row.get("submitted"):
+                continue
+            if row["phase"] == 1:
+                return f"{n} · 优先合并可共享作业，等待整卡"
+            if row["phase"] == 2 and type(row["physical"]) is int:
+                return f"{n} · 正在为此作业留出 GPU {row['physical']}，不抢占运行中的任务"
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
 def cells(jobs, nodes, now, devices=None):
     pending = [j for j in jobs if j.get("state") == "PD"]
     if not pending:
         return {}
     history = read(now)
+    try:
+        plan = json.loads(Path("/var/lib/lab-auto/whole.json").read_bytes())
+        fences = plan["nodes"] if 0 <= now - plan["ts"] <= 35 else {}
+    except (KeyError, TypeError, OSError, ValueError):
+        fences = {}
     rendered = {}
     for job in pending:
         summary, lines = explanation(job, history, nodes, devices, now)
+        note = whole_note(job, fences)
+        if note:
+            lines.insert(0, note)
         title = html.escape(summary)
         if lines:
             ref = html.escape("wait-" + str(job["id"]), quote=True)

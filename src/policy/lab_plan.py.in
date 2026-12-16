@@ -139,16 +139,26 @@ def read_fit(n, width, unit, mps, now):
         ):
             return 0
         full = width * unit == HARDWARE[n][0]
+        # Hints never grant backfill. Only the controller knows the live BeginTime.
+        guard = read_json(HOME / 'whole.json')
+        protected = None
+        if isinstance(guard, dict) and 0 <= now - guard.get('ts', 0) <= 35:
+            record = guard.get('nodes', {}).get(n, {})
+            if record.get('phase') == 2:
+                protected = record.get('index')
         fit = 0
         for line in rows:
             i, used, num, mode, free, watts, cap, util, sig, _, _, low, *rest = map(int, line.split())
-            if mode < 0 or (used + width) * unit > HARDWARE[n][0] or cap < 1:
+            if i == protected or mode < 0 or (used + width) * unit > HARDWARE[n][0] or cap < 1:
+                continue
+            external = rest[12] if len(rest) >= 13 else -1
+            if external not in (0, 1, 2):
                 continue
             if full:
-                if not num and not mode and not used:
+                if not num and not mode and not used and external != 1:
                     fit = max(fit, 3)
                 continue
-            if free < 1024 * (width * unit + 2):
+            if external and free < 1024 * (width * unit + 2):
                 continue
             if num == 0 and mode == 0:
                 fit = max(fit, 3)
@@ -169,7 +179,7 @@ def read_fit(n, width, unit, mps, now):
                       and (mode != 3 or num >= 2)):
                     fit = max(fit, MIXED_FIT)
         return fit
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, AttributeError):
         return 0
 
 

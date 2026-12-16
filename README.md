@@ -98,6 +98,7 @@ LabSlurm 面向多机型、无统一 NIS/LDAP、由多台物理服务器通过�
 ## 核心特性
 
 - **逐卡智能选卡与跨用户 MPS 共享**
+  - 队列中一旦出现整卡申请，优先让兼容作业同卡共享。等待满 30 分钟后只为该请求保留一张卡。空闲分片按物理卡计算，不把不同卡的零散显存相加。
   - 通过 Slurm `select/cons_tres` 扩展插件（[`slurm/cons-tres.patch`](slurm/cons-tres.patch)）在调度派发时刻实时评估目标卡的 4 GiB 显存分片、CPU/GPU 5 分钟平均利用率、主机内存余量与同卡并跑预测。
   - `--type C` 作业自动通过安全封装器进入 NVIDIA MPS，按申请分片硬隔离显存上限；非 Slurm 原生进程触发**存量保护占位**（`legacy-gpu-hold-*`），防止调度任务与临时裸跑进程撞卡。
 - **跨机统一提交与多池存储路由**
@@ -192,7 +193,7 @@ lab-submit --vram 16 --type C -J my-train -- /shared/users/<user>/envs/<env>/bin
 | `--mem` | `auto` | 主机内存预留：`auto`（冷启动 `4G`，`--strict-mem` 下为 `12G`）或显式值（支持最多 +20% 弹性扩容） |
 | `--strict-mem` | 关闭 | 严格内存硬上限，禁止弹性超出申请量 |
 | `--type` | `C` | `C`（纯 CUDA / 无渲染计算，启用 MPS）；`CG`（GUI / 相机 / RTX 渲染，关闭 MPS） |
-| `--exclusive-gpu` | 关闭 | 强制申请整卡独占（`--gres=gpu:1`，关闭 MPS） |
+| `--exclusive-gpu` | 关闭 | 独占一张物理卡并关闭 MPS，`--vram` 保留任务实际预算 |
 | `--no-mps` | 关闭 | 即使为 `--type C` 也关闭共享 MPS 封装 |
 | `--prefer NODE` | 无 | 优先等待指定节点；配合 `--prefer-wait`（默认 `5m`）超时后自动放宽至合格节点 |
 | `--strict` / `-w NODE` | 无 | 强制限定在单个节点运行 |

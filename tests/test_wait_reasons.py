@@ -56,6 +56,16 @@ class Reasons(unittest.TestCase):
         metrics["gpus"].pop()
         self.assertIsNone(check())
 
+    def test_whole_note_rejects_recycled_id(self):
+        job = dict(J, colocate=dict(req_gpu=1))
+        submitted = int(w.datetime.datetime.fromisoformat(job["submitted"]).timestamp())
+        entry = dict(id=job["id"], submitted=submitted, phase=1, physical=0)
+        self.assertIn("优先合并", w.whole_note(job, {"gpub":entry}))
+        entry["phase"] = 2
+        self.assertIn("GPU 0", w.whole_note(job, {"gpub":entry}))
+        entry["submitted"] -= 1
+        self.assertIsNone(w.whole_note(job, {"gpub":entry}))
+
     def test_pd_both_controllers(self):
         with tempfile.TemporaryDirectory() as t, patch.object(w, "PRIVATE", Path(t)):
             for name, trace, age in [

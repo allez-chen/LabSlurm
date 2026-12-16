@@ -12,7 +12,7 @@ WINDOW=300
 MAX_AGE=25
 WARMUP=120
 for item in ast.parse((src/'lab-dispatch-feed.py').read_text()).body:
-    if isinstance(item,ast.FunctionDef) and item.name in ('card','admission','qualify','summarize','reading'):
+    if isinstance(item,ast.FunctionDef) and item.name in ('card','admission','qualify','summarize','reading','external_mode'):
         exec(compile(ast.Module(body=[item],type_ignores=[]),'feed','exec'))
 
 class Test(unittest.TestCase):
@@ -33,6 +33,21 @@ class Test(unittest.TestCase):
         self.assertEqual(self.sample([('5','M+C'),('6','??')]),-1)
         self.assertEqual(self.sample([('5','C'),('6','M+C')],exclusive=True),-1)
         self.assertEqual(self.sample([('5','C'),('6','M+C')],hold_jids=[3]),-1)
+    def test_foreign_headroom(self):
+        g = dict(slurm_idx=0, slurm_pids=[], mem_total_mib=97887, mem_used_mib=700,
+                 power_w=10, power_limit_w=300, util_gpu=0)
+        self.assertEqual(external_mode(g), -1)
+        g['legacy_pids'] = []
+        self.assertEqual(external_mode(g), 0)
+        g['legacy_pids'] = [dict(pid=1)]
+        self.assertEqual(external_mode(g), 1)
+        self.assertEqual(card(g, {}, False)[3], -1)
+        g.update(mem_free_mib=96549, verified_idle_context=True)
+        self.assertEqual(external_mode(g), 2)
+        self.assertEqual(card(g, {}, False)[4], 96549)
+        g['legacy_pids'].append(dict(pid=2))
+        self.assertEqual(external_mode(g), 1)
+
     def test_mixed_load(self):
         g=dict(slurm_idx=0,uuid="x",util_gpu=50,mem_total_mib=32000,mem_used_mib=6000)
         d=dict(gpus=[g],host_metrics=dict(cpu_pct=42, interval_s=15),mem_avail_gib=110,mem_total_gib=120)
@@ -74,8 +89,8 @@ class Test(unittest.TestCase):
 
     def test_fit(self):
         with tempfile.TemporaryDirectory() as root,patch.object(plan,'STATE',Path(root)):
-            def fit(mode,default=1,load=1,mps=True,avg=20):
-                (Path(root)/'gpua.slots').write_text(f'v1 101 100 1\n0 2 2 {mode} 26000 100 300 20 32 100 20 0 10 15 32000 0 0 1 {load} 128000 89000 0 {default} {avg}\n')
+            def fit(mode,default=1,load=1,mps=True,avg=20,external=0,free=26000):
+                (Path(root)/'gpua.slots').write_text(f'v1 101 100 1\n0 2 2 {mode} {free} 100 300 20 32 100 20 0 10 15 32000 0 0 1 {load} 128000 89000 0 {default} {avg} {external}\n')
                 return plan.read_fit('gpua',2,4,mps,102)
             self.assertEqual(fit(1),1)
             self.assertEqual(fit(2),plan.MIXED_FIT)
@@ -89,7 +104,11 @@ class Test(unittest.TestCase):
             self.assertEqual(fit(2,avg=51),0)
             self.assertEqual(fit(1,mps=False,avg=51),0)
             self.assertEqual(fit(3,avg=51),0)
-            self.assertEqual(fit(2,avg=''),0)
+            self.assertEqual(fit(2,avg='',external=''),0)
+            self.assertEqual(fit(1,external=''),0)
+            self.assertEqual(fit(1,free=4096),1)
+            self.assertEqual(fit(1,external=1,free=4096),0)
+            self.assertEqual(fit(1,external=2,free=10240),1)
             self.assertEqual(fit(1,avg=79),1)
             self.assertEqual(fit(2,mps=False,avg=79),1)
     def test_widen(self):

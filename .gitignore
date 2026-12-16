@@ -244,6 +244,7 @@
 !/tests/test_wait_reasons.py
 !/tests/test_web_policy.py
 !/tests/test_web_session.cjs
+!/tests/test_whole_gpu.py
 !/tools/dependencies.py
 !/tools/lab-release.service
 !/tools/lab-release.timer

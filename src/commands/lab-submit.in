@@ -113,7 +113,7 @@ def compute_allocation_for_node(meta, vram_gb, exclusive_gpu, req_compute, compu
             "gpu:1",
             False,
             meta["gpu_bill"],
-            float(meta["card_vram_gb"]),
+            float(vram_gb),
             meta["shards_per_gpu"],
             "exclusive",
         )
@@ -236,7 +236,7 @@ def main():
     p.add_argument("-o", "--output", default="", help="Log file path")
     p.add_argument("-w", "--nodelist", default="", help="Optional: force specific node")
     p.add_argument(
-        "--exclusive-gpu", action="store_true", help="Force exclusive whole GPU (--gres=gpu:1)"
+        "--exclusive-gpu", action="store_true", help="Reserve a whole GPU independently of the --vram budget; MPS off"
     )
     p.add_argument("--no-mps", action="store_true", help="Disable shared MPS wrapper even for type C")
     p.add_argument(
@@ -509,8 +509,18 @@ def main():
         print(
             "[lab-submit] Full GPU, MPS OFF on: "
             + ",".join(full_nodes)
-            + " (nominal capacity includes device overhead)"
+            + " (all shards reserved; nominal capacity includes driver overhead)"
         )
+        for node in full_nodes:
+            packet = states.get(node, {})
+            stamp = packet.get("data_timestamp")
+            if not (packet.get("probe_ok") and packet.get("apps_query_ok")
+                    and isinstance(stamp, (int, float)) and 0 <= time.time() - stamp <= 45):
+                continue
+            free = [g["mem_free_mib"] for g in packet.get("gpus", []) if type(g.get("mem_free_mib")) is int]
+            if free:
+                print(f"[lab-submit] {node}: best current free VRAM {max(free)/1024:.2f} GiB"
+                      f" across {len(free)} sampled GPU(s); not a capacity guarantee.")
     if auto_compute or auto_ram:
         mode = (
             "auto (VRAM shards, throughput-based placement)"
