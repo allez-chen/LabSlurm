@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tarfile
 import tempfile
@@ -157,6 +158,84 @@ class Packaging(unittest.TestCase):
         link.symlink_to(self.base / 'absent')
         self.assertRaises(ValueError, release.pack, link)
         self.assertFalse(link.exists())
+
+    def test_doc_images_allowlist_stays_out_of_source_archive(self):
+        png_bytes = b'\x89PNG\r\n\x1a\n' + struct.pack('>I', 13) + b'IHDR' + b'\x00' * 17
+        img_dir = self.repo / 'docs/images'
+        img_dir.mkdir(parents=True)
+        demo = img_dir / 'demo.png'
+        demo.write_bytes(png_bytes)
+
+        manifest_rel = release.DOC_IMAGES_INDEX
+        names = sorted(self.minimal + [manifest_rel])
+        images = ['docs/images/demo.png']
+        (self.repo / manifest_rel).write_text('# Doc screenshots\n' + images[0] + '\n', encoding='utf-8')
+        (self.repo / release.INDEX).write_text('\n'.join(names) + '\n', encoding='utf-8')
+        (self.repo / '.gitignore').write_text(release.ignore_text(names, images), encoding='utf-8')
+
+        files = release.approved()
+        self.assertIn(manifest_rel, files)
+        self.assertNotIn('docs/images/demo.png', files)
+
+        (self.repo / '.git').mkdir()
+        with patch.object(
+            release.subprocess,
+            'check_output',
+            return_value=b'\x00'.join(p.encode() for p in names + images) + b'\x00',
+        ):
+            self.assertNotIn('docs/images/demo.png', release.approved())
+        with patch.object(
+            release.subprocess,
+            'check_output',
+            return_value=b'\x00'.join(p.encode() for p in names + images + ['docs/images/extra.png']) + b'\x00',
+        ):
+            with self.assertRaisesRegex(ValueError, 'Unreviewed tracked paths'):
+                release.approved()
+        (self.repo / '.git').rmdir()
+
+        archive = self.base / 'source-only.tar.gz'
+        with contextlib.redirect_stdout(io.StringIO()):
+            release.pack(archive)
+        with tarfile.open(archive) as tf:
+            members = tf.getnames()
+            self.assertIn('LabSlurm/' + manifest_rel, members)
+            self.assertFalse(any(m.lower().endswith('.png') for m in members))
+
+        # Listing a .png directly in release-files.txt must remain rejected.
+        self.write_manifest('docs/images/demo.png')
+        with self.assertRaisesRegex(ValueError, 'Excluded file type'):
+            release.manifest((self.repo / release.INDEX).read_bytes())
+
+        # Invalid doc image manifest paths must be rejected.
+        for bad_img in (
+            'docs/images/sub/a.png',
+            'docs/other.png',
+            'docs/images/Demo.png',
+            'docs/images/a.jpg',
+            'docs/images/../a.png',
+        ):
+            with self.subTest(bad_img=bad_img):
+                with self.assertRaises(ValueError):
+                    release.doc_images((bad_img + '\n').encode('utf-8'))
+
+        # Restore valid manifests, then verify invalid PNG content, symlink, and oversized PNG rejections.
+        (self.repo / release.INDEX).write_text('\n'.join(names) + '\n', encoding='utf-8')
+        (self.repo / '.gitignore').write_text(release.ignore_text(names, images), encoding='utf-8')
+        demo.write_bytes(b'not a valid png')
+        with self.assertRaisesRegex(ValueError, 'Invalid PNG doc image'):
+            release.approved()
+
+        outside = self.base / 'outside.png'
+        outside.write_bytes(png_bytes)
+        demo.unlink()
+        demo.symlink_to(outside)
+        with self.assertRaises(ValueError):
+            release.approved()
+        demo.unlink()
+
+        demo.write_bytes(png_bytes + b'\x00' * release.MAX_DOC_IMAGE_BYTES)
+        with self.assertRaises(ValueError):
+            release.approved()
 
 
 if __name__ == '__main__':

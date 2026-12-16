@@ -1,10 +1,35 @@
-# 部署说明
+# 部署与运维说明
 
-## 增加计算节点
+本文档说明 LabSlurm 的节点拓扑扩展规范、暂存树部署边界、凭据隔离要求、作业编号与通知协议，以及基于 GitHub Release 的局域网签名分发流程。
 
-站点文件由 `tools/topology.py` 校验。`tools/resources.py` 根据硬件规格生成 Slurm、GRES、提交和计费参数、启动脚本的节点映射及网页字段。每个逻辑节点独占一个分区。复用同型号硬件时仍要指定不同的分区名。
+---
 
-例如，给 `nodes` 数组追加一台计算节点时，可采用下面的对象。示例地址仅用于文档。
+## 集群拓扑与节点扩展
+
+站点配置文件由 [`tools/topology.py`](../tools/topology.py) 校验，并由 [`tools/resources.py`](../tools/resources.py) 根据 [`config/hardware.json`](../config/hardware.json) 生成 Slurm、GRES、提交与计费参数、启动器节点映射以及 Web 面板字段。每个逻辑节点独占一个 Slurm 分区；即使复用同型号硬件档案，也必须为新节点指定唯一的分区名。
+
+### 基础槽位与新增节点角色
+
+| 槽位（`slot`） | 角色定位 | 存储池与主机名约束 |
+| --- | --- | --- |
+| `head` | 主控制器与存储池 1 | 承载主共享池（`p_5090`），`data_mount` 必须为 `/data`，且 `hostname` 必须与 Slurm 节点名一致 |
+| `standby` | 备用控制器与存储池 2 | 承载备控共享池（`p_pro6000`），`data_mount` 必须为 `/data` |
+| `worker` | 共享存储池节点 3 | 承载第三共享池（`p_ada`），默认使用 `data_mount` 作为用户根目录 |
+| `edge` | 独立计算节点模板 | 不加入主控高可用，不承载 `/shared` 共享池；`hostname` 必须与节点名一致 |
+| `compute5+` | 横向扩展计算节点 | 沿用 `edge` 角色文件布局，不加入主控或共享池，可自由命名 `slot`（如 `compute5`） |
+
+### 配置校验边界
+
+| 校验项 | 允许范围 / 规则 | 备注 |
+| --- | --- | --- |
+| 节点数量 | `4` 至 `32` 台（4 个基础槽位 + 最多 28 台扩展节点） | 已通过 4 机与 5 机示例校验；上限仅作配置校验边界 |
+| 单机 GPU | `1` 至 `4` 张同规格 GPU；显存支持 `32` / `48` / `96` GiB | 按 `4 GiB` 划分 MPS 分片 |
+| 单机 CPU | 最多 `64` 个逻辑 CPU（`sockets * cores_per_socket * threads_per_core <= 64`） | `hardware.json` 校验限制 |
+| 网络网段 | 管理网（`LAN`）为 `/24`，代理网（`PROXY_NET`）为 `/16`，二者不可重叠 | 邮件主机示例使用不可解析保留域名（如 `.invalid`） |
+
+### 添加扩展计算节点示例
+
+向站点配置 `nodes` 数组追加第 5 台计算节点时，可参考以下 JSON 对象（示例地址采用 RFC 5737 保留网段）：
 
 ```json
 {
@@ -19,43 +44,83 @@
 }
 ```
 
-- 四个基础槽位分别是主控、备控、第三台共享存储节点和独立计算节点。前三台承载固定的三个共享池。新增节点沿用独立计算节点的文件布局，不加入主控或共享池。主控和第四台的主机名与 Slurm 节点名相同。
-- 目前渲染校验范围为 4 至 32 个节点，单机 1 至 4 张同规格卡，单卡 32、48 或 96 GiB，分片 4 GiB，单机最多 64 个逻辑 CPU。已用四机和五机样例验证。节点数量上限仅为配置校验边界。
-- 新计算节点的用户目录根路径默认与数据盘挂载点相同。若要单独统计某个用户子挂载，设置其直接父目录为 `user_root`。挂载点与用户根目录的权限用途不同。找不到指定挂载点时不得改用另一个用户的数据盘。
-- 旧配置的 MPS 显存计划保留原四个位置。新增主机后，混合宽度计划改用按节点名匹配的格式。控制端、客户端和执行端需要一并验证版本，不能假定旧启动器识别新计划。
-- 网络模板支持管理网 /24 和代理网 /16。接口由节点路由和现有网络配置确定。邮件主机示例使用不可解析的保留域名。
+### 扩展部署关键约束
 
-## 上线前检查
+- **用户目录根路径（`user_root`）**：新增计算节点的 `user_root` 默认与 `data_mount` 相同；`edge` 槽位默认为 `/data`。如需按用户子挂载独立统计用量，请将子挂载的直接父目录设为 `user_root`。挂载点与用户根目录承担不同权限校验，找不到指定挂载点时不得回退使用其他用户的数据盘。
+- **MPS 显存计划兼容性**：旧配置格式的 MPS 显存计划保留前四个基础槽位位置；新增扩展节点后，混合宽度计划将自动切换为按节点名匹配的格式。升级扩展节点时需同步验证控制端、客户端与执行端版本，切勿假设旧版启动器能够解析新计划格式。
 
-- `config/layout.json` 记录来源路径及模式。生成器只输出私有暂存树，不写入系统目录，不执行安装脚本，不启用 SUID，不安装加载钩子，也不会启动服务。链接为清单记录。不要将暂存树整体覆盖到系统。
-- 控制器和节点需要可用的 Slurm 安装、MUNGE、数据库、共享挂载、服务账号和 SSH 限定命令机制。主备交接依赖已有 Slurm 状态和网络配置。SUID 包装器、文件所属组、访问控制和 `LD_PRELOAD` 需要在隔离环境复查。各角色有独立的服务定义。节点账户处理依赖 shadow-utils 和 ACL 工具。
-- 站点凭据应单独生成、按角色分发、按最小读权限管理。SSH、调度签名、MUNGE、数据库、镜像加密和发件签名使用各自的密钥。不要把密钥传入模板变量、Git、命令行或日志。邮件发件和镜像服务通过 systemd 的 LoadCredential 读取专用文件。邮件后端需要另外配置，本项目没有打包提供商服务或账号。
-- 使用站点自己的数据库身份配置 slurmdbd。用户、计费别名、私有登录指纹以及经人工确认的失败标签保存在外部文件，示例不含历史条目。部署前检查各节点实际 UID 和主附加组、目录 ACL 与绑定归属。标量日志、作业产物、网页会话、审计数据库和截图不进入发布包。
-- 生成器通过目录校验、源码清单和模式检查降低误提交风险。它无法发现所有形式的凭据。首次公开前再做一次人工审阅，包含 Git 历史、已暂存文件、外部依赖许可和构建输出。若凭据意外进入 Git，优先撤销并轮换。
-- 只在与生产隔离的节点验证 MUNGE、SlurmDBD、主备健康、失败恢复、真实 MPS、存储及计费。构建和模拟测试不替代实际部署测试。
+---
 
-## 作业编号和通知
+## 暂存树渲染与部署边界
 
-当前配置针对 Slurm 25.11.9。该版本的本地分配函数在候选号达到 10000 时回到 1，跳过占用或仍有作业文件的编号。历史记录应同时核对提交时间，计费采样按实际开始时间区分。主备只在快照时间严格前进且序列跨越半个编号空间时接受下降。离线超过半个编号周期的备控可能需要人工核对后恢复。升级 Slurm 时请重新验证边界。
+- **非特权渲染边界**：[`config/layout.json`](../config/layout.json) 记录全部安装源路径与目标权限模式。[`tools/lab.py`](../tools/lab.py) 仅向仓库外私有目录输出暂存树与 `manifest.json`，**不会**直接写入系统目录、执行安装脚本、授予 SUID 位、安装 `LD_PRELOAD` 钩子或启动任何 systemd 服务。符号链接仅以元数据形式记录在清单中，**切勿**将暂存树整目录直接覆盖到生产系统根目录。
+- **目标宿主机前置条件**：控制器与计算节点须预先具备匹配的 Slurm 25.11.9 安装、MUNGE、SlurmDBD（MariaDB）、共享存储挂载、服务账号以及受限 SSH 管理员命令通道；节点账号管理工具依赖 `shadow-utils` 与 ACL 工具（可用 `python3 -B tools/dependencies.py runtime` 和 `gpu` 辅助自检）。
+- **权限与安全复查**：主备交接依赖已有的 Slurm 持久化状态与网络配置；SUID 包装器（`lab-submit-broker`、`lab-dispatch-suid`、`lab-mps-suid`）、文件所属组、目录 ACL 与 `liblab_cuda_hook.so`（`LD_PRELOAD`）必须在与生产隔离的测试环境中独立复查。
 
-个人邮件以任务名辅助识别，名称查不到或同一时刻匹配多条记录时只显示编号。外部 HTTPS 接收端需先兼容以下两种事件格式。单条事件的 data 示例为 `["42", 1760000000, "gpua", "baseline"]`。批量事件的每条记录在前面加事件类型，例如 `["done", "42", 1760000000, "gpua", "baseline"]`。最后的名称字段可省略。验证签名和事件字段后，去除控制字符再生成纯文本标题和正文。验证码不附加名称。私有发件服务及其凭据不随仓库分发。
+---
 
-## 由一台机器分发正式版本
+## 凭据与运行态隔离
 
-平时向 GitHub 提交代码即可。准备上线时，在主分支选择通过测试的提交，手动创建正式 Release，例如 `v0.4.1`。使用新的数字版本号，不要移动已经发布的标签。普通 push、单独创建标签、草稿和预发布版不会触发升级。
+站点私密材料严禁进入模板变量、Git 提交、命令行参数或运行日志。外部私有文件与运行态边界统一定义于 [`config/external.json`](../config/external.json)：
 
-- 分发机每 15 分钟查询一次 GitHub Latest Release，核对仓库、发布人数字 ID、版本和提交是否在 main 上，再按提交下载源码。只有分发机需要访问 GitHub。请保护发布账号、标签和主分支，指定发布人有权向集群发布代码。
-- 每台机器预先持有本机专用的配置和公钥。分发机先安装并检查自己的版本，成功后用 Ed25519 签名，通过 `/shared/tools/lab-release/current.json` 分发公开源码。其他机器只从共享目录读包，验签后按本地模板变量、路径和权限安装。签名保护局域网传输，不能替代对上游代码的审核。
-- 兼容的脚本、文档和面板可自动更新。安装清单、硬件配置、原生源码、系统服务、控制器交接逻辑、关键权限程序或更新器发生变化时，需要维护人员单独审核和更新基线。外部邮件服务单独部署。更新器只重载需要更新的网页，其他常驻进程在正常重启后加载；不会重启 Slurm 或 MPS。
-- 各节点独立检查，发现文件漂移、异常包或版本倒退时不覆盖。写入前备份，单机失败后回退；断电留下的未完成事务在下次检查时回退。集群没有全局原子切换，发布时要兼容短暂的混合版本。
+| 凭据 / 状态类别 | 典型路径 | 管理与隔离要求 |
+| --- | --- | --- |
+| 认证与调度签名密钥 | `/etc/munge/munge.key`、`/etc/slurm/dispatch_hmac.key` | 按角色单独生成并最小读权限分发，各组件密钥不可复用 |
+| 节点管理与数据库凭据 | `/etc/slurm/cluster_admin_ed25519`、`/etc/slurm/cluster_known_hosts`、`/etc/slurm/slurmdbd.conf` | 使用独立站点数据库账号配置 `slurmdbd`，示例模板不含真实口令 |
+| 邮件发件与镜像密钥 | `/etc/lab-slurm-email/secret`、`/etc/lab-slurm-email/mirror` | 通过 systemd `LoadCredential` 注入；邮件后端需自行部署，仓库不打包任何账号或服务商凭据 |
+| 账号绑定与运行态账本 | `/etc/slurm/user_bindings.json`、`/etc/slurm/billing_aliases.json`、`/etc/slurm/lab-reviewed-failures.json`、`/var/lib/slurm` | 保存在外部私有路径；部署前核对各节点真实 UID/主附加组、目录 ACL 与绑定归属 |
 
-### 初始安装
+> [!CAUTION]
+> 虽然 [`tools/package.py`](../tools/package.py) 通过文件类型黑名单、允许清单和模式扫描降低了误提交风险，但它无法穷举所有形式的凭据。**首次公开仓库或推送分支前务必人工复查 Git 历史、已暂存文件、外部依赖许可及构建输出**；若发现凭据意外进入 Git，请优先撤销并轮换对应密钥。
 
-先在隔离环境试运行。要求所有节点有 Python 3.8+ 和支持 Ed25519 的 cryptography，控制器有 curl 和现成的主备健康检查。分发目录仅允许分发机的 root 写入，其他节点只需读取。将下列操作放在可信管理环境中完成。
+---
 
-1. 在分发机创建仅 root 可读写的 `/var/lib/lab-release`，生成随机 32 字节 Ed25519 私钥 `signing.key`，输出原始公钥的十六进制值。私钥只留在分发机，不放在共享目录。创建可读的 `/shared/tools/lab-release` 目录。
-2. 在本地可信检出上运行 `python3 -B tools/release_setup.py --site "$site" --repo OWNER/REPO --owner 数字账号ID --floor v0.4.0 --public 公钥十六进制 --out "$work/plans"`。生成结果含站点信息，按节点私下分发。
-3. 将 `tools/release_agent.py` 安装到各节点的 `/usr/local/libexec/lab-release-agent.py`，将对应角色 JSON 安装为 `/var/lib/lab-release/policy.json`，目录权限 0700，配置权限 0600。可信部署后用下列命令固定目标文件的父目录和基准摘要，禁止从下载包重新生成信任配置。
+## 作业编号循环与邮件通知协议
+
+### Slurm `1–9999` 作业号循环处理
+
+当前集成针对 **Slurm 25.11.9**。该版本本地作业号分配函数在候选号达到 `10000` 时会回绕至 `1`，跳过仍被占用或尚未清理作业文件的编号。因此：
+- 历史查询需结合提交时间区分同号记录（如 `sacct -D -j <JobID> -o JobID,Submit,Start,End,State`），计费采样按实际启动时间区分不同实例；
+- 主备状态同步仅在快照时间戳严格前进且序列号跨越半个编号空间时才接受回绕下降；离线超过半个编号周期的备控节点需先人工核对再恢复同步；
+- 升级 Slurm 主/次版本时须重新核查作业号边界与结构兼容。
+
+### 个人邮件与 HTTPS Webhook 格式
+
+个人邮件通知会附带经过验证的 Slurm 作业名辅助识别；若名称无法查证或同一时刻匹配多条记录，则仅展示作业编号；邮箱验证码不附带作业名称。外部 HTTPS 接收端需兼容以下两类 JSON 事件载荷，并在验证签名和字段后去除控制字符再生成纯文本标题与正文：
+
+- **单条事件** `data` 示例：`["42", 1760000000, "gpua", "baseline"]`（末尾作业名称字段可省略）
+- **批量事件**每条记录前缀事件类型：`["done", "42", 1760000000, "gpua", "baseline"]`
+
+---
+
+## 局域网签名分发与版本更新
+
+日常开发可直接向 GitHub 推送代码。需要让生产集群跟进新版本时，请在 `main` 分支选定通过完整测试的提交并手动创建正式 Release（例如 `v0.4.1`）。普通 `push`、仅创建 Git 标签、Draft Release 或 Pre-release 均**不会**触发集群升级；请勿移动或复用已发布的版本标签。
+
+### 分发与安全机制
+
+1. **单点外网轮询**：仅主分发机（`head`）访问 GitHub API，每 15 分钟查询一次 Latest Release，严格校验仓库名称、发布者数字账号 ID、语义化版本号递增以及对应提交是否为 `main` 分支祖先。
+2. **Ed25519 局域网签名**：分发机先在本机安装、验证并运行健康检查，通过后用本地私钥签署升级包，写入 `/shared/tools/lab-release/current.json`；其他节点仅从共享目录读取包、校验公钥签名后按本机模板变量与权限安装（局域网传输签名不能替代对上游代码本身的人工审核）。
+3. **自动更新边界与回滚**：兼容脚本、文档与 Web 面板支持自动同步（Web 服务会自动重启并等待健康检查通过，其他常驻进程于下次重启加载，**不会**自动重启 `slurmctld`、`slurmd` 或 MPS 守护进程）。若 `config/layout.json`、`config/hardware.json`、原生 C/C++ 源码、systemd 单元、控制器交接逻辑、关键权限程序或更新器自身变更，需由维护人员按基准单独审核更新。各节点发现漂移、校验失败或版本回退时拒绝覆盖，写入前自动备份并在失败或断电后自动回滚。发布期间允许节点间存在短暂混合版本。
+
+### 初始安装步骤
+
+请先在隔离环境试运行。要求所有节点具备 Python 3.8+ 与支持 Ed25519 的 `cryptography` 库，控制器具备 `curl` 与主备健康状态输出；`/shared/tools/lab-release` 仅允许分发机 `root` 写入，其余节点只读。
+
+1. 在分发机创建仅 `root` 可读写的 `/var/lib/lab-release`，生成 32 字节随机 Ed25519 私钥 `signing.key` 并导出原始公钥十六进制值（私钥严禁放入共享目录），同时创建 `/shared/tools/lab-release`。
+2. 在可信本地检出执行策略生成（输出目录须位于仓库之外且按节点私密分发）：
+
+```bash
+python3 -B tools/release_setup.py \
+  --site "$site" \
+  --repo OWNER/REPO \
+  --owner <GitHub数字账号ID> \
+  --floor v0.4.0 \
+  --public <公钥十六进制> \
+  --out "$work/plans"
+```
+
+3. 将 [`tools/release_agent.py`](../tools/release_agent.py) 安装到各节点的 `/usr/local/libexec/lab-release-agent.py`，将各节点对应的 JSON 安装为 `/var/lib/lab-release/policy.json`（目录权限 `0700`，文件权限 `0600`）。完成可信部署后立即固定父目录 inode 与基准摘要（严禁由下载包重新生成信任策略）：
 
 ```sh
 python3 -IB - <<'PY'
@@ -68,5 +133,19 @@ a['atomic'](p, a['canonical'](policy))
 PY
 ```
 
-4. 将 `tools/lab-release.service` 和 `tools/lab-release.timer` 安装到 `/etc/systemd/system`，运行 `systemctl daemon-reload` 和 `systemctl enable --now lab-release.timer`。可给接收端的定时器添加本机 drop-in，错开分发时间。
-5. 检查 `systemctl list-timers lab-release.timer` 及 `journalctl -u lab-release.service`。创建 `/var/lib/lab-release/paused` 可暂停应用新版本。手动维护前请先暂停并确认更新服务已退出。
+4. 将 [`tools/lab-release.service`](../tools/lab-release.service) 与 [`tools/lab-release.timer`](../tools/lab-release.timer) 安装至 `/etc/systemd/system/`，执行 `systemctl daemon-reload && systemctl enable --now lab-release.timer`（可按需为接收端定时器配置错峰 drop-in）。
+5. 通过 `systemctl list-timers lab-release.timer` 与 `journalctl -u lab-release.service` 检查状态。执行手动维护前，先创建 `/var/lib/lab-release/paused` 暂停自动更新并确认更新进程已退出。
+
+---
+
+## 上线前验收清单
+
+在将配置推向生产集群前，请在隔离测试环境逐项确认：
+
+- [ ] 已使用 `python3 -B tools/lab.py check --site "$site"` 校验自定义站点拓扑与节点槽位
+- [ ] 已按照目标控制器真实 ABI 重新编译 `select_cons_tres.so` 及 7 个原生程序，并通过 `SHA256SUMS` 校验
+- [ ] 已在隔离节点实测 MUNGE 认证、SlurmDBD 记账、主备 HA 同步及故障接管/回切流程
+- [ ] 已验证各节点真实 UID/GID、用户绑定（`/etc/slurm/user_bindings.json`）、共享存储 ACL 与跨用户 NVIDIA MPS 显存隔离
+- [ ] 已验证磁盘水位保护（告警/停派阈值）、弹性 CPU/RAM 扩容边界及故障后原卡预留与重试补偿
+- [ ] 如接入 Web 对外访问或个人通知，已核验反向代理 HTTPS、会话 Cookie 策略及独立外部邮件接收端签名验证
+- [ ] 已人工审阅 Git 提交历史、暂存文件及允许清单，确认无任何密钥、真实内网地址或私有路径泄漏

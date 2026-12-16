@@ -1,74 +1,317 @@
+<div align="center">
+
 # LabSlurm
 
-实验室有几台不同型号的 GPU 服务器。有人要独占一张卡跑训练，有人只需要几 GiB 显存做验证。以前开跑前，大家得逐台登录，看哪里有空卡，再确认那台机器能不能访问数据和环境。
+**面向共享 GPU 实验室的 Slurm 调度扩展、多用户 MPS 显存共享、跨机提交流程与全栈集群面板**
 
-LabSlurm 把这些检查放进了 Slurm 的提交流程。用户在共享目录里提交作业，调度器根据 GPU、主机内存和当前负载选择节点。排队原因、显存分配和个人用量可以在同一个网页上查看。
+[![Slurm](https://img.shields.io/badge/Slurm-25.11.9-2B5B84?style=flat-square)](https://github.com/SchedMD/slurm/tree/slurm-25-11-9-1)
+[![Version](https://img.shields.io/badge/version-v0.4-0EA5E9?style=flat-square)](docs/review.md)
+[![Python](https://img.shields.io/badge/Python-3.11.4%2B-3776AB?style=flat-square&logo=python&logoColor=white)](THIRD_PARTY_NOTICES.md)
+[![Platform](https://img.shields.io/badge/OS-Linux%20(systemd)-334155?style=flat-square&logo=linux&logoColor=white)](docs/operations.md)
+[![License](https://img.shields.io/badge/License-Apache--2.0%20%2F%20GPL--2.0--or--later-10B981?style=flat-square)](LICENSE.md)
 
-这个仓库提供 **Slurm 25.11.9** 的扩展、配置模板和离线构建工具。示例站点有四台机器，实际节点和挂载点由你自己的配置决定。
+</div>
 
-## 提交一次训练
+LabSlurm 面向多机型、无统一 NIS/LDAP、由多台物理服务器通过局域网与共享存储拼装而成的科研 GPU 集群。它将**选卡调度、NVIDIA MPS 跨用户共享、异构账号映射、目录 ACL 预检、弹性 CPU/内存、Fair-Share 多维折算计费、主备高可用与集群 Web 面板**深度集成进 **Slurm 25.11.9**，让用户只需进入共享目录执行一次 `lab-submit`，即可完成跨机提交、排障定位与用量审计。
 
-在已经部署好 LabSlurm 的集群上，进入共享项目目录，先预览资源申请。
+<details>
+<summary>目录</summary>
 
-```bash
-lab-submit --dry-run --vram 16 --type C -- python train.py
+- [界面预览](#界面预览)
+- [核心特性](#核心特性)
+- [系统架构](#系统架构)
+- [快速使用](#快速使用)
+- [在本机试用配置生成器](#在本机试用配置生成器)
+- [适配自有集群](#适配自有集群)
+- [集群版本更新](#集群版本更新)
+- [项目结构与文档索引](#项目结构与文档索引)
+- [测试与验证](#测试与验证)
+- [许可协议](#许可协议)
+
+</details>
+
+---
+
+## 界面预览
+
+以下截图基于 [`config/site.example.json`](config/site.example.json)（四台异构节点 `gpua` / `gpub` / `gpuc` / `gpud` 与 RFC 5737 示例地址）及合成运行态数据，调用真实 [`server.py.in`](src/dashboard/server.py.in) 渲染生成。
+
+### 1. 集群总览（`/`）
+
+直观呈现所有计算节点的实时健康状态、CPU 弹性配额、双轨主机内存（已提交 vs 实际驻留）、系统盘/数据盘余量，以及逐卡 GPU 的运行模式（`MPS 已开启`、`整卡独占`、`C+G`、`空闲可分配`、`存量保护`）、分片余量、显存占用、带宽与功耗。
+
+![LabSlurm 集群总览面板](docs/images/dashboard-overview.png)
+
+### 2. 作业队列与排障诊断（`/jobs`）
+
+统一展示全集群运行中（`R`）与排队中（`PD`）作业；点击排队原因可展开控制器逐卡拒绝诊断，点击存储摘要可查看作业提交来源与跨机文件引用；底部按结束时间倒序展示近期完成、OOM 与取消审计记录。
+
+![LabSlurm 作业队列与逐卡排队原因诊断](docs/images/jobs-queue.png)
+
+### 3. 个人用卡统计与折算权重（`/account`）
+
+登录后可查看个人 **Fair-Share 公平分**、实时排队优先级排名、近 7 天等效标准卡时（以单张 RTX 5090 = 1.0 折算）、各异构机型分片/CPU/RAM 折算表与完整历史任务流水。
+
+![LabSlurm 个人用卡统计与算力折算权重](docs/images/account-billing.png)
+
+### 4. 磁盘用量与多池存储分析（`/account/disk`）
+
+联合展示 `/shared` 三存储池（`p_5090` / `p_ada` / `p_pro6000`）总余量、各节点系统盘/数据盘健康水位、个人跨机目录占用拆解，并附带可直接复制的只读排查与迁移优化提示词。
+
+![LabSlurm 磁盘用量与联合存储池分析](docs/images/disk-usage.png)
+
+<!--
+================================================================================
+预留实机截图位（可选）：如后续在真实集群部署后需补充终端/驱动/邮件截图，请按以下规范脱敏并启用：
+
+1. docs/images/cli-preflight.png
+   建议内容：在终端运行 `lab-submit --dry-run` 与 `--preflight-only` 的输出截图（展示候选节点过滤、分片折算、预估卡时与 ACL 检查）。
+   脱敏要求：遮盖或替换真实用户名、主机名与业务路径。
+
+2. docs/images/nvidia-smi-mps.png
+   建议内容：多用户在同一张 GPU 上通过 NVIDIA MPS 共享运行时的 `nvidia-smi` 输出截图（展示 `C+M` 进程类型与显存上限隔离）。
+   脱敏要求：务必遮盖真实 GPU-UUID 与主机名。
+
+3. docs/images/mail-notice.png
+   建议内容：作业完成、策略 OOM 或低活跃告警的个人邮件通知截图。
+   脱敏要求：遮盖真实收发件人邮箱地址与内部域名。
+
+启用步骤：
+  (1) 将不超过 2 MiB 的 .png 文件放入 docs/images/
+  (2) 将相对路径追加至 docs/images/MANIFEST.txt
+  (3) 运行 `python3 -B tools/package.py --print-gitignore > .gitignore`
+  (4) 取消下方对应 Markdown 注释即可在 GitHub 首页展示
+================================================================================
+
+### 5. 命令行预检与资源折算
+![lab-submit 预检输出](docs/images/cli-preflight.png)
+
+### 6. 多用户 MPS 同卡共享实测
+![nvidia-smi MPS 共享状态](docs/images/nvidia-smi-mps.png)
+
+### 7. 作业事件邮件通知
+![作业状态邮件通知](docs/images/mail-notice.png)
+-->
+
+---
+
+## 核心特性
+
+- **逐卡智能选卡与跨用户 MPS 共享**
+  - 通过 Slurm `select/cons_tres` 扩展插件（[`slurm/cons-tres.patch`](slurm/cons-tres.patch)）在调度派发时刻实时评估目标卡的 4 GiB 显存分片、CPU/GPU 5 分钟平均利用率、主机内存余量与同卡并跑预测。
+  - `--type C` 作业自动通过安全封装器进入 NVIDIA MPS，按申请分片硬隔离显存上限；非 Slurm 原生进程触发**存量保护占位**（`legacy-gpu-hold-*`），防止调度任务与临时裸跑进程撞卡。
+- **跨机统一提交与多池存储路由**
+  - 允许同一个人在不同节点拥有不同系统用户名与 UID（通过 `/etc/slurm/user_bindings.json` 映射）；提交前自动对候选节点做只读路径检查与共享池 ACL 授权（`lab-submit-broker` + `lab-storage-acl`）。
+  - 新输出默认按训练节点亲和性写入 `/shared` 联合池（[`lab-pool-balancer.py.in`](src/commands/lab-pool-balancer.py.in)），并持续监控系统盘、数据盘与共享池余量，在磁盘告急时自动停派新作业而不打断在跑训练。
+- **弹性 CPU / 内存与 Fair-Share 多维计费**
+  - `--cpus auto` 与 `--mem auto` 基于历史同类任务指纹自动学习 P95 与内存工作集；运行中支持低冲突借核/归还及 1 GiB 阶梯弹性扩容。
+  - 计费引擎采用 **MAX_TRES 主导资源计费**（`max(GPU, CPU, RAM)`），24 小时半衰期滚动衰减，并按时段叠加**同卡共享折扣**与**机型池闲时折扣**。
+- **全栈 Web 集群面板与个人通知**
+  - 内置无外部前端框架依赖的集群面板（[`src/dashboard`](src/dashboard)），支持集群总览、排队原因逐卡诊断、跨机文件引用追踪、个人账单、磁盘扫描及自助绑号/建号。
+  - 支持订阅作业完成、失败归因（含 OOM / 权限 / GPU Xid 排查）、低活跃空闲与失败重试保留窗口的邮件提醒。
+- **主备高可用与安全编号循环**
+  - 主控与备控每 15 秒双向同步 Slurm 状态、账号绑定与会话快照（[`src/ha`](src/ha)），支持受控排空交接与 failback 零丢任务回切。
+  - 针对 Slurm 25.11.9 `1–9999` 本地作业号循环复用场景，结合提交时间与起始时间戳严格消歧历史、计费、重试补偿与状态恢复。
+- **单机轮询 + 局域网签名分发**
+  - 支持仅由主控节点访问 GitHub Latest Release，并通过 **Ed25519 签名包**经共享存储安全同步到局域网内全部节点（[`tools/release_agent.py`](tools/release_agent.py)），支持故障自动回滚。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    subgraph User["用户入口"]
+        CLI["lab-submit · 预检 / 路由 / 提交"]
+        WEB["Web 集群面板 · 监控 / 账单 / 诊断"]
+    end
+
+    subgraph Control["控制平面 (head + standby)"]
+        CTLD["slurmctld + select/cons_tres"]
+        DBD["slurmdbd · Fair-Share 记账"]
+        HA["HA 双向状态同步与健康探针"]
+        REL["LAN 发布中心 · GitHub Release 轮询与签名"]
+    end
+
+    subgraph Compute["计算节点 (worker / edge / extra)"]
+        SLURMD["slurmd + cgroup / prolog"]
+        MPS["lab-shared-mps · 显存硬隔离封装"]
+        PROBE["GPU / CPU / RAM 实时遥测探针"]
+        GUARD["磁盘水位保护与自动排空"]
+    end
+
+    subgraph Storage["存储平面"]
+        SHARED["/shared · 3 池联合共享存储"]
+        LOCAL["节点本地数据盘与用户根目录"]
+    end
+
+    CLI --> CTLD
+    WEB --> CTLD
+    WEB --> DBD
+    CTLD <--> HA
+    REL --> Compute
+    CTLD --> SLURMD
+    SLURMD --> MPS
+    PROBE --> CTLD
+    PROBE --> WEB
+    GUARD --> CTLD
+    MPS <--> SHARED
+    MPS <--> LOCAL
 ```
 
-确认路径、运行环境和资源申请后，去掉 `--dry-run` 即可提交。`--vram 16` 表示申请 16 GiB 显存，包含你为 CUDA 上下文和训练峰值预留的空间。主机内存单独计算。
+---
 
-- **选卡与共享**　作业可以独占 GPU，也可以通过 NVIDIA MPS 与其他作业共享。选卡时还会检查 CPU、内存、显存和近期负载。
-- **跨机运行**　提交前检查目标节点的账号绑定和目录权限。同一个人在不同机器上可以有不同的 UID。
-- **查看结果**　网页展示队列、资源用量、磁盘空间和作业记录。用户可以订阅邮件提醒。
-- **维护集群**　支持节点排空、磁盘保护和主备状态同步。磁盘空间不足时可以停止接收新作业，让正在运行的训练继续写入。
+## 快速使用
+
+在已部署 LabSlurm 的集群上，进入共享项目目录（如 `/shared/users/<user>/projects/<repo>`），推荐使用共享环境中的 Python 绝对路径提交作业：
+
+```bash
+# 1. 只读预检：检查候选节点、路径可读性、MPS 计划与预估卡时（不改 ACL、不提交）
+lab-submit --dry-run --vram 16 --type C -- /shared/users/<user>/envs/<env>/bin/python train.py
+
+# 2. 权限预检（可选）：准备目标节点共享目录 ACL 与输出父目录，确认通过但不提交
+lab-submit --preflight-only --vram 16 --type C -- /shared/users/<user>/envs/<env>/bin/python train.py
+
+# 3. 正式提交：去掉 --dry-run / --preflight-only
+lab-submit --vram 16 --type C -J my-train -- /shared/users/<user>/envs/<env>/bin/python train.py
+```
+
+### `lab-submit` 常用参数速查
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--vram GiB` | `12` | 申请显存预算（含余量整数，按 4 GiB 分片向上取整，上限 `96` GiB） |
+| `--compute` | `auto` | 算力档位：`auto` / `light` / `normal` / `heavy`；`heavy` 按显存与算力需求取大值 |
+| `--cpus` | `auto` | 逻辑 CPU 数：`auto`（冷启动 2 核，运行时动态借核/归还）或固定整数 |
+| `--mem` | `auto` | 主机内存预留：`auto`（冷启动 `4G`，`--strict-mem` 下为 `12G`）或显式值（支持最多 +20% 弹性扩容） |
+| `--strict-mem` | 关闭 | 严格内存硬上限，禁止弹性超出申请量 |
+| `--type` | `C` | `C`（纯 CUDA / 无渲染计算，启用 MPS）；`CG`（GUI / 相机 / RTX 渲染，关闭 MPS） |
+| `--exclusive-gpu` | 关闭 | 强制申请整卡独占（`--gres=gpu:1`，关闭 MPS） |
+| `--no-mps` | 关闭 | 即使为 `--type C` 也关闭共享 MPS 封装 |
+| `--prefer NODE` | 无 | 优先等待指定节点；配合 `--prefer-wait`（默认 `5m`）超时后自动放宽至合格节点 |
+| `--strict` / `-w NODE` | 无 | 强制限定在单个节点运行 |
+| `--input-file PATH` | 无 | 可重复指定；在候选节点校验脚本间接依赖的数据或权重可读性（不授予 ACL） |
+| `--extra-dirs PATHS` | 无 | 冒号分隔的额外只读遍历目录，自动为 MPS 服务账号授予读取/遍历 ACL |
+| `--out-dir DIR` | 无 | 可重复指定；声明 `/shared/users/...` 输出父目录以启用本地存储池优先路由 |
+| `-o`, `--output PATH` | 自动生成 | 日志路径；默认 `slurm-%j-<ns>.out`，避免循环作业号覆盖旧日志 |
+| `-J`, `--name NAME` | `lab-job` | Slurm 作业名 |
+| `--time LIMIT` | `7-00:00:00` | 最长运行时长；传 `auto` 时仅作估算提示，硬上限仍保持 7 天 |
+| `--dry-run` | 关闭 | 仅做只读候选评估与费率估算，不修改 ACL、不提交 |
+| `--preflight-only` | 关闭 | 校验路径并准备 MPS 共享 ACL，确认通过但不提交 |
+| `--no-local-output` | 关闭 | 关闭自动日志与本地存储池输出路由 |
+
+---
 
 ## 在本机试用配置生成器
 
-在 Linux 上准备 Python 3.11.4 或更高版本。从仓库根目录运行以下命令即可检查示例配置并生成各节点的文件。这个过程不会安装服务或修改系统账号。
+在任意 Linux 环境准备 **Python 3.11.4+**。在仓库根目录运行以下命令，即可离线校验 [`config/site.example.json`](config/site.example.json) 并渲染出各节点所需的配置文件树（不修改宿主机账号、不写入系统目录、不启动服务）：
 
 ```bash
 python3 -B tools/lab.py check
 work=$(mktemp -d)
 python3 -B tools/lab.py render --out "$work/stage"
-ls "$work/stage"
+ls -la "$work/stage"
 ```
 
-先看生成的 `manifest.json`，里面列出了每台机器需要的文件、权限和软链接。各节点的目录可以直接对照阅读。`build-input/` 留在构建机上，存放编译原生程序和调度插件所需的源码。
+输出目录说明：
+- `manifest.json`：完整记录所有角色的目标路径、文件权限（`mode`）、SHA-256 摘要与软链接清单。
+- `head/`、`standby/`、`worker/`、`edge/`：各角色对应的私有暂存文件树，可直接对照审阅。
+- `build-input/`：保留在构建机上的原生 C/C++ 与 Slurm 插件输入源码，不会下发至运行时节点目录。
 
-## 换成自己的集群
+---
 
-把示例复制到仓库外，按实际情况填写节点、分区和挂载点。
+## 适配自有集群
+
+请勿将真实集群的站点配置、密钥或运行态数据放入 Git 仓库。将示例配置复制到仓库外目录后按需编辑并校验：
 
 ```bash
 install -d -m 700 "$HOME/.config/lab-slurm"
 site="$HOME/.config/lab-slurm/site.json"
 test -e "$site" || install -m 600 config/site.example.json "$site"
-# 编辑站点文件后检查配置
+
+# 编辑站点文件后执行配置与拓扑校验
 python3 -B tools/lab.py check --site "$site"
 ```
 
-真实配置会出现在生成的文件中。请将生成目录、密钥、账号绑定和作业记录保留在私有环境中。旧版站点文件可以通过 `tools/lab.py convert-site` 转换。
+- 旧版扁平格式站点配置可通过 `python3 -B tools/lab.py convert-site --site "$old_site" --out "$site"` 无损迁移为 `schema: 2` 拓扑格式。
+- 新增节点扩展规范、凭据隔离矩阵与上线前检查清单见 [部署说明](docs/operations.md)；Slurm 补丁与原生程序编译步骤见 [依赖与构建说明](THIRD_PARTY_NOTICES.md)。
 
-| 想了解什么 | 从哪里开始 |
-| --- | --- |
-| 如何添加节点、准备依赖和验证部署 | [部署说明](docs/operations.md) |
-| 如何构建原生程序和 Slurm 插件 | [依赖与构建步骤](THIRD_PARTY_NOTICES.md) |
-| 选卡、计费和提交逻辑 | [调度插件](slurm/cons_tres) · [策略](src/policy) · [命令](src/commands) |
-| 网页、监控和主备同步 | [面板](src/dashboard) · [采样](src/telemetry) · [主备](src/ha) |
-| 配置里有哪些文件和外部依赖 | [安装清单](config/layout.json) · [外部配置](config/external.json) |
+> [!IMPORTANT]
+> 配置生成器仅输出私有暂存树与清单元数据，**不会**自动写入系统路径、授予 SUID 权限或配置密钥。生产环境中的 Slurm 插件（`select_cons_tres.so`）与 `lab-ctl-probe` 必须严格按照目标控制器的实际编译选项（MUNGE、cgroups、accounting、NVML 等 ABI）重新编译，切勿直接将离线验证构建产物用于生产控制器。
 
-## 测试
+---
 
-```bash
-python3 -B tools/test.py
-python3 -B tools/verify.py
+## 集群版本更新
+
+日常开发可直接推送代码到 GitHub。准备让已部署集群跟进版本时，在 `main` 分支选择通过验证的提交并手动发布正式 GitHub Release（例如 `v0.4.1`）；草稿、预发布版或仅推送标签不会触发集群更新。
+
+启用[局域网签名分发与版本更新](docs/operations.md#局域网签名分发与版本更新)后：
+- 仅分发机（`head`）需要访问 GitHub，每 15 分钟轮询 Latest Release，核对仓库、发布者数字 ID、版本号与 `main` 分支祖先关系；
+- 分发机先在本地自检并应用更新，再使用私钥做 **Ed25519** 签名，通过 `/shared/tools/lab-release/current.json` 分发公开源码快照；
+- 各节点校验签名与本地策略基线，自动更新脚本、文档与 Web 面板，遇到版本倒退、文件漂移或健康检查失败时自动原子回滚；涉及系统服务、原生源码、硬件拓扑或关键权限组件的变更则由维护人员按基准人工审核升级。
+
+---
+
+## 项目结构与文档索引
+
+```text
+LabSlurm/
+├── config/          # 硬件档案 (hardware.json)、部署清单 (layout.json)、站点与外部文件边界示例
+├── docs/            # 运维部署 (operations.md)、测试审查 (review.md)、内嵌指南模板及文档截图
+├── slurm/           # Slurm 25.11.9 select/cons_tres 补丁与选卡头文件
+├── src/
+│   ├── commands/    # lab-submit、lab-cancel、MPS 封装与存储池均衡器
+│   ├── dashboard/   # Web 面板服务、实时队列诊断、个人统计与通知 UI
+│   ├── dispatch/    # 提交代理 (broker)、路径/输出预检、跨机路由与 ACL 授权
+│   ├── guards/      # 作业审计、共享安全门禁与磁盘水位守护
+│   ├── ha/          # 主备状态同步、控制器健康探针与重排空交接
+│   ├── mail/        # 个人邮件路由、订阅设置与独立发件镜像
+│   ├── native/      # broker / suid 包装器、CUDA hook、快速磁盘扫描器与控制器探针
+│   ├── policy/      # CPU/RAM 弹性学习、Fair-Share MAX_TRES 计费与事件归因
+│   ├── telemetry/   # GPU/CPU/DRAM 采样探针与磁盘扫描状态
+│   └── wrappers/    # sbatch / salloc / squeue / scancel / scontrol / nvidia-smi 包装器
+├── systemd/         # 控制器与计算节点服务单元及 drop-in 配置
+├── tests/           # 离线单元测试、打包边界测试与 Web 会话浏览器测试
+├── tools/           # 配置渲染 (lab.py)、一致性校验 (verify.py)、源码打包 (package.py) 与 LAN 更新器
+└── variants/        # 各节点角色差异化覆盖实现 (standby / worker / edge / worker-edge)
 ```
 
-测试使用合成数据。部分测试还需要 C/C++ 编译器、Node.js 和 ACL 工具，详见[测试说明](docs/review.md)。上线前请在隔离节点验证认证、记账、存储和 GPU 共享。离线构建关闭了部分 Slurm 功能，生产插件需要按目标控制器的 ABI 重新编译。
+| 关注方向 | 推荐入口 |
+| --- | --- |
+| 添加计算节点、凭据隔离、LAN 分发与上线检查 | [部署说明](docs/operations.md) |
+| 构建 Slurm 补丁、7 个原生二进制与外部依赖检查 | [依赖与构建说明](THIRD_PARTY_NOTICES.md) |
+| 离线测试矩阵、静态分析与生产验收边界 | [测试说明](docs/review.md) |
+| 调度选卡、计费规则与用户命令行实现 | [`slurm/cons_tres`](slurm/cons_tres) · [`src/policy`](src/policy) · [`src/commands`](src/commands) |
+| Web 面板、实时采样探针与主备高可用 | [`src/dashboard`](src/dashboard) · [`src/telemetry`](src/telemetry) · [`src/ha`](src/ha) |
+| 安装路径映射、外部私有文件边界与硬件规格 | [`config/layout.json`](config/layout.json) · [`config/external.json`](config/external.json) · [`config/hardware.json`](config/hardware.json) |
 
-## 许可
+---
 
-独立自研部分采用 Apache-2.0。Slurm 补丁和相关组件适用 GPL-2.0-or-later 及相应上游条款，具体范围见 [LICENSE.md](LICENSE.md)。
+## 测试与验证
 
-## 怎么更新集群
+```bash
+# 1. 校验示例配置与全角色文件渲染映射
+python3 -B tools/lab.py check
 
-日常开发可以直接推送到 GitHub。要让集群跟进某个版本时，再手动发布正式 Release。启用[局域网更新服务](docs/operations.md#由一台机器分发正式版本)后，一台服务器每 15 分钟检查一次 GitHub，其他服务器从共享目录获取签名包。涉及 Slurm 插件、系统配置等变更的版本需要安排维护。
+# 2. 运行离线单元测试套件（全部使用隔离临时沙盒与合成数据）
+python3 -B tools/test.py
+
+# 3. 校验白名单一致性、模块依赖与 systemd 服务引用（加 --lint 可启用 Pyflakes 与 Cppcheck）
+python3 -B tools/verify.py
+
+# 4. 生成不含文档截图与私有状态的确定性纯源码归档包
+out=$(mktemp -d)
+python3 -B tools/package.py --out "$out/labslurm-src.tar.gz"
+```
+
+更多测试说明（含 root 权限 ACL 测试条件及 Playwright 浏览器会话测试）请参见 [测试说明](docs/review.md)。
+
+---
+
+## 许可协议
+
+LabSlurm 采用双许可模式管理不同模块：
+- **独立原创组件**（调度外围命令、Web 面板、遥测与策略服务、打包及分发工具等）基于 **Apache License 2.0** 许可。
+- **Slurm 集成组件**（[`slurm/cons-tres.patch`](slurm/cons-tres.patch)、[`slurm/cons_tres/`](slurm/cons_tres) 选卡头文件与 [`src/native/controller_probe.c.in`](src/native/controller_probe.c.in)）基于 **GPL-2.0-or-later** 及对应上游例外条款发布。
+
+完整许可文本与组件归属清单见 [LICENSE.md](LICENSE.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

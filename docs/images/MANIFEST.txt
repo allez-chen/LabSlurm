@@ -1,0 +1,5 @@
+# Reviewed documentation screenshots (excluded from pure-text source archives).
+docs/images/account-billing.png
+docs/images/dashboard-overview.png
+docs/images/disk-usage.png
+docs/images/jobs-queue.png

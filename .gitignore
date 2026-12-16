@@ -29,6 +29,11 @@
 !/docs/AGENTS.md.in
 !/docs/AGENT_SLURM_GUIDE.md.in
 !/docs/README_SLURM.md.in
+!/docs/images/MANIFEST.txt
+!/docs/images/account-billing.png
+!/docs/images/dashboard-overview.png
+!/docs/images/disk-usage.png
+!/docs/images/jobs-queue.png
 !/docs/operations.md
 !/docs/review.md
 !/release-files.txt

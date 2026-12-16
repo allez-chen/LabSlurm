@@ -17,8 +17,13 @@ import tempfile
 from lab import ROOT, external, require
 
 INDEX = 'release-files.txt'
+DOC_IMAGES_INDEX = 'docs/images/MANIFEST.txt'
+DOC_IMAGE_PATH = re.compile(r'^docs/images/[a-z0-9][a-z0-9._-]*\.png$')
 MAX_FILE_BYTES = 1024 * 1024
+MAX_DOC_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_DOC_IMAGES_TOTAL_BYTES = 4 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 64 * MAX_FILE_BYTES
+PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 IGNORE_HEADER = '# Only reviewed files belong to source control.'
 EXAMPLE_NETWORKS = tuple(
     ipaddress.ip_network(n) for n in ('192.0.2.0/24', '198.51.100.0/24', '203.0.113.0/24')
@@ -91,7 +96,7 @@ def _validate_name(name: str) -> None:
     )
 
 
-def _read(name: str) -> bytes:
+def _read_bytes(name: str, limit: int) -> bytes:
     """Open each path component relative to a held directory, rejecting links and special files."""
     parent = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -114,9 +119,9 @@ def _read(name: str) -> bytes:
             os.path.samestat(meta, before) and stat.S_ISREG(before.st_mode) and before.st_nlink == 1,
             'Unsafe source ' + name,
         )
-        require(before.st_size < MAX_FILE_BYTES, 'Oversized file ' + name)
+        require(before.st_size < limit, 'Oversized file ' + name)
         with os.fdopen(fd, 'rb', closefd=False) as stream:
-            data = stream.read(MAX_FILE_BYTES)
+            data = stream.read(limit)
         after = os.fstat(fd)
         require(
             len(data) == before.st_size == after.st_size and before.st_ctime_ns == after.st_ctime_ns,
@@ -124,7 +129,22 @@ def _read(name: str) -> bytes:
         )
     finally:
         os.close(fd)
+    return data
+
+
+def _read(name: str) -> bytes:
+    data = _read_bytes(name, MAX_FILE_BYTES)
     examine(name, data)
+    return data
+
+
+def _read_doc_image(name: str) -> bytes:
+    data = _read_bytes(name, MAX_DOC_IMAGE_BYTES + 1)
+    require(0 < len(data) <= MAX_DOC_IMAGE_BYTES, 'Empty or oversized doc image ' + name)
+    require(
+        len(data) >= 24 and data.startswith(PNG_SIGNATURE) and data[12:16] == b'IHDR',
+        'Invalid PNG doc image ' + name,
+    )
     return data
 
 
@@ -139,15 +159,48 @@ def manifest(index: bytes) -> list[str]:
     return sorted(names)
 
 
-def ignore_text(names: list[str]) -> str:
-    return '\n'.join([IGNORE_HEADER, '*', '!*/', *('!/' + name for name in sorted(names)), ''])
+def doc_images(index: bytes) -> list[str]:
+    names = [
+        line.strip()
+        for line in index.decode('utf-8').splitlines()
+        if line.strip() and not line.lstrip().startswith('#')
+    ]
+    require(
+        len({n.casefold() for n in names}) == len(names),
+        'Duplicate or case-colliding doc image paths',
+    )
+    for name in names:
+        require(
+            bool(DOC_IMAGE_PATH.fullmatch(name))
+            and '..' not in name.split('/')
+            and not name.endswith('.'),
+            'Invalid doc image path in manifest: ' + name,
+        )
+    return sorted(names)
+
+
+def ignore_text(names: list[str], extra_doc_images: tuple[str, ...] | list[str] = ()) -> str:
+    allowed = sorted(set(names) | set(extra_doc_images))
+    return '\n'.join([IGNORE_HEADER, '*', '!*/', *('!/' + name for name in allowed), ''])
 
 
 def approved() -> dict[str, bytes]:
     index = _read(INDEX)
     names = manifest(index)
-    expected = ignore_text(names).splitlines()[1:]
+    cached = {INDEX: index}
+    if DOC_IMAGES_INDEX in names:
+        img_index = _read(DOC_IMAGES_INDEX)
+        cached[DOC_IMAGES_INDEX] = img_index
+        images = doc_images(img_index)
+    else:
+        images = []
+    require(
+        {n.casefold() for n in names}.isdisjoint({i.casefold() for i in images}),
+        'Doc image collides with source manifest',
+    )
+    expected = ignore_text(names, images).splitlines()[1:]
     rules = _read('.gitignore')
+    cached['.gitignore'] = rules
     actual = [r for r in rules.decode().splitlines() if r and not r.startswith('#')]
     require(
         actual[:2] == expected[:2] and sorted(actual[2:]) == expected[2:],
@@ -155,10 +208,18 @@ def approved() -> dict[str, bytes]:
     )
     if (ROOT / '.git').exists():
         tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=ROOT)
-        require(set(tracked.decode().split('\x00')) <= set(names) | {''}, 'Unreviewed tracked paths')
+        require(
+            set(tracked.decode().split('\x00')) <= set(names) | set(images) | {''},
+            'Unreviewed tracked paths',
+        )
+
+    image_total = 0
+    for img in images:
+        blob = _read_doc_image(img)
+        image_total += len(blob)
+        require(image_total <= MAX_DOC_IMAGES_TOTAL_BYTES, 'Doc images exceed total size limit')
 
     # Treat site state as external even if it has been added to both allowlists by mistake.
-    cached = {INDEX: index, '.gitignore': rules}
     runtime_names = set()
     boundary = 'config/external.json'
     if boundary in names:
@@ -222,6 +283,8 @@ if __name__ == '__main__':
     )
     args = parser.parse_args()
     if args.print_gitignore:
-        print(ignore_text(manifest(_read(INDEX))), end='')
+        names = manifest(_read(INDEX))
+        images = doc_images(_read(DOC_IMAGES_INDEX)) if DOC_IMAGES_INDEX in names else []
+        print(ignore_text(names, images), end='')
     else:
         pack(args.out)
