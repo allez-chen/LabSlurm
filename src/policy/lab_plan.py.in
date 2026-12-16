@@ -126,7 +126,7 @@ def read_json(path):
         return {}
 
 
-def read_fit(n, width, unit, mps, now):
+def read_fit(n, width, unit, mps, now, *, index=None):
     """Advisory only. Slurm repeats all admission, quota and GRES checks."""
     try:
         header, *rows = (STATE / (n + '.slots')).read_text().splitlines()
@@ -146,10 +146,21 @@ def read_fit(n, width, unit, mps, now):
             record = guard.get('nodes', {}).get(n, {})
             if record.get('phase') == 2:
                 protected = record.get('index')
+        # The planner calls with an index to evaluate a new set of claims,
+        # so it must not subtract the previous tick's reservations again.
+        reserved = defaultdict(int)
+        if index is None:
+            aged = read_json(HOME / 'aged.json')
+            if 0 <= now - aged.get('ts', 0) <= 35:
+                for entry in aged.get('jobs', {}).values():
+                    if entry['node'] == n:
+                        reserved[entry['index']] += entry['width']
         fit = 0
         for line in rows:
             i, used, num, mode, free, watts, cap, util, sig, _, _, low, *rest = map(int, line.split())
-            if i == protected or mode < 0 or (used + width) * unit > HARDWARE[n][0] or cap < 1:
+            if index is not None and index != i:
+                continue
+            if i == protected or mode < 0 or (used + reserved[i] + width) * unit > HARDWARE[n][0] or cap < 1:
                 continue
             external = rest[12] if len(rest) >= 13 else -1
             if external not in (0, 1, 2):
@@ -158,7 +169,7 @@ def read_fit(n, width, unit, mps, now):
                 if not num and not mode and not used and external != 1:
                     fit = max(fit, 3)
                 continue
-            if external and free < 1024 * (width * unit + 2):
+            if external and free < 1024 * ((width + reserved[i]) * unit + 2):
                 continue
             if num == 0 and mode == 0:
                 fit = max(fit, 3)
@@ -179,7 +190,7 @@ def read_fit(n, width, unit, mps, now):
                       and (mode != 3 or num >= 2)):
                     fit = max(fit, MIXED_FIT)
         return fit
-    except (OSError, ValueError, TypeError, AttributeError):
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
         return 0
 
 

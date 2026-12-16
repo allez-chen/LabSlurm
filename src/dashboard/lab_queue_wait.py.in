@@ -44,12 +44,14 @@ LABEL = {
     "mixed_load_missing": "等待异模式混跑所需的 GPU 负载记录",
     "mixed_compute_mode": "未确认 GPU 处于允许混跑的默认计算模式",
     "whole_drain": "正在为等待整卡的作业留卡，暂不接收可能延迟释放的作业",
+    "aged_shards": "同卡部分分片已为等待满 2 小时的作业预留",
     "external_busy": "存在未通过整卡空闲确认的非 Slurm 进程",
     "external_unknown": "等待确认非 Slurm 显存占用",
     "vram": "存在非 Slurm 占用，实际空闲显存不足（含余量）",
     "whole_busy": "整卡已被占用",
     "full_busy": "尚未完全空闲",
     "retry_hold": "失败重试预留中",
+    "retry_width": "整卡保护期间，重试申请超出原预留份额",
     "legacy": "存量任务保护中",
     "exclusive_hold": "整卡暂不可用",
     "ram_admission": "未通过主机内存检查",
@@ -282,6 +284,7 @@ def explanation(job, history, nodes, devices=None, now=0):
                 "drain": "等待节点恢复",
                 "card_limit": "已达用卡上限",
                 "whole_drain": "等待整卡保护解除",
+                "aged_shards": "等待可分配分片",
                 "external_busy": "等待非 Slurm 任务释放",
                 "external_unknown": "等待进程确认",
                 "vram": "等待显存余量",
@@ -306,7 +309,9 @@ def explanation(job, history, nodes, devices=None, now=0):
     return summary, details
 
 
-def whole_note(job, targets_by_node):
+def whole_note(job, targets_by_node, now=None):
+    if now is None:
+        now = time.time()
     if (job.get("colocate") or {}).get("req_gpu") != 1:
         return None
     try:
@@ -318,7 +323,24 @@ def whole_note(job, targets_by_node):
             if row["phase"] == 1:
                 return f"{n} · 优先合并可共享作业，等待整卡"
             if row["phase"] == 2 and type(row["physical"]) is int:
-                return f"{n} · 正在为此作业留出 GPU {row['physical']}，不抢占运行中的任务"
+                note = f"{n} · 正在为此作业留出 GPU {row['physical']}，不抢占运行中的任务"
+                until = row.get("retry_until", 0)
+                if type(until) is int and until > now:
+                    note += "。同卡失败重试预留至 " + time.strftime("%H:%M:%S", time.localtime(until))
+                return note
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
+def shard_note(job, plans):
+    try:
+        row = plans[str(job["id"])]
+        submitted = int(datetime.datetime.fromisoformat(job["submitted"]).timestamp())
+        request = job.get("colocate") or {}
+        matches = (request.get("req_gpu") == 1 if row.get("whole")
+                   else request.get("req_shards") == row["width"])
+        if matches and row["submitted"] == submitted and row["node"] in targets(job):
+            return f"{row['node']} · GPU {row['physical']} 为此作业预留 {row['width']} 片，仍需满足负载等条件"
     except (AttributeError, KeyError, TypeError, ValueError, OSError, OverflowError):
         return None
 
@@ -333,10 +355,15 @@ def cells(jobs, nodes, now, devices=None):
         fences = plan["nodes"] if 0 <= now - plan["ts"] <= 35 else {}
     except (KeyError, TypeError, OSError, ValueError):
         fences = {}
+    try:
+        plan = json.loads(Path("/var/lib/lab-auto/aged.json").read_bytes())
+        aged = plan["jobs"] if 0 <= now - plan["ts"] <= 35 else {}
+    except (KeyError, TypeError, OSError, ValueError):
+        aged = {}
     rendered = {}
     for job in pending:
         summary, lines = explanation(job, history, nodes, devices, now)
-        note = whole_note(job, fences)
+        note = whole_note(job, fences, now) or shard_note(job, aged)
         if note:
             lines.insert(0, note)
         title = html.escape(summary)

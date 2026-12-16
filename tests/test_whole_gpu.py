@@ -44,6 +44,52 @@ class Whole(unittest.TestCase):
         return pending.whole_targets([self.job] if jobs is None else jobs, NOW, self.live,
                                      self.devices, self.alloc, holds, disabled, profiles or {})
 
+    @staticmethod
+    def grant(until, index=1):
+        return dict(node='gpub', index=index, until=until, shards=2)
+
+    def test_hold_and_drain_overlap(self):
+        # A 5-minute retry hold ends before the incumbent's 15 minutes.
+        g = self.grant(NOW + 300)
+        target = self.choose(holds=[g])['gpub']
+        self.assertEqual((target['index'], target['phase']), (1, 2))
+        self.assertEqual(target['retry_until'], NOW+300)
+        self.assertEqual(target['eta'], NOW+900)
+        self.assertFalse(self.choose(jobs=[], holds=[g]))
+        self.assertEqual(g, self.grant(NOW+300))
+
+    def test_last_expiry_and_release(self):
+        self.live['2']['limit'] = '6'
+        holds = [self.grant(NOW+400), self.grant(NOW+150), self.grant(NOW-1)]
+        for group in (holds, reversed(holds)):
+            target = self.choose(holds=group)['gpub']
+            self.assertEqual(target['eta'], NOW+400)
+        self.live['1']['limit'] = '8'
+        self.assertEqual(self.choose(holds=holds)['gpub']['index'], 0)
+        expired = self.choose(holds=[self.grant(NOW)])['gpub']
+        self.assertEqual((expired['index'], expired['retry_until']), (1, 0))
+
+    def test_empty_held_card_and_redeemed_retry(self):
+        del self.alloc['gpub', 1]
+        self.devices['gpub']['gpus'][1]['slurm_pids'] = []
+        target = self.choose(holds=[self.grant(NOW+100)])['gpub']
+        self.assertEqual((target['index'],target['eta']), (1,NOW+100))
+        self.live['3'] = dict(self.live['1'], limit='120')
+        self.alloc['gpub', 1] = dict(user_jobs=[dict(id='3')],used_shards=2)
+        self.assertEqual(self.choose()['gpub']['index'], 0)
+
+    def test_legacy_hold_still_excludes_card(self):
+        self.alloc['gpub', 1]['hold_jids'] = ['77']
+        self.assertEqual(self.choose(holds=[self.grant(NOW+120)])['gpub']['index'], 0)
+
+    def test_tied_deadlines_prefer_fewer_jobs_then_fewer_shards(self):
+        self.live['1']['limit'] = self.live['2']['limit']
+        self.alloc['gpub', 1]['used_shards'] = 7
+        self.assertEqual(self.choose()['gpub']['index'], 0)
+        self.live['5'] = dict(self.live['1'])
+        self.alloc['gpub', 0]['user_jobs'].append(dict(id='5'))
+        self.assertEqual(self.choose()['gpub']['index'], 1)
+
     def test_stages_and_release(self):
         self.assertEqual(self.choose()['gpub']['index'], 1)
         self.assertEqual(self.choose()['gpub']['physical'], 0)
@@ -63,7 +109,9 @@ class Whole(unittest.TestCase):
         higher = dict(self.job, id='41', priority=900, nodes=['gpub'])
         out = self.choose([self.job, higher])
         self.assertEqual((out['gpub']['id'], out['gpua']['id']), ('41', '42'))
-        self.assertEqual(self.choose(holds={('gpub', 1)})['gpua']['index'], 1)
+        other = self.choose(holds=[self.grant(NOW+500)])
+        self.assertEqual(len(other), 1)
+        self.assertEqual(next(iter(other.values()))['index'], 1)
 
     def test_slowest_occupant_and_predictions(self):
         profiles = {'1.gpub.1': dict(seconds=600, grade='high')}
@@ -75,7 +123,7 @@ class Whole(unittest.TestCase):
         self.assertEqual(self.choose()['gpub']['index'], 0)
 
     def test_ineligible_and_missing_samples(self):
-        self.assertEqual(self.choose(holds={('gpub',1)})['gpub']['index'], 0)
+        self.assertEqual(self.choose(holds=[self.grant(NOW+500)])['gpub']['index'], 1)
         state = self.devices['gpub']
         state['gpus'][1]['legacy_pids'] = [dict(pid=123)]
         self.assertEqual(self.choose()['gpub']['index'], 0)
@@ -116,6 +164,72 @@ class Whole(unittest.TestCase):
             Path(tmp, 'whole.json').unlink()
             self.assertEqual(lab_plan.read_fit('gpub', 2, 4, True, NOW+4), 3)
 
+    def test_shard_wait_threshold_and_packing(self):
+        cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
+        cards = {k:v for k,v in cards.items() if k[0]=='gpua'}
+        x = dict(self.job, start=NOW-7200, width=4, nodes=['gpua'])
+        self.assertFalse(pending.shard_targets([dict(x,start=NOW-7199)],NOW,cards,{}))
+        self.assertFalse(pending.shard_targets([dict(x,reason='Dependency')],NOW,cards,{}))
+        y = dict(x, id='43',width=1)
+        z = dict(x, id='44',width=4)
+        rows = pending.shard_targets([z,y,x], NOW, cards, {})
+        self.assertEqual(list(rows), ['42','43','44'])
+        self.assertEqual(rows['42']['index'],rows['43']['index'])
+        self.assertNotEqual(rows['42']['index'],rows['44']['index'])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pending,'ROOT',Path(tmp)), \
+                patch.object(lab_plan,'HOME',Path(tmp)):
+            pending.publish_shards(rows,NOW)
+            self.assertEqual(len(Path(tmp,'aged.gpua').read_text().splitlines()),4)
+            pending.publish_shards({},NOW+1)
+            self.assertEqual(len(Path(tmp,'aged.gpua').read_text().splitlines()),1)
+
+    def test_shard_wait_on_one_node_and_load(self):
+        cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
+        x = dict(self.job, start=NOW-9000,width=3,nodes=['gpua','gpub'])
+        def ready(node,width,unit,mps,now,index):
+            return int(node=='gpua' and index==0)
+        rows = pending.shard_targets([x],NOW,cards,{},fit=ready)
+        self.assertEqual(len(rows),1)
+        self.assertEqual((rows['42']['node'],rows['42']['index']),('gpua',0))
+        whole = {'gpua':dict(index=0,phase=2)}
+        y = pending.shard_targets([x],NOW,cards,whole,fit=ready)['42']
+        self.assertNotEqual((y['node'],y['index']),('gpua',0))
+
+    def test_shard_wait_no_split_or_double_booking(self):
+        cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
+        k = ('gpua',0)
+        card = cards[k]
+        x = dict(self.job,start=NOW-9000,nodes=['gpua'],width=6)
+        y = dict(x,id='11',priority=1,width=3)
+        rows = pending.shard_targets([y,x],NOW,{k:card},{})
+        self.assertEqual(list(rows), ['42'])
+        self.assertGreater(rows['42']['eta'], NOW)
+        self.assertFalse(pending.shard_targets([x],NOW,{k:card},{'gpua':dict(index=0,phase=2)}))
+
+    def test_second_whole_request_and_spaced_reason(self):
+        cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
+        first = dict(self.job,start=NOW-8000)
+        second = dict(first,id='43')
+        whole = pending.choose_whole([first,second],NOW,cards)
+        aged = pending.shard_targets([first,second],NOW,cards,whole)
+        self.assertEqual(list(aged), ['43'])
+        self.assertNotEqual(aged['43']['index'],whole['gpub']['index'])
+        self.assertEqual(aged['43']['width'],24)
+        reason = 'Nodes required for job are DOWN, DRAINED or reserved for jobs in higher priority partitions'
+        text = '7|931|PD|u_guest|2026-10-03T00:00:00|pro6000|gres/shard:3|1|1:00|N/A|' + reason + '|x'
+        fake = types.SimpleNamespace(dispatch_owner=lambda _: 'guest', accounts=lambda x:[x])
+        with patch.object(pending,'identity',fake):
+            parsed, = pending.pending(text)
+        self.assertIn(parsed['reason'],pending.RESOURCE_REASONS)
+
+    def test_shard_partial_release(self):
+        self.live['9'] = dict(self.live['3'],limit='10')
+        self.alloc['gpua',0] = dict(user_jobs=[dict(id='3',shards=4),dict(id='9',shards=3)],
+                                     used_shards=7)
+        cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
+        self.assertEqual(cards['gpua',0]['ready'][3], NOW+300)
+        self.assertEqual(cards['gpua',0]['ready'][4], NOW+3300)
+
     def test_vram_advisory(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(lab_plan, 'STATE', Path(tmp)):
             for n, hw in lab_plan.HARDWARE.items():
@@ -130,7 +244,11 @@ class Native(unittest.TestCase):
         # Compile the rendered picker with synthetic Slurm records and a memory-only feed.
         headers = HERE / 'render/build-input/slurm/cons_tres'
         text = (headers / 'lab_dispatch.h').read_text()
+        retry = (headers / 'retry.h').read_text()
         parts = [
+            retry[:retry.index('static bool lab_grant_path')],
+            retry[retry.index('static int lab_pick_grant'):retry.index('/* Personal retries carry')],
+            FAKE_LEDGER,
             text[text.index('static int lab_option'):text.index('static int lab_read')],
             text[text.index('#define LAB_SLICE_GIB'):text.index('#include "limit.h"')],
             text[text.index('#include "ram_floor.h"'):text.index('static bool lab_active')],
@@ -154,41 +272,44 @@ STUB = r'''
 #include <stdint.h>
 #include <time.h>
 #define LAB_DIR "mock/"
-#define LAB_RETRY_SECONDS 600
-#define LAB_RETRIES 2
 enum {WAIT_RESOURCES,WAIT_PRIORITY,WAIT_NO_REASON,WAIT_TIME,WAIT_NODE_NOT_AVAIL};
 typedef struct {long begin_time, submit_time; uint64_t pn_min_memory;} meta;
 #define NO_VAL16 65534
 typedef struct {uint16_t over_time_limit;} part;
 static struct {uint16_t over_time_limit, kill_wait;} slurm_conf={0,30};
 typedef struct {unsigned job_id,priority,user_id,state_reason,time_limit; meta *details;
-                char *comment; bool pending; part *part_ptr;} job_record_t;
+                char *comment; bool pending; part *part_ptr; char *name,*account,*user_name,*extra; int restart_cnt;} job_record_t;
 typedef struct {int topo_cnt; uint64_t *topo_gres_cnt_alloc,*topo_gres_cnt_avail; int *gres_bit_alloc;} gres_node_state_t;
 typedef struct {uint64_t gres_per_node;} gres_job_state_t;
 typedef struct {void *gres_data;} gres;
 typedef struct {gres *gres_state_node,*gres_state_job;} sock_gres_t;
-typedef struct {int index,units,mps; char *node; unsigned job;} retry_grant;
-static job_record_t owner;
-static char slots[1024], fence[128];
-static int held;
+static job_record_t owner, waiter;
+static char slots[1024], fence[128], aged[256];
+static int held, second, entire;
 static int lab_read(const char *p,char *out,size_t n) {
-    char *s=strstr(p,"whole.")?fence:strstr(p,".slots")?slots:"";
+    char *s=strstr(p,"aged.")?aged:strstr(p,"whole.")?fence:strstr(p,".slots")?slots:"";
     return snprintf(out,n,"%s",s);
 }
-static int lab_load_grants(retry_grant *r) {
-    r[0]=(retry_grant){0,held,1,"gpub",3};return held?1:0;
-}
-static job_record_t *find_job_record(unsigned id){return id==owner.job_id?&owner:NULL;}
+static job_record_t *find_job_record(unsigned id){return id==owner.job_id?&owner:id==waiter.job_id?&waiter:NULL;}
 #define lab_allowed_cards(j,n) (~0U)
 #define IS_JOB_PENDING(x) ((x)->pending)
 #define IS_JOB_COMPLETING(x) false
 #define lab_present(a,b) true
-#define lab_identity(a,b) false
 #define lab_match(a,b,c,d,e) false
-#define lab_pick_grant(a,b,c,d,e,f) ((void)(c),-1)
 #define bit_size(b) 32
 #define bit_test(b,i) false
 #define info(...) ((void)0)
+'''
+
+FAKE_LEDGER = r'''
+static int lab_load_grants(retry_grant *r) {
+    if (!held && !entire) return 0;
+    r[0]=(retry_grant){.job=3,.end=time(NULL)-120,.index=0,.units=held,
+        .mps=1,.node="gpub",.account="u_guest",.owner="guest",.label=lab_digest("retry",256)};
+    if (!second) return 1;
+    r[1]=r[0];r[1].job=4;r[1].units=second;r[1].label=1;
+    return 2;
+}
 '''
 
 CASES = r'''
@@ -218,11 +339,44 @@ int main(void) {
     assert(pick(&job,false)==0);
     job.priority=900; /* A small job ahead of the whole request. */
     a.submit_time=now;guard();assert(pick(&job,false)==1);
+    /* Prefer a fuller compatible card outside the prospective drain.
+     * Simulate another card as the target so both are equally off-target. */
+    snprintf(fence,sizeof(fence),"v1 %ld 42 %ld 2",now,a.submit_time);
+    snprintf(slots,sizeof(slots),
+      "v1 %ld %ld 2\n0 3 1 1 91000 118 300 45 1 118 45 1 1 2 97887 0 0 1 1 100000 90000 0 1 45 0\n"
+      "1 13 2 1 61000 119 300 58 1 119 58 1 1 2 97887 0 1 1 1 100000 90000 0 1 58 0\n",now,now);
+    allocated[0]=3;allocated[1]=13;assert(pick(&job,false)==1);
+    allocated[0]=0;allocated[1]=1;feed(2,95000,0);
     a.submit_time=now-601;guard();assert(pick(&job,false)==1);
     a.submit_time=now-1801;guard();assert(pick(&job,false)==1);
     feed(1,95000,0);
     assert(pick(&job,false)==-1);
     assert(pick(&owner,true)==0);
+    /* A hold still blocks the whole job and unmatched additions.
+     * Use the real identity, expiry and matching functions from retry.h. */
+    held=2;
+    assert(pick(&owner,true)==-1);
+    assert(pick(&job,false)==-1);
+    job.account="u_guest"; job.name="retry";
+    job.comment="LAB_OWNER=other;LAB_MPS=1;LAB_VRAM=4;LAB_AUTO=1;";
+    assert(pick(&job,false)==-1);
+    job.comment="LAB_OWNER=guest;LAB_MPS=1;LAB_VRAM=4;LAB_AUTO=1;";
+    job.time_limit=1440;
+    assert(pick(&job,false)==0);
+    feed(2,95000,0);assert(pick(&job,false)==0);
+    feed(1,95000,0);
+    job.name="different";assert(pick(&job,false)==-1);job.name="retry";
+    job.restart_cnt=1;assert(pick(&job,false)==-1);job.restart_cnt=0;
+    b.submit_time=now-180;assert(pick(&job,false)==-1);b.submit_time=now-60;
+    js.gres_per_node=3;assert(pick(&job,false)==-1);
+    js.gres_per_node=2;assert(pick(&job,false)==0);
+    second=23;assert(pick(&job,false)==-1);second=0;
+    js.gres_per_node=1;
+    assert(pick(&job,true)==-1);
+    held=0;entire=1;assert(pick(&job,true)==0);entire=0;
+    assert(pick(&job,false)==-1);
+    assert(pick(&owner,true)==0);
+    job.time_limit=10;
     owner.pending=false;assert(pick(&job,false)==0);
     owner.pending=true;a.submit_time++;assert(pick(&job,false)==0);
     guard();a.begin_time=now+3600;assert(pick(&job,false)==-1);
@@ -234,6 +388,24 @@ int main(void) {
     job.time_limit=10;a.begin_time=now+620;assert(pick(&job,false)==-1);
     a.begin_time=0;snprintf(fence,sizeof(fence),"v1 %ld 42 %ld 0",now-40,a.submit_time);
     assert(pick(&job,false)==0);
+    /* Four out of eight reserved: four remain usable, five do not. */
+    capacity[0]=8;waiter=job;waiter.job_id=55;
+    meta c={0,now-7201,1024};waiter.details=&c;
+    snprintf(aged,sizeof(aged),"v1 %ld\n55 %ld 0 4\n",now,c.submit_time);
+    js.gres_per_node=4;assert(pick(&job,false)==0);
+    js.gres_per_node=5;assert(pick(&job,false)==-1);
+    js.gres_per_node=1;assert(pick(&owner,true)==-1);
+    js.gres_per_node=4;assert(pick(&waiter,false)==0);
+    waiter.pending=false;js.gres_per_node=5;assert(pick(&job,false)==0);
+    waiter.pending=true;c.submit_time--;assert(pick(&job,false)==0);
+    c.submit_time=now-7199;
+    snprintf(aged,sizeof(aged),"v1 %ld\n55 %ld 0 4\n",now,c.submit_time);
+    assert(pick(&job,false)==0);
+    c.submit_time=now-7400;b.submit_time=now-7300;
+    snprintf(aged,sizeof(aged),"v1 %ld\n55 %ld 0 4\n17 %ld 0 4\n",now,c.submit_time,b.submit_time);
+    assert(pick(&job,false)==-1);
+    js.gres_per_node=4;assert(pick(&job,false)==0);
+    assert(pick(&waiter,false)==0);
     return 0;
 }
 '''

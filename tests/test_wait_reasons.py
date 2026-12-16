@@ -64,8 +64,19 @@ class Reasons(unittest.TestCase):
         self.assertIn("优先合并", w.whole_note(job, {"gpub":entry}))
         entry["phase"] = 2
         self.assertIn("GPU 0", w.whole_note(job, {"gpub":entry}))
+        entry["retry_until"] = NOW+120
+        self.assertIn("失败重试预留至", w.whole_note(job, {"gpub":entry}, NOW))
+        self.assertNotIn("失败重试预留至", w.whole_note(job, {"gpub":entry}, NOW+120))
         entry["submitted"] -= 1
         self.assertIsNone(w.whole_note(job, {"gpub":entry}))
+
+    def test_shard_reservation_is_bound_to_submission_and_width(self):
+        job = dict(J, colocate=dict(req_shards=4))
+        submitted = int(w.datetime.datetime.fromisoformat(job["submitted"]).timestamp())
+        entry = dict(node='gpub', width=4, submitted=submitted, physical=2)
+        self.assertIn("预留 4 片", w.shard_note(job, {job["id"]:entry}))
+        self.assertIsNone(w.shard_note(job, {job["id"]:dict(entry,width=3)}))
+        self.assertIsNone(w.shard_note(job, {job["id"]:dict(entry,submitted=submitted-1)}))
 
     def test_pd_both_controllers(self):
         with tempfile.TemporaryDirectory() as t, patch.object(w, "PRIVATE", Path(t)):

@@ -8,6 +8,8 @@ import re
 import socket
 import subprocess
 import tempfile
+from collections import defaultdict
+from functools import lru_cache
 import time
 
 import lab_plan as plan
@@ -25,6 +27,13 @@ ENDPOINTS = {
     '@@STANDBY_HOST@@': '@@STANDBY@@',
 }
 MAX_EDITS = 6
+SHARD_WAIT = 2 * 3600
+
+
+
+def queue_order(row):
+    return -row['priority'], row['start'], int(row['id'])
+
 
 
 def epoch(value):
@@ -123,9 +132,14 @@ def _release(job, profiles, now):
     return deadline if deadline and deadline > now else None
 
 
-def whole_targets(jobs, now, live, devices, allocations, holds, disabled, profiles):
-    """Use one physical card on one authorized node per pending full GPU request."""
-    choices = {}
+def card_inventory(now, live, devices, allocations, holds, disabled, profiles, unit):
+    """Estimate when each occupied share will return; never authorize dispatch."""
+    retries = defaultdict(list)
+    for grant in holds:
+        if grant['until'] > now:
+            retries[grant['node'], grant['index']].append(grant)
+
+    cards = {}
     for node, state in devices.items():
         if (node in disabled or not state.get('probe_ok') or not state.get('apps_query_ok')
                 or not all(type(state.get(k)) in (int, float) and 0 <= now - state[k] <= 25
@@ -135,7 +149,8 @@ def whole_targets(jobs, now, live, devices, allocations, holds, disabled, profil
         for gpu in state.get('gpus', []):
             idx = int(gpu['slurm_idx'])
             slot = allocations.get((node, idx), {})
-            if slot.get('hold_jids') or (node, idx) in holds:
+            # A legacy process hold is different from a timed Slurm retry.
+            if slot.get('hold_jids'):
                 continue
             legacy = gpu.get('legacy_pids')
             if legacy != [] and not (legacy and len(legacy) == 1 and gpu.get('verified_idle_context') is True):
@@ -151,12 +166,47 @@ def whole_targets(jobs, now, live, devices, allocations, holds, disabled, profil
             times = [_release(live[j], profiles, now) for j in occupants]
             if None in times:
                 continue
-            # Prefer a free device, otherwise the earliest last occupant.
-            score = (max(times, default=now), len(occupants), int(gpu['index']), idx)
-            choices[node] = min(choices.get(node, score), score)
+            capacity = plan.HARDWARE[node][0] // unit
+            used = capacity if slot.get('exclusive') else slot.get('used_shards', 0)
+            if not 0 <= used <= capacity:
+                continue
+            # Each occupied shard contributes its own release time. Falling
+            # back to the last occupant is conservative for older snapshots.
+            ends = dict(zip(occupants, times))
+            available = []
+            for x in slot.get('user_jobs', []):
+                available.extend([ends[str(x['id'])]] * int(x.get('shards', 0)))
+            if len(available) != used:
+                available = [max(times, default=now)] * used
+            grants = retries[node, idx]
+            for grant in grants:
+                available.extend([grant['until']] * (grant.get('shards') or capacity))
+            available.extend([now] * max(0, capacity - len(available)))
+            # If a snapshot catches both a redeemed grant and its new job,
+            # discard the earliest duplicated availability, never overbook.
+            cards[node, idx] = dict(
+                physical=int(gpu['index']), count=len(occupants), used=used, capacity=capacity,
+                ready=sorted(available)[-capacity:],
+                release=max(max(times, default=now), max(available)),
+                retry_until=max((g['until'] for g in grants), default=0),
+                modes={live[j]['mps'] for j in occupants},
+            )
+    return cards
 
+
+def whole_targets(jobs, now, live, devices, allocations, holds, disabled, profiles):
+    """Compatibility entry point for offline replays."""
+    return choose_whole(jobs, now, card_inventory(
+        now, live, devices, allocations, holds, disabled, profiles, 4))
+
+
+def choose_whole(jobs, now, cards):
+    choices = {}
+    for (node, idx), c in cards.items():
+        score = (c['release'], c['count'], c['used'] / c['capacity'], c['physical'], idx)
+        choices[node] = min(choices.get(node, score), score)
     result = {}
-    for row in sorted(jobs, key=lambda x: (-x['priority'], x['start'], int(x['id']))):
+    for row in sorted(jobs, key=queue_order):
         age = now - row['start']
         if (row.get('width') != 0 or not row['priority'] or age < 0
                 or row['reason'] not in RESOURCE_REASONS | {'BeginTime'}):
@@ -165,10 +215,77 @@ def whole_targets(jobs, now, live, devices, allocations, holds, disabled, profil
         if not candidates:
             continue
         node = min(candidates, key=lambda n: (choices[n], n))
-        eta, _, physical, index = choices[node]
+        eta, _, _, physical, index = choices[node]
         result[node] = dict(id=row['id'], submitted=row['start'], index=index,
-                            physical=physical, eta=eta, phase=2 if age >= 1800 else 1)
+                            physical=physical, eta=eta, phase=2 if age >= 1800 else 1,
+                            retry_until=cards[node, index]['retry_until'])
     return result
+
+
+def shard_targets(jobs, now, cards, whole, unit=4, fit=None):
+    """One contiguous-on-device budget per job. Never reserve on several nodes."""
+    @lru_cache(maxsize=None)
+    def ready(node, idx, width, mode):
+        return fit is None or fit(node, width, unit, mode, now, index=idx) > 0
+
+    reserved = defaultdict(int)
+    waiting_modes = {}
+    placements = {}
+    assigned = {entry['id'] for entry in whole.values() if 'id' in entry}
+    for row in sorted(jobs, key=queue_order):
+        if (row['id'] in assigned or not row['priority'] or now - row['start'] < SHARD_WAIT
+                or row['reason'] not in RESOURCE_REASONS or row['id'] in placements):
+            continue
+        mode = int('LAB_MPS=1;' in row.get('tag', ''))
+        choices = []
+        for key, card in cards.items():
+            node, idx = key
+            if node not in row['nodes']:
+                continue
+            fence = whole.get(node, {})
+            if fence.get('index') == idx and fence.get('phase') == 2:
+                continue
+            # A second long-waiting whole request can protect another
+            # device, but never duplicate the existing 30-minute fence.
+            width = row['width'] or card['capacity']
+            need = reserved[key] + width
+            if need > card['capacity']:
+                continue
+            eta = card['ready'][need - 1]
+            mixed = (bool(card['modes'] - {mode}) or waiting_modes.get(key, mode) != mode)
+            # Prefer a fit now, then the earliest release. For equal fits,
+            # pack reservations and leave the largest contiguous gaps intact.
+            can_run = eta == now and ready(node, idx, width, mode)
+            score = (not can_run, eta, mixed, fence.get('index') == idx, not reserved[key],
+                     max(0, card['capacity'] - card['used'] - need), card['physical'], key)
+            choices.append(score)
+        if not choices:
+            continue
+        choice = min(choices)
+        key, eta = choice[-1], choice[1]
+        node, idx = key
+        width = row['width'] or cards[key]['capacity']
+        reserved[key] += width
+        waiting_modes.setdefault(key, mode)
+        placements[row['id']] = dict(node=node, index=idx, physical=cards[key]['physical'],
+                                     submitted=row['start'], width=width, eta=eta, whole=not row['width'])
+    return placements
+
+
+def publish_shards(targets, now):
+    # Keep priority order on the wire. The plugin rechecks live ownership,
+    # pending state and submission time before counting each reservation.
+    by_node = defaultdict(list)
+    for j, row in targets.items():
+        by_node[row['node']].append(f"{j} {row['submitted']} {row['index']} {row['width']}\n")
+    for node in plan.PART:
+        path = ROOT / ('aged.' + node)
+        with tempfile.NamedTemporaryFile(dir=ROOT, mode='w', delete=False) as f:
+            f.write(f"v1 {now}\n")
+            f.writelines(by_node[node])
+            os.fchmod(f.fileno(), 0o644)
+        os.replace(f.name, path)
+    obs.write(plan.HOME / 'aged.json', dict(ts=now, jobs=targets))
 
 
 def publish_whole(targets, now):
@@ -185,7 +302,7 @@ def publish_whole(targets, now):
 
 def pressure(queue, unit, now):
     result = {}
-    for job in sorted(queue, key=lambda x: (-x['priority'], x['start'], int(x['id']))):
+    for job in sorted(queue, key=queue_order):
         if not job['width'] or not job['priority'] or job['reason'] not in RESOURCE_REASONS:
             continue
         for n in job['nodes']:
@@ -304,6 +421,7 @@ def tick(now, unit, *, snapshot=None, resources=None):
     publish_pressure(press, unit, now)
     if not jobs:
         publish_whole({}, now)
+        publish_shards({}, now)
         return
     host = ENDPOINTS.get(socket.gethostname().split('.')[0])
     if not host or not lab_drain._leader(host):
@@ -322,13 +440,16 @@ def tick(now, unit, *, snapshot=None, resources=None):
     last = obs.read(plan.HOME / 'decisions.json').get('last', {})
     last = {k: t for k, t in last.items() if now - t < 90}
     estimates = plan.read_json(plan.HOME / 'duration.json')
-    targets = {}
-    if resources and any(j['width'] == 0 for j in jobs):
+    targets, aged = {}, {}
+    if resources and any(j['width'] == 0 or now - j['start'] >= SHARD_WAIT for j in jobs):
         from lab_job_events import gpu_retries
-        held = {(x['node'], x['index']) for x in gpu_retries(now).values()}
+        held = gpu_retries(now).values()
         profiles = estimates.get('profiles', {}) if 0 <= now - estimates.get('ts', 0) <= 900 else {}
-        targets = whole_targets(jobs, now, *resources, held, disabled | excluded, profiles)
+        cards = card_inventory(now, *resources, held, disabled | excluded, profiles, unit)
+        targets = choose_whole(jobs, now, cards)
+        aged = shard_targets(jobs, now, cards, targets, unit, plan.read_fit)
     publish_whole(targets, now)
+    publish_shards(aged, now)
     for job in sorted(jobs, key=lambda r: (-r['priority'], r['start'])):
         if edits >= MAX_EDITS or time.monotonic() > end:
             break
