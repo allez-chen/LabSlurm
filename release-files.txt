@@ -74,11 +74,13 @@ src/dispatch/lab-pool-rsh.in
 src/dispatch/lab-storage-client.py.in
 src/dispatch/lab_candidate.py.in
 src/dispatch/lab_input_check.py
+src/dispatch/lab_log_cache.py
 src/dispatch/lab_output.py.in
 src/dispatch/lab_output_check.py.in
 src/dispatch/lab_pool_worker.py.in
 src/dispatch/lab_route.py.in
 src/dispatch/lab_storage_acl.py.in
+src/dispatch/sitecustomize.py
 src/guards/lab-job-audit/audit.py.in
 src/guards/lab-job-audit/client.py
 src/guards/lab-job-audit/flags.py
@@ -219,6 +221,7 @@ tests/test_distribution.py
 tests/test_enrollment.py
 tests/test_input_check.py
 tests/test_links.py
+tests/test_log_cache.py
 tests/test_mail_routes.py
 tests/test_mixed.py
 tests/test_mps_runtime.py

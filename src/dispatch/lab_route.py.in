@@ -93,6 +93,7 @@ _EXACT = {
     'CUDA_CACHE_MAXSIZE',
     'WANDB_MODE',
     'WANDB_DIR',
+    'LAB_FAST_LOGS',
     'WANDB_PROJECT',
     'WANDB_ENTITY',
     'WANDB_BASE_URL',

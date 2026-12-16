@@ -314,4 +314,13 @@ def prepare(cmd, log, owner, node, job, restored, expand):
         if combined:
             env['LAB_MPS_EXTRA_DIRS'] = ':'.join(combined)
         inner = ['env'] + [k + '=' + v for k, v in env.items()] + [MPS] + userargs
+    # The hook is scoped to new jobs after the permanent UID change. MPS
+    # launches inherit it, while isolated Python helpers ignore PYTHONPATH.
+    hooks = '/usr/libexec/lab-fast-logs'
+    if restored.get('LAB_FAST_LOGS', '1') != '0' and all(
+        Path(hooks, file).is_file() for file in ('sitecustomize.py', 'lab_log_cache.py')
+    ):
+        previous = restored.get('PYTHONPATH', os.environ.get('PYTHONPATH', ''))
+        restored['PYTHONPATH'] = hooks + (os.pathsep + previous if previous else '')
+        restored['LAB_FAST_LOGS'] = '1'
     return inner, info

@@ -1,0 +1,313 @@
+"""Per-process append-only log spool. Runs only as the final training identity."""
+import atexit
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+import tempfile
+import threading
+import weakref
+
+BASE = Path('/var/tmp')
+RESERVE = 20 * 1024**3
+INTERVAL = 30
+BLOCK = 1024**2
+NAME = re.compile(r'(?:events\.out\.tfevents\.[^/]+|run-[^/]+\.wandb)')
+SHARED = (Path('/shared/users'), Path('/shared_pools'))
+_session = None
+_lock = threading.RLock()
+
+
+def local_ready():
+    fs = os.statvfs(BASE)
+    if fs.f_bavail * fs.f_frsize < RESERVE:
+        return False
+    dev = BASE.stat().st_dev
+    device = Path('/sys/dev/block', f'{os.major(dev)}:{os.minor(dev)}').resolve(strict=True)
+    if (device / 'partition').exists():
+        device = device.parent
+    return (device / 'queue/rotational').read_text().strip() == '0'
+
+
+def shared(directory):
+    return any(root == directory or root in directory.parents for root in SHARED)
+
+
+def regular(fd):
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        raise ValueError('unsafe log file')
+    return st
+
+
+def reserve(folder, target):
+    """Claim a fresh file. Never adopt an old log or replace a checkpoint."""
+    if not shared(target.parent) or not NAME.fullmatch(target.name):
+        raise ValueError('not a shared event stream')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(target, flags, 0o640)
+    try:
+        st = regular(fd)
+        record = [str(target), st.st_dev, st.st_ino]
+        tmp = folder / 'target.tmp'
+        tmp.write_text(json.dumps(record))
+        tmp.replace(folder / 'target.json')
+    finally:
+        os.close(fd)
+
+
+def compare(src, dst, size):
+    for offset in range(0, size, BLOCK):
+        n = min(size - offset, BLOCK)
+        data = os.pread(src, n, offset)
+        if len(data) != n or os.pread(dst, n, offset) != data:
+            raise ValueError('log prefix changed')
+
+
+def copy_tail(folder, known=None, final=False):
+    """Advance only our reserved inode. Recheck the full prefix on recovery."""
+    target, dev, ino = json.loads((folder / 'target.json').read_bytes())
+    target = Path(target)
+    if not NAME.fullmatch(target.name) or not shared(target.parent.resolve(strict=True)):
+        raise ValueError('unexpected log destination')
+    source = folder / target.name
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    src = os.open(source, flags | os.O_RDONLY)
+    try:
+        size = regular(src).st_size
+        if size == known and not final:
+            return size
+        dst = os.open(target, flags | os.O_RDWR | os.O_APPEND)
+        try:
+            st = regular(dst)
+            if (st.st_dev, st.st_ino) != (dev, ino) or st.st_size > size:
+                raise ValueError('destination replaced or truncated input')
+            pos = st.st_size
+            if known is not None and pos < known:
+                raise ValueError('destination shrank')
+            if known != pos:
+                compare(src, dst, pos)
+            while pos < size:
+                chunk = os.pread(src, min(BLOCK, size - pos), pos)
+                if not chunk or regular(dst).st_size != pos:
+                    raise ValueError('concurrent log modification')
+                written = os.write(dst, chunk)
+                if written <= 0:
+                    raise OSError('short log write')
+                pos += written
+            os.fsync(dst)
+            if final:
+                compare(src, dst, size)
+                if (regular(src).st_size != size or regular(dst).st_size != size
+                        or not os.path.samestat(os.stat(target, follow_symlinks=False), st)):
+                    raise ValueError('log changed during final verification')
+        finally:
+            os.close(dst)
+    finally:
+        os.close(src)
+    if final:
+        source.unlink()
+        (folder / 'target.json').unlink()
+        folder.rmdir()
+    return size
+
+
+def sync(root, offsets, final):
+    failed = False
+    for folder in root.glob('stream-*'):
+        if folder.is_symlink() or not (folder / 'target.json').is_file():
+            continue
+        try:
+            offsets[folder] = copy_tail(folder, offsets.get(folder), final)
+        except (OSError, ValueError, TypeError) as exc:
+            failed = True
+            print(f'[lab-log] retained {folder}: {type(exc).__name__}', file=sys.stderr)
+    return not failed
+
+
+class Spool:
+    def __init__(self, job):
+        self.pid = os.getpid()
+        self.root = Path(tempfile.mkdtemp(prefix=f'lab-log-{job}-', dir=BASE))
+        self.lease = (self.root / 'lock').open('xb')
+        fcntl.flock(self.lease, fcntl.LOCK_EX)
+        self.stop = threading.Event()
+        self.wandb = {}
+        self.writers = weakref.WeakSet()
+        self.can_remove = True
+        self.thread = threading.Thread(target=self.run, daemon=True, name='lab-log-sync')
+        self.thread.start()
+        print(f'[lab-log] {self.root} -> shared, every {INTERVAL}s', file=sys.stderr)
+
+    def folder(self):
+        return Path(tempfile.mkdtemp(prefix='stream-', dir=self.root))
+
+    def run(self):
+        offsets = {}
+        while not self.stop.wait(INTERVAL):
+            sync(self.root, offsets, False)
+        sync(self.root, offsets, self.can_remove)
+
+    def finish(self):
+        for writer in list(self.writers):
+            try:
+                writer.close()
+            except Exception as exc:
+                self.can_remove = False
+                print(f'[lab-log] writer close failed: {type(exc).__name__}', file=sys.stderr)
+        self.stop.set()
+        self.thread.join(timeout=30)
+        if not self.thread.is_alive():
+            self.lease.close()
+            if list(self.root.iterdir()) == [self.root / 'lock']:
+                (self.root / 'lock').unlink()
+                self.root.rmdir()
+                return
+        print(f'[lab-log] pending local recovery: {self.root}', file=sys.stderr)
+
+
+def session():
+    global _session
+    with _lock:
+        if not local_ready():
+            print('[lab-log] no eligible local SSD, using original path', file=sys.stderr)
+            return None
+        if _session is None or _session.pid != os.getpid():
+            _session = Spool(os.environ['SLURM_JOB_ID'])
+        return _session
+
+
+def finish():
+    if _session and _session.pid == os.getpid():
+        _session.finish()
+
+
+def recover(root):
+    root = Path(root).absolute()
+    meta = root.lstat()
+    if (root.parent != BASE or not re.fullmatch(r'lab-log-\d+-[a-z0-9_]+', root.name)
+            or not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.geteuid()
+            or meta.st_mode & 0o077 or os.geteuid() == 0):
+        raise ValueError('private spool directory required')
+    with (root / 'lock').open('rb') as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not sync(root, {}, True) or any(p.name != 'lock' for p in root.iterdir()):
+            raise RuntimeError('retained unverified streams')
+        (root / 'lock').unlink()
+        root.rmdir()
+
+
+def stage(path, kind):
+    """Only stage new, dedicated writer files, never the containing run directory."""
+    if not isinstance(path, (str, Path)) or '://' in str(path):
+        return path
+    try:
+        raw = Path(path)
+        if not NAME.fullmatch(raw.name) or '..' in raw.parts:
+            return path
+        target = raw.parent.resolve(strict=True) / raw.name
+        if not shared(target.parent):
+            return path
+        with _lock:
+            if kind == 'wandb' and _session and target in _session.wandb:
+                return str(_session.wandb[target])
+            if os.path.lexists(target):
+                return path
+            spool = session()
+            if spool is None:
+                return path
+            folder = spool.folder()
+            try:
+                reserve(folder, target)
+            except Exception:
+                if not any(folder.iterdir()):
+                    folder.rmdir()
+                raise
+            local = folder / raw.name
+            if kind == 'wandb':
+                spool.wandb[target] = local
+            return str(local)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f'[lab-log] using original path: {type(exc).__name__}', file=sys.stderr)
+        return path
+
+
+class Proxy:
+    """Override one module-local attribute without changing global TensorFlow I/O."""
+    def __init__(self, original, **fields):
+        self._original = original
+        vars(self).update(fields)
+
+    def __getattr__(self, key):
+        return getattr(self._original, key)
+
+
+def tensorboard(module):
+    backend = module.tf
+    gfile = backend.io.gfile
+
+    def open_event(path, mode='r', *args, **kwargs):
+        if mode == 'wb' and Path(path).name.startswith('events.out.tfevents.'):
+            path = stage(path, 'tensorboard')
+        return gfile.GFile(path, mode, *args, **kwargs)
+
+    module.tf = Proxy(backend, io=Proxy(backend.io, gfile=Proxy(gfile, GFile=open_event)))
+    cls = module.EventFileWriter
+    init = cls.__init__
+
+    def start(writer, *args, **kwargs):
+        init(writer, *args, **kwargs)
+        if _session:
+            _session.writers.add(writer)
+
+    cls.__init__ = start
+
+
+def wandb(module):
+    # Only redirect the backend transaction stream. Preserve run.dir, latest-run,
+    # files, artifacts, resume settings and all application checkpoint paths.
+    cls = module.Settings
+    original = cls.to_proto
+
+    def serialize(settings, *args, **kwargs):
+        proto = original(settings, *args, **kwargs)
+        sync = getattr(proto, 'sync_file', None)
+        name = getattr(sync, 'value', '')
+        if (name and Path(name).name.startswith('run-') and name.endswith('.wandb')
+                and getattr(settings, 'resume', None) in (None, False, 'never')
+                and not getattr(settings, 'resume_from', None)
+                and not getattr(settings, 'fork_from', None)):
+            sync.value = stage(name, 'wandb')
+        return proto
+
+    cls.to_proto = serialize
+
+
+def attach(module):
+    try:
+        if module.__name__ == 'wandb.sdk.wandb_settings':
+            wandb(module)
+        else:
+            tensorboard(module)
+    except (AttributeError, ImportError, TypeError) as exc:
+        print(f'[lab-log] unsupported writer: {type(exc).__name__}', file=sys.stderr)
+
+
+def reset_after_fork():
+    global _session, _lock
+    _session = None
+    _lock = threading.RLock()
+
+
+def install():
+    atexit.register(finish)
+    os.register_at_fork(after_in_child=reset_after_fork)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) != 3 or sys.argv[1] != '--recover':
+        raise SystemExit('usage: lab_log_cache.py --recover /var/tmp/lab-log-JOB-RANDOM')
+    recover(sys.argv[2])

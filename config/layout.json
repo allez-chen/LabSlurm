@@ -2076,6 +2076,28 @@
       "worker",
       "edge"
     ],
+    "path": "/usr/libexec/lab-fast-logs/lab_log_cache.py",
+    "source": "src/dispatch/lab_log_cache.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab-fast-logs/sitecustomize.py",
+    "source": "src/dispatch/sitecustomize.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
     "path": "/usr/libexec/lab_output.py",
     "source": "src/dispatch/lab_output.py.in",
     "mode": "0o644"

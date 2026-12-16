@@ -176,6 +176,12 @@ lab-submit --preflight-only --vram 16 --type C -- /shared/users/<user>/envs/<env
 lab-submit --vram 16 --type C -J my-train -- /shared/users/<user>/envs/<env>/bin/python train.py
 ```
 
+### 高频训练日志
+
+一次迭代可能产生几百条 TensorBoard 标量。逐条写到 NFS 时，训练线程会在日志队列满后等磁盘。安装日志组件后，`lab-submit` 启动的 Python 作业可以先把新事件文件和 W&B 的运行日志写入本机 SSD，每 30 秒增量同步到原共享路径。模型、优化器和检查点仍按训练代码指定的路径保存。
+
+无需改训练脚本。要让某次作业直接写回原路径，可使用 `LAB_FAST_LOGS=0 lab-submit ...`。共享端显示可能延迟，强制中断后需检查是否有尚未同步的记录。详见[安装与恢复](docs/operations.md#高频日志暂存)。
+
 ### `lab-submit` 常用参数速查
 
 | 参数 | 默认值 | 说明 |
