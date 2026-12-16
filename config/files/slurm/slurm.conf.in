@@ -22,7 +22,7 @@ SchedulerType=sched/backfill
 SchedulerParameters=sched_max_job_start=1,bf_max_job_start=1,sched_interval=5,bf_interval=10
 PriorityCalcPeriod=5
 PriorityType=priority/multifactor
-PriorityWeightAge=1000
+PriorityWeightAge=2000
 PriorityWeightQOS=5000
 PriorityWeightFairshare=10000
 PriorityDecayHalfLife=1-00:00:00
