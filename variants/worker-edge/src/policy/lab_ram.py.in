@@ -111,6 +111,8 @@ def sample(node=None):
         try:
             import lab_vram_probe
             out['_vram'] = lab_vram_probe.recent()
+            from lab_vram_loan import remember
+            out['_vram_peaks'] = remember(out['_vram'])
         except Exception as exc:
             print('VRAM sample unavailable', type(exc).__name__, flush=True)
         try:

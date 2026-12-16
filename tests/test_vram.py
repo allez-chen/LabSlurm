@@ -73,8 +73,8 @@ class MemoryTests(unittest.TestCase):
         points = [[399, 12000, ['1']], [400, 12000, ['3']]]
         row = run(points)[0]
         self.assertEqual(row['samples'], 1)
-        self.assertIn('limited_history', row['reasons'])
-        self.assertIn('candidate_history', row['reasons'])
+        self.assertIn('resident_risk', row['reasons'])
+        self.assertIn('candidate_risk', row['reasons'])
         slot['hold_jids'] = ['1']
         self.assertFalse(run(points))
 
@@ -87,7 +87,7 @@ class RealLoans(unittest.TestCase):
         self.jobs = {'27': ('R', 0, self.tag), '31': ('R', 0, '(null)')}
         self.calls = []
 
-    def protect(self, free, jobs=None):
+    def protect(self, free, jobs=None, peak=12288):
         def ctl(uuid, command):
             if command.startswith('terminate_client'):
                 self.calls.append(command)
@@ -96,7 +96,8 @@ class RealLoans(unittest.TestCase):
         return self.loan.protect('gpua', 'GPU', lambda: free,
                                  lambda pid: {41:'31', 42:'27'}[pid],
                                  lambda: self.jobs if jobs is None else jobs, ctl,
-                                 lambda *args: self.calls.append(args))
+                                 lambda *args: self.calls.append(args),
+                                 lambda: {'27': [1700000105, 1700000115, peak]})
 
     def test_only_extra_at_threshold(self):
         self.protect(100*1024**2+1)
@@ -125,7 +126,13 @@ class RealLoans(unittest.TestCase):
             for code in ('host_oom:1700000120','diag:1700000120:access','xid_pid:31'):
                 l.recover('27', 'F', 0, self.tag, grant, 1700002001, [('27',1700002000,code)])
             call.assert_not_called()
-            l.recover('27','F',0,self.tag,grant,1700002001,[('27',1700002000,'diag:1700000120:gpu_oom')])
+            peaks = {'27':[1700000120,1700001999,12289]}
+            packet = dict(ts=1700002001,items={'_vram_peaks':peaks})
+            event = [('27',1700002000,'diag:1700000120:gpu_oom')]
+            l.recover('27','F',0,self.tag,grant,1700002001,event,packet)
+            call.assert_not_called()
+            peaks['27'][2]=12288
+            l.recover('27','F',0,self.tag,grant,1700002001,event,packet)
             call.assert_called_once_with('scontrol','requeuehold','27')
             self.jobs['27'] = ('PD', 1, self.tag)
             l.recover('27','PD',1,self.tag,grant,1700002010,[])
@@ -141,16 +148,19 @@ class RealLoans(unittest.TestCase):
                    worst_free=4096,samples=301,members=['31'],node='gpua')
         req = dict(id='27',mps=1,width=3,start=1000,priority=42)
         live = {'27':dict(auto=True,vram=12),'31':dict(st='R',start=200,submitted=150,mps=1,node='gpua')}
-        report = dict(active={'31':dict(start=200,evidence='historical',clients=1,growth_mib_h={'300':0})})
+        report = dict(active={'31':dict(start=200,observed_since=200,last=1100,complete_runs=2,evidence='limited',clients=1,growth_mib_h={'300':0})})
         self.jobs['27']=('PD',0,'(null)')
         def ok(t=1100, **changes):
             return self.loan.eligible(dict(row,**changes), req, live, report, self.jobs, 100, t)
         self.assertTrue(ok())
+        resident=report['active']['31']
+        resident['last']=1099
         self.assertFalse(ok(1099))
+        resident['last']=1100
         self.assertFalse(ok(worst_free=4095))
         self.assertFalse(ok(reserved=28672))
         self.assertFalse(ok(reasons=['candidate_history']))
-        for key,val in [('rising',True),('oom',True),('clients',2),('evidence','limited')]:
+        for key,val in [('rising',True),('oom',True),('clients',2),('evidence','risk')]:
             r=report['active']['31']
             old=r.get(key)
             r[key]=val
@@ -158,3 +168,29 @@ class RealLoans(unittest.TestCase):
             r[key]=old
         live['31']['submitted']=99
         self.assertFalse(ok())
+
+    def test_pressure_above_original_allowance(self):
+        self.assertEqual(self.protect(100*1024**2, peak=12289), '27')
+        self.assertEqual(self.calls, ['terminate_client 5 42', ('scancel','--state=RUNNING','27')])
+
+    def test_budget_tracks_preloan_shards_and_high_water(self):
+        l=self.loan
+        for width in (2,3,4,8):
+            grant=dict(width=width,submit=100)
+            peak=4096*width
+            book=l.peak_book([[102,{'gpu':[98000,80000,{'27':[peak,2]}]}]],103,{})
+            self.assertFalse(l.over_budget('27',grant,book))
+            book=l.peak_book([[105,{'gpu':[98000,80000,{'27':[peak+1,2]}]}],
+                              [106,{'gpu':[98000,80000,{'27':[1,1]}]}]],106,book)
+            self.assertTrue(l.over_budget('27',grant,book))
+            self.assertFalse(l.over_budget('28',grant,book))
+            self.assertFalse(l.over_budget('27',dict(grant,submit=200),book))
+
+    def test_stability_tiers(self):
+        for count,seconds in ((0,1800),(1,1800),(2,900),(3,900)):
+            r=dict(start=2,observed_since=100,complete_runs=count,growth_mib_h={'300':0})
+            for diff in (-1,0):
+                r['last']=100+seconds+diff
+                self.assertEqual(v.stable(r,r['last']),diff==0)
+            self.assertFalse(v.stable(r,r['last']+46))
+            self.assertFalse(v.stable(dict(r, observed_since=200),r['last']))

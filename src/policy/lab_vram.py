@@ -2,6 +2,7 @@
 import math
 from collections import Counter, defaultdict
 from statistics import median
+from lab_vram_loan import stable, warmup
 
 WINDOWS = (300, 1800, 7200)
 KEEP = 30 * 86400
@@ -16,6 +17,8 @@ def ingest(r, ts, mib, clients):
         return
     r.setdefault('first', ts)
     dt = ts - r.get('last', ts)
+    if dt > 3 or 'observed_since' not in r:
+        r['observed_since'] = ts
     r['gap'] = max(r.get('gap', 0), dt)
     if 0 < dt <= 2:
         r['jump'] = max(r.get('jump', 0), mib - r['current'])
@@ -161,6 +164,7 @@ def advance(state, live, ram, done, now):
         row['projection_mib'] = max(pred['predicted_mib'] or 0, r['peak'],
                                     math.ceil(r['current'] + growth / 6))
         row['evidence'] = pred['evidence']
+        row['complete_runs'] = pred['runs']
         current[r['job']] = row
     return dict(ts=now, active=current, profiles=profiles, archived=len(state['past']))
 
@@ -203,14 +207,14 @@ def shadow(now, report, traces, queue, gpu, alloc, reserve=4096):
                     notes.append('capacity')
                 if len(series) < 300:
                     notes.append('short_window')
-                if any(now - r.get('start', now) < 900 for r in resident):
+                if any(not stable(r, now) for r in resident):
                     notes.append('startup')
                 if any(r.get('oom') for r in resident):
                     notes.append('gpu_oom')
                 if any(r.get('rising') for r in resident):
                     notes.append('growth')
-                if any(r.get('evidence') != 'historical' for r in resident):
-                    notes.append('limited_history')
+                if any(r.get('evidence') not in ('historical', 'limited') for r in resident):
+                    notes.append('resident_risk')
                 if any(r.get('clients', 0) != 1 for r in resident):
                     notes.append('client_count')
                 if g.get('legacy_pids'):
@@ -224,12 +228,14 @@ def shadow(now, report, traces, queue, gpu, alloc, reserve=4096):
                 candidate = report['profiles'].get(key, {})
                 if candidate.get('oom'):
                     notes.append('candidate_oom')
-                if candidate.get('evidence') != 'historical':
-                    notes.append('candidate_history')
+                if not request.get('key') or candidate.get('evidence') == 'risk':
+                    notes.append('candidate_risk')
                 if (candidate.get('predicted_mib') or 0) > incoming:
                     notes.append('candidate_peak')
                 rows.append(dict(node=node, gpu=g['index'], slot=int(g['slurm_idx']), pending=request['id'], members=members,
                                  request=incoming, reserved=committed, capacity=total, reasons=notes,
+                                 warmup_seconds=max(map(warmup, resident)),
+                                 candidate_runs=candidate.get('runs', 0),
                                  **test))
     return dict(ts=now, memory_only=True, reserve_mib=reserve, rows=rows,
                 counts=dict(Counter(reason for r in rows for reason in r['reasons'])))

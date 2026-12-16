@@ -42,7 +42,49 @@ def update(j, *spec):
     return run('scontrol', 'update', 'JobId=' + j, *spec)
 
 
-def recover(j, st, restarts, tag, loan, now, events):
+def peak_book(frames, now, prior):
+    # Keep high water marks after the last client exits, through the retry window.
+    book = {j: list(v) for j, v in prior.items() if 0 <= now - v[1] <= 600}
+    for ts, cards in frames:
+        if not 0 <= now - ts <= 90:
+            continue
+        totals = {}
+        for _, _, jobs in cards.values():
+            for j, (mib, _) in jobs.items():
+                if j.isdigit() and type(mib) is int and mib > 0:
+                    totals[j] = totals.get(j, 0) + mib
+        for j, value in totals.items():
+            first, last, peak = book.get(j, (ts, ts, 0))
+            book[j] = [min(first, ts), max(last, ts), max(peak, value)]
+    return book
+
+
+def remember(frames):
+    import fcntl
+    import json
+    import os
+    import tempfile
+    directory = Path('/run/lab-vram-peaks')
+    directory.mkdir(mode=0o700, exist_ok=True)
+    with (directory/'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        dest = directory/'peak.json'
+        prior = json.loads(dest.read_text()) if dest.exists() else {}
+        book = peak_book(frames, int(time.time()), prior)
+        with tempfile.NamedTemporaryFile(mode='w', dir=directory, delete=False) as out:
+            json.dump(book, out)
+        os.replace(out.name, dest)
+        return book
+
+
+def over_budget(j, grant, peaks):
+    # The privileged tag carries the original shard count before lending.
+    # Do not compare to raw --vram or to the reduced physical allocation.
+    record = peaks.get(j)
+    return bool(record and record[0] >= grant['submit'] and record[2] > grant['width'] * 4096)
+
+
+def recover(j, st, restarts, tag, loan, now, events, packet=None):
     """Reconcile after failover. Never restart a running job from a diagnostic."""
     width = loan['width']
     if st == 'PD' and not restarts and now > loan['until']:
@@ -66,10 +108,26 @@ def recover(j, st, restarts, tag, loan, now, events):
         if (str(jid) != j or not match or not 0 <= now - end < 240
                 or not loan['submit'] <= int(match[1]) <= loan['until'] + 120):
             continue
+        if not packet or packet.get('ts', 0) < end:
+            return
+        peaks = packet.get('items', {}).get('_vram_peaks', {})
+        if over_budget(j, loan, peaks):
+            return
         if tokens().get(j) == (st, restarts, tag):
             run('scontrol', 'requeuehold', j)
             logging.warning('VRAM loan GPU OOM JobId=%s requeued once', j)
         return
+
+
+def warmup(row):
+    return 900 if row.get('complete_runs', 0) >= 2 else 1800
+
+
+def stable(row, now):
+    # Do not count pre-observation runtime, stale samples or long gaps.
+    return (0 <= now - row.get('last', 0) <= 45
+            and row['last'] - max(row.get('start', now), row.get('observed_since', now)) >= warmup(row)
+            and '300' in row.get('growth_mib_h', {}))
 
 
 def eligible(row, req, live, report, status, since, now):
@@ -89,10 +147,10 @@ def eligible(row, req, live, report, status, since, now):
         p = live.get(peer, {})
         if (status.get(peer) not in [('R', 0, '(null)'), ('R', 0, '')]
                 or not p.get('submitted') or p['submitted'] < since or p.get('st') != 'R'
-                or p.get('start') != resident.get('start') or now - p['start'] < 900
+                or p.get('start') != resident.get('start') or not stable(resident, now)
                 or p.get('node') != row['node'] or not p.get('mps')
                 or resident.get('oom') or resident.get('rising')
-                or resident.get('evidence') != 'historical' or resident.get('clients') != 1
+                or resident.get('evidence') not in ('historical', 'limited') or resident.get('clients') != 1
                 or '300' not in resident.get('growth_mib_h', {})):
             return False
     return bool(row['members'])
@@ -118,7 +176,7 @@ def dispatch(now, pending, live, report, ram, queue, replay):
         if not loan:
             continue
         events = ram.get(loan['node'], {}).get('items', {}).get('_job_events', [])
-        recover(j, st, restarts, tag, loan, now, events)
+        recover(j, st, restarts, tag, loan, now, events, ram.get(loan['node']))
     if not ENABLE.is_file() or not replay['rows']:
         return
     since = int(ENABLE.read_text().strip())
@@ -172,7 +230,7 @@ def control(uuid, command):
                                     'PATH': '/usr/bin:/bin'}).split()
 
 
-def protect(node, uuid, free_bytes, client_job, snapshot=tokens, ctl=control, rpc=run):
+def protect(node, uuid, free_bytes, client_job, snapshot=tokens, ctl=control, rpc=run, measure=None):
     if free_bytes() > HARD_FREE:
         return
     candidates = {}
@@ -198,13 +256,23 @@ def protect(node, uuid, free_bytes, client_job, snapshot=tokens, ctl=control, rp
                     or pid not in ctl(uuid, 'get_client_list ' + server)
                     or client_job(int(pid)) != j):
                 return
-            logging.warning('VRAM pressure <=100 MiB: reclaim loan JobId=%s', j)
+            try:
+                retry = not over_budget(j, parse(j, candidates[j][2]), measure() if measure else {})
+            except (OSError, TypeError, ValueError, KeyError):
+                logging.exception("Missing peak evidence for loan JobId=%s", j)
+                retry = True
+            if snapshot().get(j) != candidates[j] or free_bytes() > HARD_FREE or client_job(int(pid)) != j:
+                return
+            logging.warning('VRAM pressure <=100 MiB: reclaim loan JobId=%s retry=%s', j, retry)
             try:
                 ctl(uuid, 'terminate_client ' + server + ' ' + pid)
             finally:
                 latest = snapshot().get(j)
                 if latest == candidates[j]:
-                    rpc('scontrol', 'requeuehold', 'incomplete', j)
+                    if retry:
+                        rpc('scontrol', 'requeuehold', 'incomplete', j)
+                    else:
+                        rpc('scancel', '--state=RUNNING', j)
                 # If the terminated client exited before requeue, wait only for
                 # that same attempt to finish. Never act on a different job.
                 if latest and latest[0] == 'CG':
@@ -213,7 +281,7 @@ def protect(node, uuid, free_bytes, client_job, snapshot=tokens, ctl=control, rp
                         latest = snapshot().get(j)
                         if not latest or latest[0] != 'CG':
                             break
-                if latest == ('F', 0, candidates[j][2]):
+                if retry and latest == ('F', 0, candidates[j][2]):
                     rpc('scontrol', 'requeuehold', j)
             return j
 
@@ -223,7 +291,7 @@ def watch(node):
     import sys
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from lab_gpu_activity import devices
-    from lab_vram_probe import job, Memory
+    from lab_vram_probe import job, Memory, Process, recent, sample
 
     lib, handles = devices()
     def read_free(h):
@@ -240,7 +308,13 @@ def watch(node):
                 free = lambda: read_free(handle)
                 if free() <= HARD_FREE:
                     cooldown[uuid] = time.monotonic() + 2
-                    protect(node, uuid, free, job)
+                    def measure():
+                        frames = recent()
+                        current = sample(lib, handle, (Process * 1024)())
+                        if current:
+                            frames.append([int(time.time()), {uuid: current}])
+                        return remember(frames)
+                    protect(node, uuid, free, job, measure=measure)
             except (ValueError, OSError, subprocess.SubprocessError):
                 logging.exception('VRAM pressure check unavailable')
         time.sleep(0.5)
