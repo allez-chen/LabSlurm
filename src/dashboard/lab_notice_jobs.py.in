@@ -244,6 +244,7 @@ def _alert(x, group, title, text, kind='warn'):
         href=href,
         cta=cta,
         job=j,
+        submitted=x['sub'],
         group=group,
         dismiss='忽略',
     )

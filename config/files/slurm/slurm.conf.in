@@ -1,4 +1,8 @@
 ClusterName=lab-gpu
+# Slurm 25.11.9 get_next_job_id wraps before this exclusive limit.
+FirstJobId=1
+MaxJobId=10000
+MaxJobCount=9999
 SlurmctldHost=@@HEAD@@(@@HEAD_IP@@)
 SlurmctldHost=@@STANDBY_HOST@@(@@STANDBY_IP@@)
 SlurmctldTimeout=45

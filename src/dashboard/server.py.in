@@ -1127,12 +1127,13 @@ def query_user_history(user, limit=30, login_node=None, login_uid=None):
         [
             f"{SLURM_BIN}/sacct",
             *selector,
+            "-D",
             "-n",
             "-X",
             "-S",
             "now-7days",
             "-o",
-            "JobID,User,UID,Partition,JobName,State,ExitCode,Elapsed,NodeList,AllocTRES,Start,Account,Comment",
+            "JobID,User,UID,Partition,JobName,State,ExitCode,Elapsed,NodeList,AllocTRES,Start,Account,Submit,Comment",
             "--parsable2",
         ]
     )
@@ -1142,8 +1143,8 @@ def query_user_history(user, limit=30, login_node=None, login_uid=None):
     for line in raw.splitlines():
         if not line.strip():
             continue
-        parts = line.split("|", 12)
-        if len(parts) >= 12:
+        parts = line.split("|", 13)
+        if len(parts) >= 13:
             r_user = parts[1]
             r_uid = int(parts[2]) if parts[2].isdigit() else -1
             r_node = parts[8]
@@ -1179,9 +1180,11 @@ def query_user_history(user, limit=30, login_node=None, login_uid=None):
                     "node": r_node,
                     "tres": parts[9],
                     "start": parts[10],
+                    "submitted": je.epoch(parts[12]),
                 }
             )
-    return list(reversed(rows[-limit:] if limit else rows))
+    rows.sort(key=lambda h: h["submitted"], reverse=True)
+    return rows[:limit] if limit else rows
 
 
 def render_nav(active="", sess=None, current_path="/"):
@@ -2110,24 +2113,25 @@ def group_billing_history(user, node, uid, accounts):
             "-a",
             "-A",
             ",".join(accounts),
-            "-nXP",
+            "-nXDP",
             "-S",
             "now-7days",
             "-o",
-            "JobID,User,UID,Partition,JobName,State,ExitCode,Elapsed,NodeList,AllocTRES,Start,Account,SubmitLine",
+            "JobID,User,UID,Partition,JobName,State,ExitCode,Elapsed,NodeList,AllocTRES,Start,Account,Submit,SubmitLine",
         ]
     )
     if raw.startswith("ERR:"):
         raise RuntimeError("group billing history unavailable")
     jobs = {}
     for row in raw.splitlines():
-        p = row.split("|", 12)
-        if len(p) != 13 or p[11] not in accounts or not p[0].isdigit():
+        p = row.split("|", 13)
+        if len(p) != 14 or p[11] not in accounts or not p[0].isdigit():
             continue
-        owner = billing_id.dispatch_owner(p[12]) if p[1] == "_labdispatch" else p[1]
+        owner = billing_id.dispatch_owner(p[13]) if p[1] == "_labdispatch" else p[1]
         own = owner == user and (user.lower() not in billing_id.ALIASES or p[8] == node or bool(entry))
-        jobs[p[0]] = dict(
+        jobs[p[0], p[12]] = dict(
             id=p[0],
+            submitted=je.epoch(p[12]),
             partition=p[3],
             name=p[4] if own else "",
             state=p[5],
@@ -2138,7 +2142,7 @@ def group_billing_history(user, node, uid, accounts):
             start=p[10],
             own=own,
         )
-    return sorted(jobs.values(), key=lambda h: int(h["id"]), reverse=True)
+    return sorted(jobs.values(), key=lambda h: h["submitted"], reverse=True)
 
 
 def query_personal_accounting_with_benchmark(primary_user, login_node=None, login_uid=None):
@@ -2234,7 +2238,7 @@ def query_personal_accounting_with_benchmark(primary_user, login_node=None, logi
                 eq_gpus = (gpu_pts + cpu_val * 1.0 + mem_gib * 0.25) / 100.0
             eq_gpus = eq_gpus * coloc_avg
             gh = (sec / 3600.0) * eq_gpus
-        v2 = new_hours.get(str(h.get("id", "")))
+        v2 = new_hours.get((str(h["id"]), je.epoch(h["start"])))
         if v2 and sec > 0:
             dt2, cost2, raw2, act2 = v2
             gh = max(0, sec - dt2) * eq_gpus / 3600 + cost2

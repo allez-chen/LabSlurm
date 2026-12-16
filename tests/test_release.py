@@ -175,3 +175,44 @@ class Queue(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JobIdReuse(unittest.TestCase):
+    def test_prices_are_separate(self):
+        import lab_billing as billing
+        with tempfile.TemporaryDirectory() as tmp, patch.object(billing, 'BASE', Path(tmp)):
+            db = billing.connect(Path(tmp))
+            now = int(time.time())
+            for start, seconds in [(100, 10), (200, 20)]:
+                db.execute("INSERT INTO spans(t,j,start,dt,account,base,factor,actual) VALUES(?,?,?,?,?,?,?,?)",
+                           (now, '1', start, seconds, 'u_test', 100, 1, 1))
+            db.commit()
+            db.close()
+            rows = billing._single_history('u_test')
+            self.assertEqual({k:v[0] for k,v in rows.items()}, {('1',100):10, ('1',200):20})
+
+    def test_recovery_crosses_rollover(self):
+        import lab_recovery as recovery
+        now = int(time.time())
+        old = dict(job=9999, end=now-800, owner='test', account='u_test')
+        ledger = dict(events={'old':old, 'earlier':dict(new=1,submit=now-5000,owner='test',target_acct='u_test')})
+        x = dict(j=1, sub=now-5, uid='1009', acct='u_test', owner='test',
+                 end=0, start=0, restarts=0, st='PENDING')
+        q = dict(sub=x['sub'],uid=x['uid'],acct=x['acct'],st='PD',nice=0,priority=12)
+        actions = recovery.reconcile(ledger,[x],{1:q},now,now-900,{})
+        self.assertEqual(actions, [(old,recovery.BOOST)])
+        self.assertEqual(old['submit'], x['sub'])
+
+    def test_history_disambiguates_reused_number(self):
+        import lab_job_events as je
+        now = int(time.time())
+        import datetime
+        def fmt(t):
+            return datetime.datetime.fromtimestamp(t).isoformat()
+        raw = '\n'.join(f'1|test|1009|u_test|COMPLETED|0:0|{fmt(t)}|{fmt(t+5)}|{fmt(t+55)}|50|gpu|p|None||0|test'
+                        for t in [now-100,now-5000])
+        history = {}
+        rows = je.parse(raw, now, {}, history)
+        self.assertEqual(rows['1']['sub'], now-100)
+        self.assertEqual(history['1',now-5000]['end'],now-4945)
+        self.assertEqual(len(history),2)

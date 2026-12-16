@@ -221,6 +221,7 @@ def poll():
         [
             '/opt/lab-slurm/25.11.9/bin/sacct',
             '-X',
+            '-D',
             '-n',
             '-P',
             '-a',

@@ -102,9 +102,9 @@ def reconcile(state, rows, active, now, cutover, attested):
         if not x or not x['sub']:
             continue
         j = x['j']
-        if j not in latest or (x['restarts'], x['sub'], x['end']) > (
-            latest[j]['restarts'],
+        if j not in latest or (x['sub'], x['restarts'], x['end']) > (
             latest[j]['sub'],
+            latest[j]['restarts'],
             latest[j]['end'],
         ):
             latest[j] = x
@@ -132,7 +132,6 @@ def reconcile(state, rows, active, now, cutover, attested):
             not e
             or 'new' in e
             or e['owner'] != x['owner']
-            or x['j'] <= e['job']
             or x['sub'] < e['end']
             or identities.canonical(e['account']) != identities.canonical(x['acct'])
         ):
@@ -146,9 +145,9 @@ def reconcile(state, rows, active, now, cutover, attested):
             phase='early' if x['sub'] < e['end'] + DELAY else 'late',
         )
     # Sort by original creation time, then numeric job ID. One credit per submission.
-    bound = {v['new'] for v in events.values() if 'new' in v}
+    bound = {(v['new'], v.get('submit', 0)) for v in events.values() if 'new' in v}
     for x in sorted(latest.values(), key=lambda z: (z['sub'], z['j'])):
-        if x['j'] in bound or x['sub'] < cutover or x['restarts']:
+        if (x['j'], x['sub']) in bound or x['sub'] < cutover or x['restarts']:
             continue
         due = [
             e
@@ -157,13 +156,12 @@ def reconcile(state, rows, active, now, cutover, attested):
             and e['owner'] == x['owner']
             and identities.canonical(e['account']) == identities.canonical(x['acct'])
             and now >= x['sub'] >= e['end'] + DELAY
-            and x['j'] > e['job']
         ]
         if not due:
             continue
         e = min(due, key=lambda z: (z['end'], z['job']))
         e.update(new=x['j'], target_acct=x['acct'], submit=x['sub'], uid=x['uid'], action='selected')
-        bound.add(x['j'])
+        bound.add((x['j'], x['sub']))
     actions = []
     for e in events.values():
         if 'new' not in e:
@@ -174,9 +172,15 @@ def reconcile(state, rows, active, now, cutover, attested):
         if not x or x['acct'] != e['target_acct'] or x['owner'] != e['owner']:
             continue
         if e.get('action') == 'broker' and not e['submit']:
+            if x.get('ticket') != f"{e['job']}.{e['end']}":
+                continue
             e['submit'] = x['sub']
+        if x['sub'] != e['submit'] and not x['restarts']:
+            continue
         if x['restarts'] or x['sub'] != e['submit']:
-            if q and q['acct'] == e['target_acct'] and q['nice'] == BOOST and q['st'] == 'PD':
+            if (q and q['acct'] == e['target_acct'] and q['nice'] == BOOST and q['st'] == 'PD'
+                    and q['sub'] == x['sub'] and q['uid'] == x['uid']
+                    and (x['sub'] == e['submit'] or x.get('ticket') == f"{e['job']}.{e['end']}")):
                 actions.append((e, 0))
             e['action'] = 'requeued'
             continue

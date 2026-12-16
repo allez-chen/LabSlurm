@@ -41,3 +41,23 @@ class Snapshots(unittest.TestCase):
     def test_sender_limit(self):
         with patch.object(role, 'MAX_UNPACKED', 6):
             self.assertRaises(ValueError, role.pack, self.state)
+
+    def test_wrapped_sequence_needs_newer_checkpoint(self):
+        state = self.state / 'job_state'
+        local = self.state.parent / (self.state.name + '-current')
+        self.addCleanup(local.unlink, missing_ok=True)
+        header = state.read_bytes()[:23]
+
+        def record(t, n):
+            return header + t.to_bytes(8, 'big') + n.to_bytes(4, 'big')
+
+        local.write_bytes(record(self.stamp, 9999))
+        for delay, sequence, valid in [(1, 2, True), (0, 2, False), (-1, 2, False),
+                                       (1, 9998, False), (1, 10000, True)]:
+            state.write_bytes(record(self.stamp + delay, sequence))
+            encoded, digest, _ = role.pack(self.state)
+            raw = base64.b64decode(encoded)
+            if valid:
+                self.assertEqual(role.validate(raw, digest, local)[1], sequence)
+            else:
+                self.assertRaises(ValueError, role.validate, raw, digest, local)

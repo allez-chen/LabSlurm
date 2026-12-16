@@ -375,7 +375,7 @@ def classification(x, events):
     return '程序异常', 'err', '非零退出或信号终止，具体原因未确认'
 
 
-def parse(raw, now, attested):
+def parse(raw, now, attested, history=None):
     groups = {}
     for line in raw.splitlines():
         f = line.split('|', 15)
@@ -438,6 +438,12 @@ def parse(raw, now, attested):
     rows = {}
     for j, attempts in groups.items():
         ordered = sorted(attempts.values(), key=lambda x: (x['sub'], x['restart']))
+        # A fresh submission starts a new lineage even if the numeric ID is reused.
+        if history is not None:
+            for attempt in ordered:
+                history[j, attempt['sub']] = dict(attempt, prior=0)
+        first = max((i for i, a in enumerate(ordered) if not a['restart']), default=0)
+        ordered = ordered[first:]
         last = ordered[-1]
         prior = 0
         for x in ordered[:-1]:
@@ -450,6 +456,8 @@ def parse(raw, now, attested):
             ):
                 prior += max(0, (x['start'] or x['end']) - x['sub'])
         rows[j] = dict(last, prior=prior)
+        if history is not None:
+            history[j, last['sub']] = rows[j]
     return rows
 
 
@@ -484,9 +492,11 @@ def snapshot(run, binary):
         raw = run([binary + '/sacct', '-aXnDP', '-S', 'now-7days', '-o', fields], timeout=5)
         if raw.startswith('ERR:'):
             return dict(ts=now, rows={}, events={}, ledger={}, error=True)
+        history = {}
         _snapshot = dict(
             ts=now,
-            rows=parse(raw, now, confirmed()),
+            rows=parse(raw, now, confirmed(), history),
+            history=history,
             events=read_events(),
             ledger=read_ledger(),
             error=False,
@@ -615,7 +625,10 @@ def search_form(value):
 
 
 def personal(h, snap, now):
-    x = snap['rows'].get(str(h['id']))
+    jid = str(h['id'])
+    submitted = h.get('submitted')
+    x = (snap.get('history', {}).get((jid, submitted)) if submitted
+         else snap['rows'].get(jid))
     if not x or (epoch(h['start']) and x['start'] and epoch(h['start']) != x['start']):
         return '—', '—', '—'
     detail = status(x, snap, now, True)[1] if x['end'] else '—'

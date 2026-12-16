@@ -98,10 +98,10 @@ def recent_history(sess, api, history):
     if not scope:
         return []
     hidden = state.snapshot().get(scope, {})
-    own = {str(r['id']): r for r in history}
+    own = {(str(r['id']), r.get('submitted')): r for r in history}
     chosen = {}
     for x in jobs.build(sess, api):
-        job = x['job']
+        job = (x['job'], x.get('submitted'))
         if job not in own or state.digest([scope, x['id']])[:40] in hidden:
             continue
         row = chosen.setdefault(job, dict(own[job]))

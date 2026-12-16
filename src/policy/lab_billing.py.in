@@ -213,6 +213,7 @@ def collect(ctx, now, alloc, prev):
             continue
         history[j] = (epoch(start), epoch(end), st, tres(t), a, q, n, part)
     current = {}
+    starts = {}
     cards = {}
     old = ctx['_load_json_dict']((ctx['COLOC_LEDGER_RUN'], ctx['COLOC_LEDGER_SHARED']))
     for line in call(
@@ -235,6 +236,7 @@ def collect(ctx, now, alloc, prev):
         ):
             logging.error("ignoring stale Slurm allocation %s on %s after recorded end", j, n)
             continue
+        starts[j] = epoch(start)
         current[j] = (a, q, n, st, hold)
     if current and not alloc:
         raise ValueError('missing allocation map')
@@ -312,7 +314,7 @@ def collect(ctx, now, alloc, prev):
         if j not in history:
             continue
         start, _, _, t, acct, _, node, part = history[j]
-        if n != node or acct != a or not t.get('billing'):
+        if start != starts[j] or n != node or acct != a or not t.get('billing'):
             continue
         gpu, count, mps = cards.get(j, ('', 1, False))
         w = weights.get(part, weights[PART[n]])
@@ -587,11 +589,11 @@ def _single_history(acct):
         with closing(
             sqlite3.connect('file:' + str(BASE / 'usage.db') + '?mode=ro', uri=True, timeout=1)
         ) as db:
-            for j, dt_, cost, raw, actual in db.execute(
-                """SELECT j,sum(dt),sum(dt*base*factor)/360000.,sum(dt*base)/360000.,sum(dt*native_base*actual)/360000. FROM priced_spans WHERE account=? AND t>? GROUP BY j""",
+            for j, start, dt_, cost, raw, actual in db.execute(
+                """SELECT j,start,sum(dt),sum(dt*base*factor)/360000.,sum(dt*base)/360000.,sum(dt*native_base*actual)/360000. FROM priced_spans WHERE account=? AND t>? GROUP BY j,start""",
                 (acct, int(time.time() - 604800)),
             ):
-                out[j] = (dt_, cost, raw, actual)
+                out[j, start] = (dt_, cost, raw, actual)
     except sqlite3.Error:
         pass
     return out

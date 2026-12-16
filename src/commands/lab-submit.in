@@ -629,7 +629,8 @@ def main():
         "mem": args.mem,
         "qos": ("q_" + acct[2:] if acct.startswith("u_") else "normal"),
         "time_limit": args.time,
-        "output": args.output,
+        # A recycled job ID must not append to an earlier default log.
+        "output": args.output or f"slurm-%j-{time.time_ns()}.out",
         "cwd": os.getcwd(),
         "cmd": exec_cmd,
         "sched_mode": sched_mode,

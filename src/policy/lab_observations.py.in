@@ -170,7 +170,7 @@ def learn(rows, now, owner_parser):
             aliases[key] = families(owner_parser(line), name, int(cpus), int(v[1]), mps, node)
         completed += 1
         for k in [key, *aliases[key]]:
-            by_key[k][j] = (begin, finish, int(duration))
+            by_key[k][j, begin] = (begin, finish, int(duration))
     estimates = {}
     coverage = collections.Counter()
     for key, runs in by_key.items():
@@ -208,7 +208,7 @@ def durations(now):
 
     fields = 'JobIDRaw,State,Start,End,ElapsedRaw,NodeList,UID,Restarts,User,ReqCPUS,JobName,SubmitLine'
     raw = subprocess.check_output(
-        [BIN + 'sacct', '-aXnP', '-S', 'now-30days', '-o', fields],
+        [BIN + 'sacct', '-aXnDP', '-S', 'now-30days', '-o', fields],
         timeout=4,
         text=True,
         errors='replace',

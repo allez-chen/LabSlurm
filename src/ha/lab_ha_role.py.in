@@ -139,7 +139,13 @@ def validate(raw, digest, local=STATE):
     if local.exists():
         with local.open('rb') as f:
             cur = version(f.read(35))
-        if inc[0] < cur[0] or inc[1] < cur[1]:
+        # A new checkpoint may skip the boundary between successive pushes.
+        # Same-second regressions must wait for a later signed checkpoint.
+        wrapped = (
+            inc[0] > cur[0] and 1 <= inc[1] < cur[1] <= 10000
+            and cur[1] - inc[1] > 5000
+        )
+        if inc[0] < cur[0] or (inc[1] < cur[1] and not wrapped):
             raise ValueError(f'refusing job_state rollback {cur} -> {inc}')
     return inc
 
