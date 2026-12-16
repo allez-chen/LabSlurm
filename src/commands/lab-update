@@ -1,0 +1,6 @@
+#!/usr/bin/python3 -I
+"""Only pass edit options to the authenticated submission broker."""
+import sys
+sys.path.insert(0, '/opt/lab-slurm/bin')
+from lab_edit import cli
+sys.exit(cli(sys.argv[1:]))

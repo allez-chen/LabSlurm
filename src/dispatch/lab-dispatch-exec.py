@@ -60,6 +60,13 @@ def main():
 
     phase = 'node'
     local_node = os.environ.get("SLURMD_NODENAME", "")
+    if req.get('v') == 2:
+        sys.path.insert(0, '/opt/lab-slurm/bin')
+        import lab_edit
+        job = os.environ.get('SLURM_JOB_ID','')
+        # Only an authenticated amendment to this exact sealed job may
+        # replace placement. A mismatched amendment must never launch.
+        lab_edit.apply_edit(req, lab_edit.admin(job), job, local_node, key, sig_hex)
     targets = req.get("targets")
     if isinstance(targets, dict) and targets:
         if not local_node or local_node not in targets:

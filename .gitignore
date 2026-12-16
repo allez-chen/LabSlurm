@@ -58,6 +58,7 @@
 !/src/commands/lab-shared-mps-inner.in
 !/src/commands/lab-shared-mps.in
 !/src/commands/lab-submit.in
+!/src/commands/lab-update
 !/src/dashboard/lab_dashboard.py
 !/src/dashboard/lab_metrics.py.in
 !/src/dashboard/lab_notice_disk.py
@@ -134,6 +135,7 @@
 !/src/policy/lab_billing_identity.py
 !/src/policy/lab_cpu.py.in
 !/src/policy/lab_direct_warning.py
+!/src/policy/lab_edit.py
 !/src/policy/lab_enrollment.py.in
 !/src/policy/lab_failure.py.in
 !/src/policy/lab_failure_feed.py
@@ -151,6 +153,7 @@
 !/src/policy/lab_recovery.py.in
 !/src/policy/lab_slurm_gres.py
 !/src/policy/lab_storage_view.py.in
+!/src/policy/lab_update.py.in
 !/src/policy/lab_vram.py
 !/src/policy/lab_vram_loan.py
 !/src/policy/lab_wait_reason.py
@@ -256,6 +259,7 @@
 !/tests/test_retry_view.py
 !/tests/test_snapshot.py
 !/tests/test_topology.py
+!/tests/test_update.py
 !/tests/test_vram.py
 !/tests/test_wait_reasons.py
 !/tests/test_web_policy.py

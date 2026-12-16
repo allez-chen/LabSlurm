@@ -221,7 +221,7 @@ class Submission(unittest.TestCase):
 
     def test_start_race(self):
         job = dict(id='789')
-        with patch.object(watcher, 'query', return_value=[]), patch.object(
+        with patch.object(watcher.lab_edit, 'lock', return_value=contextlib.nullcontext()), patch.object(watcher, 'query', return_value=[]), patch.object(
             subprocess, 'run', side_effect=AssertionError('no mutation')
         ):
             self.assertEqual(watcher.amend(job, [], b'k', {}), 'changed')

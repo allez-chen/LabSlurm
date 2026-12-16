@@ -18,6 +18,20 @@ lab-submit --dry-run --vram PLAN_GIB --type C -- /shared/users/主账号/envs/�
 
 专用依赖目录用 `--extra-dirs`，脚本写入的专用父目录用 `--out-dir`，日志用 `-o`。新输出在路由后复核，最后一级留给脚本创建。更新共享环境后运行 `lab-env-check PREFIX`。
 
+## 修改自己的排队任务
+
+用 `lab-update` 调整本人通过 `lab-submit` 提交且仍在排队的作业。先预览，确认候选服务器、分片和费用后去掉 `--dry-run`。以下用 1234 代表实际作业号。
+
+```bash
+lab-update 1234 --dry-run --vram 16 --cpus 4 --mem 12G --time 2-00:00:00
+lab-update 1234 --vram 16 --cpus 4 --mem 12G --time 2-00:00:00
+lab-update 1234 --prefer @@STANDBY@@ --prefer-wait 5m
+lab-update 1234 --strict @@HEAD@@
+lab-update 1234 --auto --cpus auto --mem auto
+```
+
+后三行是独立示例。保留作业号、提交时间、训练命令和输出路径。换分区时原生等待分可能重置，系统用站点分补偿，合计不超过原等待上限。修改后走普通分配，不参加显存超分配。已启动、受保护、签名无法核验的作业不能修改。整卡独占不能在排队中改成共享任务。预览中的基础费用不含折扣和每小时 0.10 标准卡时附加费。
+
 ## 高频日志
 
 默认输出路由会尝试在本机 SSD 暂存新建的 TensorBoard 事件文件和 W&B 运行日志，每 30 秒向原共享目录追加数据，正常退出时再同步并核对。共享端可能稍有延迟。模型和检查点仍直接写原路径。若看到 `[lab-log] pending local recovery`，请保留提示中的目录并联系维护人员。单独关闭暂存可用 `LAB_FAST_LOGS=0 lab-submit ...`。

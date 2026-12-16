@@ -1,0 +1,437 @@
+"""Controller-only pending edits. Input can select resources, never a new executable."""
+
+import hashlib
+import hmac
+import json
+import re
+import subprocess
+import time
+
+import lab_auto
+import lab_billing_identity as identity
+import lab_candidate
+import lab_cpu
+import lab_drain
+import lab_edit as edit
+import lab_input_check
+import lab_pending as pending
+import lab_plan as plan
+import lab_route as route
+from lab_edit import Refused
+
+WEIGHTS = @@WEIGHTS@@
+FIELDS = (
+    'id uid account cpus mem limit parts reqnodes tag submitted qos priority gres nice state'.split()
+)
+
+
+def run(*args):
+    return subprocess.check_output(
+        [edit.BIN + args[0], *args[1:]], timeout=4, text=True, stderr=subprocess.PIPE
+    )
+
+
+def snapshot(j, owner):
+    raw = run(
+        'squeue', '--noconvert', '-h', '-j', j, '-o', '%i|%U|%a|%C|%m|%l|%P|%n|%k|%V|%q|%Q|%b|%y|%t'
+    )
+    fields = raw.strip().split('|')
+    if len(fields) != len(FIELDS):
+        raise Refused('No unique pending job')
+    row = dict(zip(FIELDS, fields))
+    if (
+        row['id'] != j
+        or row['uid'] != '@@DISPATCH_UID@@'
+        or identity.dispatch_owner('--comment=' + row['tag']) != owner
+        or row['account'] not in identity.accounts('u_' + owner.lower())
+        or 'LEGACY_HOLD=' in row['tag']
+    ):
+        raise Refused('Not your managed job')
+    if row['state'] != 'PD' or int(row['priority']) <= 0 or row['nice'] != '0':
+        raise Refused('Only ordinary pending jobs can be edited')
+    detail = run('scontrol', 'show', 'job', j)
+    extra = re.findall(r'^\s*Extra=(\S+)', detail, re.M)
+    if len(extra) != 1 or not lab_cpu.EXTRA.fullmatch(extra[0]):
+        raise Refused('Missing CPU signature or active recovery credit')
+    if any(x not in plan.NODE for x in row['parts'].split(',')) or row['reqnodes'] not in (
+        '',
+        *plan.PART,
+    ):
+        raise Refused('Unsupported partition or node constraint')
+    accrue = re.search(r'\bAccrueTime=(\S+)', detail)
+    row['accrue'] = pending.epoch(accrue[1]) if accrue else 0
+    sites = set(run('sprio','-h','-j',j,'-o','%S').split())
+    if len(sites) != 1 or not next(iter(sites)).isdigit():
+        raise Refused('No consistent pending priority')
+    row['site'] = int(sites.pop())
+    row['extra'] = extra[0]
+    row['admin'] = edit.admin(j)
+    if row['admin'] not in ('', '(null)') and not row['admin'].startswith(edit.PREFIX):
+        raise Refused('This job has an administrative reservation')
+    if not re.search(r'\bRestarts=0\b', detail) or not re.search(r'\bNumNodes=1\b', detail):
+        raise Refused('Only single-node first attempts are supported')
+    return row
+
+
+def envelope(row, secret, owner):
+    j = row['id']
+    script = pending.SPOOL / ('hash.' + j[-1]) / ('job.' + j) / 'script'
+    lines = script.read_bytes().rstrip(b'\x00\n').splitlines()
+    if len(lines) not in (2, 3) or lines[0] != b'#!/usr/bin/env bash':
+        raise Refused('Unsupported submission')
+    m = re.fullmatch(
+        rb'exec /usr/libexec/lab-dispatch-suid ([A-Za-z0-9_=-]+) ([a-f0-9]{64})', lines[-1]
+    )
+    if not m or not hmac.compare_digest(
+        hmac.new(secret, m[1], hashlib.sha256).hexdigest(), m[2].decode()
+    ):
+        raise Refused('Invalid job signature')
+    body = json.loads(route.unpack(secret, b'lab/job/v2', m[1].decode()))
+    if body.get('v') != 2 or body['primary_user'] != owner or body['exp'] <= time.time():
+        raise Refused('Owner or envelope expiry mismatch')
+    origin = body['origin']
+    primary, allowed = route.resolve(origin['node'], origin['user'], origin['uid'])
+    if primary != owner:
+        raise Refused('Origin binding changed')
+    lab_drain.require_submit(origin['node'])
+    old = {}
+    if row['admin'].startswith(edit.PREFIX):
+        old = edit.decode(secret, row['admin'], j)
+        if (
+            old['signature'] != m[2].decode()
+            or old['tag'] != row['tag']
+            or old['submitted'] != row['submitted']
+        ):
+            raise Refused('Prior update does not match the original job')
+    placement = old.get('plan')
+    if not placement and len(lines) == 3:
+        placement = plan.decode(lines[1] + b'\n', row['tag'], secret)
+        if not placement:
+            raise Refused('Invalid initial plan')
+    if row['site'] and not old.get('plan',{}).get('age_anchor'):
+        raise Refused('Custom site priority cannot be replaced')
+    return body, m[2].decode(), placement or {}, allowed
+
+
+def ram_mb(value):
+    m = re.fullmatch(r'([1-9][0-9]{0,7})([MGT]?)', value.upper())
+    if not m:
+        raise Refused('Expected a positive RAM size such as 12G')
+    return int(m[1]) * {'': 1, 'M': 1, 'G': 1024, 'T': 1048576}[m[2]]
+
+
+def duration(value):
+    if not re.fullmatch(r'(?:[0-9]{1,4}-)?[0-9]{1,5}(?::[0-5][0-9]){1,2}|[0-9]{1,6}', value):
+        raise Refused('Expected minutes or [days-]hh:mm:ss')
+    if '-' in value and value.count(':') != 2:
+        raise Refused('Expected days-hh:mm:ss')
+    sec = pending.seconds(value)
+    if not sec or sec > 7 * 86400:
+        raise Refused('Time must be positive and at most 7 days')
+    return (sec + 59) // 60
+
+
+def candidates(body, nodes, mps_nodes, preview):
+    prefix, env, cmd = edit.unwrap(body['cmd'])
+    flags = dict(x.split('=', 1) for x in env)
+    dirs = [prefix[i + 1] for i, v in enumerate(prefix) if v == '--out-dir']
+    inputs = [
+        v
+        for k in ('LAB_MPS_EXTRA_DIRS', 'LAB_MPS_SHARED_READ')
+        for v in flags.get(k, '').split(':')
+        if v
+    ]
+    orig = body['origin']
+    check = dict(
+        nodes=nodes,
+        mps_nodes=mps_nodes,
+        probe='preview' if preview else 'check',
+        exe=cmd[0],
+        script=lab_candidate.entry(cmd),
+        cwd=body['cwd'],
+        output=body['output'],
+        inputs=inputs,
+        dirs=dirs,
+        files=json.loads(flags.get(lab_input_check.MARKER, '[]')),
+        environment={'PATH': body['environment'].get('PATH', '')},
+    )
+    results = lab_candidate.inspect_nodes(orig['node'], orig['user'], orig['uid'], json.dumps(check))
+    return [
+        n
+        for n in nodes
+        if (
+            results.get(n) in lab_candidate.MPS_OK | ({'preview_output'} if preview else set())
+            if n in mps_nodes
+            else results.get(n) == 'ok'
+        )
+    ]
+
+
+def resource_plan(row, opts, body, signature, old, allowed, secret):
+    now = int(time.time())
+    tag = dict(kv.split('=', 1) for kv in row['tag'].split(';') if kv)
+    vram = opts.vram if opts.vram is not None else int(tag['LAB_VRAM'])
+    if not 1 <= vram <= 96:
+        raise Refused('VRAM must be in 1..96 GiB')
+    auto_cpu, cpu_key = lab_cpu.verify(
+        row['extra'], secret, row['account'], tag['LAB_KEY'], int(row['cpus'])
+    )
+    if not cpu_key:
+        raise Refused('CPU signature mismatch')
+    cpus = int(row['cpus'])
+    index = lab_auto.load_index()
+    if opts.cpus is not None:
+        auto_cpu = opts.cpus == 'auto'
+        if not auto_cpu and not re.fullmatch('[1-9][0-9]?', opts.cpus):
+            raise Refused('Expected a positive CPU count or auto')
+        cpus = lab_cpu.suggestion(index, cpu_key)[0] if auto_cpu else int(opts.cpus)
+    if not 1 <= cpus <= 64:
+        raise Refused('CPU count out of range')
+    profile = tag['LAB_KEY']
+    if cpus != int(row['cpus']) or vram != int(tag['LAB_VRAM']):
+        profile = hashlib.sha256(f'edit1:{profile}:{cpus}:{vram}'.encode()).hexdigest()[:32]
+    pinned = tag['LAB_MODE'] == 'pin'
+    preferred = old.get('prefer', '')
+    wait = old.get('wait', 0)
+    nodes = list(old.get('widths') or body['targets'])
+    if opts.auto or opts.prefer or opts.strict:
+        nodes = [opts.strict] if opts.strict else list(allowed)
+        pinned = bool(opts.strict)
+        preferred = opts.prefer or ''
+        wait = (
+            (plan.parse_wait(opts.prefer_wait or '5m') + max(0, now - pending.epoch(row['submitted'])))
+            if preferred
+            else 0
+        )
+    if not set(nodes) <= allowed.keys():
+        raise Refused('Node not bound to your account')
+    if not (opts.auto or opts.strict or opts.prefer) and any(
+        n in body['targets'] and body['targets'][n] != allowed[n] for n in nodes
+    ):
+        raise Refused('Destination identity changed')
+    exclusive = row['gres'] in ('gpu:1', 'gres/gpu:1') and not edit.unwrap(body['cmd'])[1]
+    if exclusive and opts.vram is not None and vram != int(tag['LAB_VRAM']):
+        raise Refused('A full GPU cannot be converted to a shared client in place')
+    heavy = tag.get('LAB_TIER') == '2'
+    has_mps = bool(edit.unwrap(body['cmd'])[1])
+    widths = {
+        n: (plan.HARDWARE[n][0] // 4 if exclusive else plan.expected(n, 4, vram, heavy))
+        for n in nodes
+        if vram <= plan.HARDWARE[n][0] and cpus <= plan.HARDWARE[n][3]
+    }
+    if not widths:
+        raise Refused('No matching hardware')
+    strict = 'LAB_RAM' not in tag
+    if opts.mem == 'auto':
+        mem = (
+            1024
+            * lab_auto.recommend(
+                index,
+                profile,
+                [(n, has_mps and w * 4 < plan.HARDWARE[n][0]) for n, w in widths.items()],
+                strict,
+            )[1]
+        )
+        if not strict:
+            tag['LAB_RAM'] = 'E2'
+    else:
+        mem = ram_mb(opts.mem if opts.mem is not None else row['mem'])
+        if opts.mem and not strict:
+            tag['LAB_RAM'] = 'E1'
+    minutes = duration(opts.time if opts.time is not None else row['limit'])
+    nodes = [n for n in widths if mem <= plan.HARDWARE[n][4] * 1024]
+    mps_nodes = [n for n in nodes if has_mps and widths[n] * 4 < plan.HARDWARE[n][0]]
+    passed = candidates(body, nodes, mps_nodes, opts.dry_run) if nodes else []
+    if not passed or (preferred and preferred not in passed):
+        raise Refused('No eligible target or preferred node failed preflight')
+    widths = {n: widths[n] for n in passed}
+    whole = all(w * 4 == plan.HARDWARE[n][0] for n, w in widths.items())
+    info = dict(
+        unit=4,
+        prefer=preferred,
+        wait=wait,
+        widths=widths,
+        whole=whole,
+        mps=bool(set(passed) & set(mps_nodes)),
+        profile=profile,
+        cpus=cpus,
+    )
+    info['age_anchor'] = old.get('age_anchor') or row.get('accrue', 0)
+    parts, width = plan.select(info, now, now - pending.epoch(row['submitted']))
+    tag.update(
+        LAB_TARGET=allowed[passed[0]]['user'] if len(passed) == 1 else 'auto',
+        LAB_MODE='pin' if pinned else 'auto',
+        LAB_VRAM=str(vram),
+        LAB_MPS=str(int(info['mps'])),
+        LAB_KEY=profile,
+    )
+    comment = ''.join(f'{k}={v};' for k, v in tag.items())
+    if identity.dispatch_owner('--comment=' + comment) != body['primary_user']:
+        raise Refused('Invalid owner label')
+    record = dict(
+        job=row['id'],
+        submitted=row['submitted'],
+        signature=signature,
+        tag=comment,
+        targets={n: allowed[n] for n in passed},
+        cpu_auto=auto_cpu,
+        plan=info,
+    )
+    result = dict(
+        row,
+        cpus=str(cpus),
+        mem=str(mem) + 'M',
+        limit=str(minutes),
+        parts=','.join(plan.PART[n] for n in parts),
+        reqnodes=passed[0] if pinned else '',
+        tag=comment,
+        gres='gres/gpu:1' if whole else 'gres/shard:' + str(width),
+        extra=lab_cpu.tag(secret, row['account'], profile, cpu_key, cpus, auto_cpu),
+        admin=edit.encode(secret, record),
+    )
+    if row['parts'] != result['parts'] and row.get('accrue'):
+        result['site'] = edit.age_credit(info['age_anchor'], now, now)
+    costs = {}
+    for n, w in widths.items():
+        weight = WEIGHTS[plan.PART[n]]
+        gpu = weight['gpu'] if w * 4 == plan.HARDWARE[n][0] else w * weight['shard']
+        costs[n] = round(max(gpu, cpus * weight['cpu'], mem / 1024 * weight['mem']) / 100, 5)
+    return result, costs
+
+
+def summary(row):
+    info = {k: row[k] for k in ('cpus', 'mem', 'parts', 'reqnodes', 'gres', 'submitted')}
+    info['time_minutes'] = duration(row['limit'])
+    info['vram_gib'] = int(re.search(';LAB_VRAM=([0-9]+);', row['tag'])[1])
+    info['mps'] = ';LAB_MPS=1;' in row['tag']
+    return info
+
+
+def spec(row):
+    # GRES forces a PENDING-only Slurm update even for a time-only edit.
+    admin = '' if row['admin'] == '(null)' else row['admin']
+    return [
+        'Gres=' + re.sub('^gres/', '', row['gres']),
+        'Partition=' + row['parts'],
+        'ReqNodeList=' + row['reqnodes'],
+        'CPUsPerTask=' + row['cpus'],
+        'NumCPUs=' + row['cpus'],
+        'MinCPUsNode=' + row['cpus'],
+        'MinMemoryNode=' + str(ram_mb(row['mem'])),
+        'TimeLimit=' + str(duration(row['limit'])),
+        'Comment=' + row['tag'],
+        'Extra=' + row['extra'],
+        'AdminComment=' + admin,
+        'SiteFactor=' + str(row.get('site',0)),
+    ]
+
+
+def same(a, b):
+    return all(
+        a[k] == b[k] for k in ('id', 'uid', 'account', 'qos', 'submitted', 'state', 'nice')
+    ) and spec(a) == spec(b)
+
+
+def transact(owner, before, after, audit):
+    j = before['id']
+    if not same(snapshot(j, owner), before):
+        raise Refused('Job changed during checks. Run --dry-run again.')
+    try:
+        changes = [v for old,v in zip(spec(before),spec(after)) if v != old or v.startswith('Gres=')]
+        run('scontrol', 'update', 'JobId=' + j, *changes)
+    except (OSError, subprocess.SubprocessError):
+        # A timed-out RPC might have committed. Inspect state before rollback.
+        audit['rpc_error'] = True
+    try:
+        current = snapshot(j, owner)
+    except (Refused, subprocess.SubprocessError):
+        # A job may start between an accepted update and readback. Never
+        # attempt a rollback on a running job.
+        if edit.admin(j) == after['admin'] and run('squeue', '-h', '-j', j, '-o', '%t').strip() in (
+            'R',
+            'CF',
+        ):
+            audit['started'] = True
+            return
+        raise Refused('Job left the pending queue. No further mutations attempted.')
+    if same(current, after):
+        return
+    if same(current, before):
+        raise Refused('Update rejected. Previous allocation confirmed.')
+    if (
+        current['submitted'] != before['submitted']
+        or current['admin'] not in (before['admin'], after['admin'])
+        or not same(current, snapshot(j, owner))
+    ):
+        raise Refused('Concurrent modification. No rollback over another change.')
+    run('scontrol', 'update', 'JobId=' + j, *spec(before))
+    if not same(snapshot(j, owner), before):
+        raise Refused('Rollback not verified. Check the pending job.')
+    audit['rolled_back'] = True
+    raise Refused('Verification failed. Previous allocation restored.')
+
+
+def handle(origin, login, uid, owner, text, log):
+    audit = dict(operation='update', source=origin, actor=login, uid=uid, started=time.time())
+    rc = 1
+    try:
+        args = json.loads(text)
+        if not (
+            isinstance(args, list)
+            and 1 <= len(args) <= 24
+            and all(
+                isinstance(x, str) and len(x) <= 100 and re.fullmatch(r'[a-zA-Z0-9_:.,=-]+', x)
+                for x in args
+            )
+        ):
+            raise Refused('Invalid update arguments')
+        opts = edit.parse(args)
+        audit.update(job=opts.job, preview=opts.dry_run)
+        with edit.lock(opts.job):
+            before = snapshot(opts.job, owner)
+            secret = pending.KEY.read_bytes().strip()
+            body, sig, old, allowed = envelope(before, secret, owner)
+            after, costs = resource_plan(before, opts, body, sig, old, allowed, secret)
+            audit.update(before=summary(before), after=summary(after))
+
+            if not opts.dry_run:
+                if route.resolve(origin, login, uid)[0] != owner:
+                    raise Refused('Caller binding changed')
+                src = body['origin']
+                primary, now_allowed = route.resolve(src['node'], src['user'], src['uid'])
+                if primary != owner or allowed != now_allowed:
+                    raise Refused('Account bindings changed')
+                lab_drain.require_submit(src['node'])
+                transact(owner, before, after, audit)
+            print(
+                json.dumps(
+                    dict(
+                        job=opts.job,
+                        applied=not opts.dry_run,
+                        before=summary(before),
+                        after=summary(after),
+                        base_per_hour=costs,
+                        surcharge_per_running_hour=0.10,
+                    ),
+                    ensure_ascii=False,
+                )
+            )
+            rc = 0
+    except Refused as exc:
+        print('[lab-update]', exc, file=sys.stderr)
+    except (
+        ValueError,
+        OSError,
+        KeyError,
+        TypeError,
+        IndexError,
+        subprocess.SubprocessError,
+        SystemExit,
+    ):
+        print(
+            '[lab-update] Invalid option, unavailable job or failed verification. Check squeue.',
+            file=sys.stderr,
+        )
+    finally:
+        log(audit, 'ok' if not rc else 'refused', rc)
+    return rc

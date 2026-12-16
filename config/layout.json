@@ -1033,6 +1033,17 @@
       "worker",
       "edge"
     ],
+    "path": "/opt/lab-slurm/bin/lab-update",
+    "source": "src/commands/lab-update",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
     "path": "/opt/lab-slurm/bin/lab_account_links.py",
     "source": "src/policy/lab_account_links.py.in",
     "mode": "0o644"
@@ -1458,6 +1469,26 @@
   {
     "nodes": [
       "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_edit.py",
+    "source": "src/policy/lab_edit.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_update.py",
+    "source": "src/policy/lab_update.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
       "standby"
     ],
     "path": "/opt/lab-slurm/bin/lab_profile.py",
@@ -1840,6 +1871,16 @@
       "worker",
       "edge"
     ],
+    "path": "/shared/tools/lab-update",
+    "link": "/opt/lab-slurm/bin/lab-update"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
     "path": "/shared/tools/lab_slurm_gres.py",
     "link": "/opt/lab-slurm/bin/lab_slurm_gres.py"
   },
@@ -2209,6 +2250,15 @@
     ],
     "path": "/usr/local/bin/lab-submit",
     "link": "/opt/lab-slurm/bin/lab-submit"
+  },
+  {
+    "nodes": [
+      "head",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/local/bin/lab-update",
+    "link": "/opt/lab-slurm/bin/lab-update"
   },
   {
     "nodes": [

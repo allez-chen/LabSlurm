@@ -13,6 +13,7 @@ from functools import lru_cache
 import time
 
 import lab_plan as plan
+import lab_edit
 import lab_forecast as forecast
 from lab_wait_reason import RESOURCE_REASONS, normalize
 import lab_observations as obs
@@ -104,7 +105,18 @@ def read_plan(row, secret):
             if f.readline(128) != b'#!/usr/bin/env bash\n':
                 return None
             line = f.readline(2049)
-        item = plan.decode(line, row['tag'], secret)
+        marker = row.get('edit_marker')
+        if marker is None:
+            marker = lab_edit.admin(j)
+        if marker.startswith(lab_edit.PREFIX):
+            rec = lab_edit.decode(secret,marker,j)
+            if rec['tag'] != row['tag'] or epoch(rec['submitted']) != row['start']:
+                return None
+            item = rec['plan']
+            if len(item['widths']) == 1:
+                return None
+        else:
+            item = plan.decode(line, row['tag'], secret)
         if not item or not set(row['nodes']) <= item['widths'].keys():
             return None
         if any((0 if item['whole'] else item['widths'][n]) != row['width'] for n in row['nodes']):
@@ -114,7 +126,7 @@ def read_plan(row, secret):
         ):
             return None
         return item
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         return None
 
 
@@ -463,6 +475,14 @@ def query(j=None):
 
 
 def amend(job, spec, secret, submitted_plan, retries=2):
+    try:
+        with lab_edit.lock(job['id']):
+            return _amend(job, spec, secret, submitted_plan, retries)
+    except BlockingIOError:
+        return 'changed'
+
+
+def _amend(job, spec, secret, submitted_plan, retries):
     fresh = query(job['id'])
     if len(fresh) != 1 or any(
         fresh[0][k] != job[k] for k in ('id', 'start', 'owner', 'tag', 'width', 'nodes')
@@ -478,7 +498,7 @@ def amend(job, spec, secret, submitted_plan, retries=2):
         return 'updated'
     if retries and b'Resource temporarily unavailable' in proc.stderr:
         time.sleep(0.3)
-        return amend(job, spec, secret, submitted_plan, retries - 1)
+        return _amend(job, spec, secret, submitted_plan, retries - 1)
     return 'not-updated'
 
 
@@ -533,7 +553,10 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
                                  accruing=accruing_jobs(now))
     publish_whole(targets, now)
     publish_shards(aged, now)
+    markers = lab_edit.pending_markers()
+    lab_edit.reconcile_age(markers, jobs, secret, now, epoch)
     for job in sorted(jobs, key=lambda r: (-r['priority'], r['start'])):
+        job['edit_marker'] = markers.get(job['id'], '')
         if edits >= MAX_EDITS or time.monotonic() > end:
             break
         item = read_plan(job, secret)

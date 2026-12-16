@@ -294,6 +294,11 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
         sys.stderr.write(f"lab-submit-broker: invalid binding: {exc}\n")
         return 1
 
+    if argv == ['--update']:
+        import lab_update
+        return lab_update.handle(origin_node, caller_user, caller_uid, primary_user, stdin_text,
+                                 _record_cancel)
+
     if len(argv) == 2 and argv[0] == "--cancel":
         jid = str(argv[1])
         if not re.fullmatch(r"\d+", jid):
