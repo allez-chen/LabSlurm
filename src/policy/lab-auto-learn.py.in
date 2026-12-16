@@ -196,7 +196,7 @@ def histories(past):
     return history
 
 
-def update(state, live, now, ram, gpu, alloc):
+def update(state, live, now, ram, gpu, alloc, completed=None):
     running = state.setdefault('active', {})
     past = state.setdefault('past', {})
     for j in list(running):
@@ -220,6 +220,9 @@ def update(state, live, now, ram, gpu, alloc):
             if st.startswith('OUT_OF_MEMORY'):
                 r['pressure'] = True
             past[j + '_' + str(r['start'])] = finalize(r, int(dur), st == 'COMPLETED')
+            if completed is not None:
+                completed[j + '.' + str(r['start'])] = dict(account=acct, state=st,
+                                                            end=r['start'] + int(dur))
             del running[j]
     state['past'] = {j: r for j, r in past.items() if r['end'] > now - 30 * 86400}
     history = histories(state["past"].values())
@@ -356,7 +359,8 @@ def main():
     ram = {n: read(Path('/run/lab-private-ram') / (n + '.json')) for n in NODES}
     gpu = {n: read(Path('/run/lab-gpu-state') / (n + '.json')) for n in NODES}
     allocations = query_slurm_gres_allocations(timeout=3)
-    index, offers, counts = update(state, live, now, ram, gpu, allocations)
+    completed = {}
+    index, offers, counts = update(state, live, now, ram, gpu, allocations, completed)
     try:
         import lab_cpu
 
@@ -425,6 +429,23 @@ def main():
         )
     except Exception:
         logging.exception("advisory observation skipped")
+    try:
+        import lab_vram
+        import lab_pending as queue_parser
+
+        vram = read(ROOT / 'vram-state.json')
+        report = lab_vram.advance(vram, live, ram, completed, now)
+        save(ROOT / 'vram-state.json', vram)
+        save(ROOT / 'vram-report.json', report)
+        # No hints, reservations or priority updates are derived from this replay.
+        queue = list(queue_parser.pending(snapshot))
+        for request in queue:
+            v = live.get(request['id'], {})
+            request.update(mps=v.get('mps'), key=v.get('key', ''))
+        replay = lab_vram.shadow(now, report, vram['traces'], queue, gpu, allocations)
+        save(ROOT / 'vram-shadow.json', replay)
+    except Exception:
+        logging.exception('VRAM advisory skipped')
 
 
 if __name__ == '__main__':

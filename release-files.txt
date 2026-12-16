@@ -144,6 +144,7 @@ src/policy/lab_ram.py.in
 src/policy/lab_recovery.py.in
 src/policy/lab_slurm_gres.py
 src/policy/lab_storage_view.py.in
+src/policy/lab_vram.py
 src/policy/lab_wait_reason.py
 src/telemetry/lab-gpu-probe.py.in
 src/telemetry/lab_cpu_agent.py.in
@@ -152,6 +153,7 @@ src/telemetry/lab_dram.py
 src/telemetry/lab_elastic.py.in
 src/telemetry/lab_gpu_activity.py
 src/telemetry/lab_launch_trace.py
+src/telemetry/lab_vram_probe.py
 src/wrappers/lab-cancel
 src/wrappers/nvidia-smi.in
 src/wrappers/salloc.in
@@ -215,6 +217,7 @@ systemd/lab-slurm-web.service.in
 systemd/lab-storage-acl.service
 systemd/lab-storage-guard.service.in
 systemd/lab-storage-guard.timer
+systemd/lab-vram.service
 systemd/slurmctld.service
 systemd/slurmctld.service.d/30-lan-network.conf.in
 systemd/slurmctld.service.d/40-ha-preflight.conf
@@ -243,6 +246,7 @@ tests/test_release_agent.py
 tests/test_retry_view.py
 tests/test_snapshot.py
 tests/test_topology.py
+tests/test_vram.py
 tests/test_wait_reasons.py
 tests/test_web_policy.py
 tests/test_web_session.cjs

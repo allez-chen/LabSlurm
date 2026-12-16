@@ -1,0 +1,18 @@
+[Unit]
+Description=Read-only per-job NVML memory samples
+After=slurmd.service
+[Service]
+User=slurm
+Group=slurm
+RuntimeDirectory=lab-vram
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab_vram_probe.py
+Restart=on-failure
+RestartSec=15
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+[Install]
+WantedBy=multi-user.target

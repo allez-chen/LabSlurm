@@ -2380,5 +2380,36 @@
     "path": "/etc/systemd/system/lab-progress.service.d/ada.conf",
     "source": "systemd/lab-progress.service.d/ada.conf.in",
     "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_vram.py",
+    "source": "src/policy/lab_vram.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_vram_probe.py",
+    "source": "src/telemetry/lab_vram_probe.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-vram.service",
+    "source": "systemd/lab-vram.service",
+    "mode": "0o644"
   }
 ]

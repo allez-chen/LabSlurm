@@ -116,6 +116,11 @@ def sample(node=None):
         except Exception as exc:
             print('failure diagnostics unavailable', type(exc).__name__, flush=True)
         try:
+            import lab_vram_probe
+            out['_vram'] = lab_vram_probe.recent()
+        except Exception as exc:
+            print('VRAM sample unavailable', type(exc).__name__, flush=True)
+        try:
             import lab_idle
 
             out['_idle_v1'] = lab_idle.sample(groups, node)
