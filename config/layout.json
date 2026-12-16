@@ -2089,6 +2089,17 @@
       "worker",
       "edge"
     ],
+    "path": "/usr/libexec/lab-fast-logs/lab_slurm.py",
+    "source": "src/dispatch/lab_slurm.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
     "path": "/usr/libexec/lab-fast-logs/sitecustomize.py",
     "source": "src/dispatch/sitecustomize.py",
     "mode": "0o644"

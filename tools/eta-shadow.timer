@@ -1,6 +1,0 @@
-[Unit]
-Description=Validate ETA predictions against completed jobs
-[Timer]
-OnActiveSec=10
-OnUnitActiveSec=60
-AccuracySec=2

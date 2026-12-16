@@ -177,6 +177,10 @@ lab-submit --preflight-only --vram 16 --type C -- /shared/users/<user>/envs/<env
 lab-submit --vram 16 --type C -J my-train -- /shared/users/<user>/envs/<env>/bin/python train.py
 ```
 
+### 主动上报训练进度
+
+在 `lab-submit` 提交的 Python 训练循环中导入 `from lab_slurm import progress`，每次更新后由主进程调用 `progress(step + 1, total_steps)`。接口每 45 秒最多异步发送一次。调度器只接收计数，不需要读取训练日志。[接入说明](docs/operations.md#主动上报训练进度)
+
 ### 高频训练日志
 
 一次迭代可能产生几百条 TensorBoard 标量。逐条写到 NFS 时，训练线程会在日志队列满后等磁盘。安装日志组件后，`lab-submit` 启动的 Python 作业可以先把新事件文件和 W&B 的运行日志写入本机 SSD，每 30 秒增量同步到原共享路径。模型、优化器和检查点仍按训练代码指定的路径保存。

@@ -22,6 +22,22 @@ lab-submit --dry-run --vram PLAN_GIB --type C -- /shared/users/主账号/envs/�
 
 默认输出路由会尝试在本机 SSD 暂存新建的 TensorBoard 事件文件和 W&B 运行日志，每 30 秒向原共享目录追加数据，正常退出时再同步并核对。共享端可能稍有延迟。模型和检查点仍直接写原路径。若看到 `[lab-log] pending local recovery`，请保留提示中的目录并联系维护人员。单独关闭暂存可用 `LAB_FAST_LOGS=0 lab-submit ...`。
 
+## 上报训练进度
+
+预计超过 5 分钟且总量明确时，请在主训练循环或回调中上报。通过 `lab-submit` 启动的 Python 作业可直接导入，无需安装依赖。
+
+```python
+from lab_slurm import progress
+
+for step in range(start_step, total_steps):
+    train_step()
+    progress(step + 1, total_steps)
+```
+
+只由全局 rank 0 上报，使用两个 Python 整数，单位一致。续训包含已完成的步数。多阶段只能在单位可比时累计，不能把某一阶段当作整个作业。总量未知可跳过。
+
+接口每 45 秒最多异步发送一次，服务不可用时训练继续。只提交作业号和两个计数，估时无需读取训练日志。非 Python 作业可每 45～60 秒调用一次 `/opt/lab-slurm/bin/lab-progress CURRENT TOTAL`。二选一即可。
+
 ## 如何选卡和申请资源
 
 单卡分片为 4 GiB。@@NODE_COUNT@@ 台服务器共 @@GPU_COUNT@@ 张 GPU。以下为每张卡的配置，具体空闲量见集群总览。

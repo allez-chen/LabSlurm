@@ -677,6 +677,14 @@ def main():
         )
         return
     broker_req["environment"] = route.environment(os.environ)
+    # Keep the SDK importable even when output routing or the SSD cache is disabled.
+    env = broker_req["environment"]
+    if args.no_local_output or env.get("LAB_FAST_LOGS") == "0":
+        hooks = "/usr/libexec/lab-fast-logs"
+        previous = env.get("PYTHONPATH", "")
+        if hooks not in previous.split(os.pathsep):
+            env["PYTHONPATH"] = hooks + (os.pathsep + previous if previous else "")
+        env["LAB_FAST_LOGS"] = "0"
     res = subprocess.run([BROKER_BIN], input=json.dumps(broker_req), text=True)
     sys.exit(res.returncode if res.returncode >= 0 else 128 - res.returncode)
 
