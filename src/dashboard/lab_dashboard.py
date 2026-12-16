@@ -2,11 +2,21 @@
 
 from copy import deepcopy
 import html
+import re
 from pathlib import Path
 from threading import Lock
 from time import monotonic
 
-VERSION = "V0.4"
+VERSION_FILE = Path('/etc/slurm/lab-release-version')
+
+
+def installed_version():
+    """Read per request so a release or rollback needs no dashboard restart."""
+    try:
+        value = VERSION_FILE.read_text(encoding='ascii').strip()
+    except (OSError, UnicodeError):
+        return 'dev'
+    return value if re.fullmatch(r'V[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}', value) else 'dev'
 
 
 class StatusSnapshot:

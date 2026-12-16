@@ -64,11 +64,29 @@ static void maybe_notify_or_enforce(void) {
             }
         }
     }
+    /* Never read credentials or call the release service from a CUDA process. */
+    char version[32];
+    ssize_t length = read_small_file("/etc/slurm/lab-release-version", version, sizeof(version));
+    int dots = 0, digits = 0;
+    if (length > 0 && version[length - 1] == '\n') version[--length] = '\0';
+    int valid = length >= 6 && version[0] == 'V';
+    for (ssize_t i = 1; valid && i < length; ++i) {
+        if (version[i] == '.' && digits) {
+            ++dots;
+            digits = 0;
+        } else if (version[i] < '0' || version[i] > '9' || ++digits > 6) {
+            valid = 0;
+        }
+    }
+    if (!valid || dots != 2 || !digits) strcpy(version, "dev");
+    static const char prefix[] = "\n[lab-gpu | VERSION: ";
+    write_all_stderr(prefix, sizeof(prefix) - 1);
+    write_all_stderr(version, strlen(version));
     static const char notice_msg[] =
-        "\n[lab-gpu | VERSION: V0.4 | http://@@VIP@@/ ] Unmanaged GPU init. Read /opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md (UPGRADE-DRAIN exception).\n"
+        " | http://@@VIP@@/ ] Unmanaged GPU init. Read /opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md (UPGRADE-DRAIN exception).\n"
         "lab-submit --vram PLAN_GIB --type C|CG -- CMD (defaults: --compute auto --mem auto)\n";
     static const char block_msg[] =
-        "\n[lab-gpu | VERSION: V0.4 | http://@@VIP@@/ ] Unmanaged GPU execution blocked. Do not retry directly. Read /opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md.\n"
+        " | http://@@VIP@@/ ] Unmanaged GPU execution blocked. Do not retry directly. Read /opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md.\n"
         "lab-submit --vram PLAN_GIB --type C|CG -- CMD (defaults: --compute auto --mem auto)\n";
     if (enforce) {
         write_all_stderr(block_msg, sizeof(block_msg) - 1);

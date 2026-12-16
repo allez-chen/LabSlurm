@@ -30,7 +30,7 @@ def prepare(site, repo, owner, floor, public, out):
     out = lab.external(out)
     out.mkdir(mode=0o700)
     with tempfile.TemporaryDirectory() as tmp:
-        manifest = lab.render(Path(tmp) / 'stage', site)
+        manifest = lab.render(Path(tmp) / 'stage', site, release=floor)
     fixed = {'config/layout.json', 'config/hardware.json', 'tools/lab.py',
              'tools/resources.py', 'tools/topology.py', 'tools/release_agent.py',
              'tools/release_setup.py', 'tools/lab-release.timer', 'tools/lab-release.service'}

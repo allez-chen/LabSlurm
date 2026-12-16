@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 from pathlib import Path, PurePosixPath
 import resources
+from release_agent import display_version
 import topology as topo
 from topology import require, external
 
@@ -129,10 +130,11 @@ def layout():
         yield spec
 
 
-def render(directory, site=None):
+def render(directory, site=None, release=None):
     """Build a non-privileged file tree. Links and intended modes remain metadata only."""
     directory = external(directory)
     ns, values = site_config(site)
+    values["RELEASE_VERSION"] = display_version(release) if release else "dev"
     require(not directory.exists(), 'Use a new output directory')
     directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory.parent, prefix='.render-') as tmp:
@@ -221,13 +223,13 @@ def prepare(upstream, rendered, work):
     return src
 
 
-def build(out, site, upstream, jobs=2):
+def build(out, site, upstream, jobs=2, release=None):
     out = external(out)
     require(not out.exists(), 'New output directory required')
     require(1 <= jobs <= 16, 'Choose 1–16 build jobs')
     upstream = external(upstream)
     require(digest(upstream) == SHA256, 'Slurm source checksum mismatch')
-    render(out, site)
+    render(out, site, release)
     env = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'HOME': str(out), 'LANG': 'C'}
 
     def run(cwd, *cmd):
@@ -323,11 +325,12 @@ def main():
     arg.add_argument('--out', type=Path)
     arg.add_argument('--upstream', type=Path)
     arg.add_argument('--jobs', type=int, default=2)
+    arg.add_argument('--release', help='Installed release tag for generated documentation')
     a = arg.parse_args()
     os.umask(0o077)
     if a.action == 'check':
         with tempfile.TemporaryDirectory() as tmp:
-            result = render(Path(tmp) / 'dry-run', a.site)
+            result = render(Path(tmp) / 'dry-run', a.site, a.release)
             print(
                 'Validated',
                 sum(map(len, result.values())),
@@ -349,9 +352,9 @@ def main():
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.write('\n')
     elif a.action == 'render':
-        render(a.out, a.site)
+        render(a.out, a.site, a.release)
     elif a.upstream:
-        build(a.out, a.site, a.upstream, a.jobs)
+        build(a.out, a.site, a.upstream, a.jobs, a.release)
     else:
         arg.error('--upstream is required')
 

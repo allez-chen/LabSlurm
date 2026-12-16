@@ -97,6 +97,12 @@
 
 日常开发可直接向 GitHub 推送代码。需要让生产集群跟进新版本时，请在 `main` 分支选定通过完整测试的提交并手动创建正式 Release（例如 `v0.4.1`）。普通 `push`、仅创建 Git 标签、Draft Release 或 Pre-release 均**不会**触发集群升级；请勿移动或复用已发布的版本标签。
 
+### 版本显示
+
+每个节点单独记录安装成功的 Release 标签。部署工具完成健康检查后将版本写入私有策略，并在 `/etc/slurm/lab-release-version` 原子发布一行公开版本号。回退时同步恢复。网页、API 和 CUDA 提示只读这一个公开值，缺少有效版本时显示 `dev`。终端包装器、使用文档和 AI 规则由同一标签生成。客户端此前安装的规则副本需重新运行安装脚本才会更新。
+
+手动部署时先核实目标标签与检出提交，设置 `release=$(git describe --tags --exact-match HEAD)`，用 `python3 -B tools/lab.py render --site "$site" --release "$release" --out "$work/stage"` 生成对应文件。安装基线与渲染版本须相同。未指定标签时仅生成开发版。仅修改服务器代码而未升级正式 Release 时保留已安装的标签。
+
 ### 分发与安全机制
 
 1. **单点外网轮询**：仅主分发机（`head`）访问 GitHub API，每 15 分钟查询一次 Latest Release，严格校验仓库名称、发布者数字账号 ID、语义化版本号递增以及对应提交是否为 `main` 分支祖先。
@@ -115,7 +121,7 @@ python3 -B tools/release_setup.py \
   --site "$site" \
   --repo OWNER/REPO \
   --owner <GitHub数字账号ID> \
-  --floor v0.4.0 \
+  --floor "$release" \
   --public <公钥十六进制> \
   --out "$work/plans"
 ```
@@ -130,6 +136,7 @@ p = a['ROOT'] / 'policy.json'
 policy = json.loads(p.read_bytes())
 a['pin'](policy)
 a['atomic'](p, a['canonical'](policy))
+a['publish_version'](policy)
 PY
 ```
 

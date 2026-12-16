@@ -17,6 +17,7 @@ import urllib.request
 
 ROOT = Path('/var/lib/lab-release')
 CACHE = Path('/shared/tools/lab-release/current.json')
+VERSION_FILE = Path('/etc/slurm/lab-release-version')
 MAX = 8 * 1024 * 1024
 MARK = re.compile(r'@@([A-Z_0-9]+)@@')
 
@@ -57,6 +58,18 @@ def atomic(path, data, mode=0o600):
     finally:
         if os.path.exists(name):
             os.unlink(name)
+
+
+def display_version(tag):
+    return 'V' + '.'.join(map(str, version(tag)))
+
+
+def publish_version(policy):
+    """Publish only the committed tag, without exposing the private policy."""
+    data = (display_version(policy['tag']) + '\n').encode('ascii')
+    if VERSION_FILE.is_file() and VERSION_FILE.read_bytes() == data:
+        return
+    atomic(VERSION_FILE, data, 0o644)
 
 
 def get(url):
@@ -160,7 +173,8 @@ def replace_target(path, before, data, mode, identity):
         os.close(fd)
 
 
-def plan(policy, sources):
+def plan(policy, sources, tag=None):
+    values = dict(policy['values'], RELEASE_VERSION=display_version(tag or policy['tag']))
     # The repository cannot choose paths, permissions, command lines or site values.
     for name, expected in policy['manual'].items():
         require(name in sources and digest(sources[name]) == expected, 'maintenance needed: ' + name)
@@ -169,7 +183,7 @@ def plan(policy, sources):
         src = spec['source']
         text = sources[src].decode()
         if src.endswith('.in'):
-            text = MARK.sub(lambda m: policy['values'][m[1]], text)
+            text = MARK.sub(lambda m: values[m[1]], text)
         data = text.encode()
         require(not MARK.search(text), 'unresolved placeholder')
         p = Path(path)
@@ -226,6 +240,7 @@ def rollback(tx):
     if meta['web']:
         reload_web(meta['web'])
     atomic(ROOT / 'policy.json', (tx / 'policy').read_bytes())
+    publish_version(original)
     (ROOT / 'pending').unlink()
 
 
@@ -250,7 +265,10 @@ def deploy(policy, packet, changes):
             reload_web(web)
         healthy(policy['web'])
         policy.update(tag=packet['tag'], commit=packet['commit'])
+        policy.pop('local_revision', None)
+        policy.pop('local_header', None)
         atomic(ROOT / 'policy.json', canonical(policy))
+        publish_version(policy)
         (ROOT / 'pending').unlink()
     except Exception:
         rollback(tx)
@@ -271,6 +289,7 @@ def main():
         return
     if (ROOT / 'paused').exists() or list(Path('/etc/slurm').glob('lab-controller-*.json')):
         return
+    publish_version(policy)
     public = bytes.fromhex(policy['public'])
     outgoing = ROOT / 'outgoing'
     if policy['hub'] and outgoing.exists():
@@ -295,7 +314,7 @@ def main():
     packet = verify(raw, public, policy['repo'])
     if version(packet['tag']) <= version(policy['tag']):
         return
-    changes = plan(policy, files(packet))
+    changes = plan(policy, files(packet), packet['tag'])
     if policy['hub']:
         atomic(outgoing, raw)
     deploy(policy, packet, changes)

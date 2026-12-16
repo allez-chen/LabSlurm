@@ -46,13 +46,45 @@ class Release(unittest.TestCase):
             root = Path(tmp)
             target = root / 'file.py'
             target.write_bytes(b'old')
-            policy = dict(web=0, targets={str(target):dict(parent=[0,0], sha256=agent.digest(b'old'))})
+            policy = dict(tag='v1.0.0', web=0, targets={str(target):dict(parent=[0,0], sha256=agent.digest(b'old'))})
             def write(p, before, data, mode, parent):
                 self.assertEqual(agent.digest(p.read_bytes()), before)
                 agent.atomic(p,data,mode)
-            with patch.object(agent, 'ROOT', root), patch.object(agent,'replace_target',write), \
+            with patch.object(agent, 'VERSION_FILE', root/'version'), patch.object(agent, 'ROOT', root), patch.object(agent,'replace_target',write), \
                     patch.object(agent,'healthy',side_effect=[None,ValueError('unhealthy')]):
-                self.assertRaises(ValueError, agent.deploy, policy, {},
+                self.assertRaises(ValueError, agent.deploy, policy, dict(tag='v1.0.1',commit='next'),
                                   {str(target):(b'old',b'new',0o600)})
             self.assertEqual(target.read_bytes(), b'old')
             self.assertFalse((root/'pending').exists())
+            self.assertEqual((root/'version').read_text().strip(), 'V1.0.0')
+
+    def test_success_rollback_and_noop(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            marker = root / 'version'
+            policy = dict(web=0, tag='v1.0', targets={})
+            with patch.object(agent, 'ROOT', root), patch.object(agent, 'VERSION_FILE', marker):
+                agent.publish_version(policy)
+                self.assertEqual(marker.read_text(), 'V1.0.0\n')
+                ino = marker.stat().st_ino
+                agent.publish_version(policy)
+                self.assertEqual(ino, marker.stat().st_ino)
+                agent.deploy(policy, dict(tag='v1.0.1', commit='new'), {})
+                self.assertEqual(marker.read_text(), 'V1.0.1\n')
+                tx, = root.glob('rollback-*')
+                (root / 'pending').write_text(tx.name)
+                agent.rollback(tx)
+                self.assertEqual(marker.read_text(), 'V1.0.0\n')
+                self.assertRaises(ValueError, agent.publish_version, dict(tag='bad'))
+                self.assertEqual(marker.read_text(), 'V1.0.0\n')
+
+    def test_release_template_rendering(self):
+        import lab
+        with tempfile.TemporaryDirectory() as work:
+            stage = Path(work)/'render'
+            manifest = lab.render(stage, release='v9.7.32')
+            for role, rows in manifest.items():
+                for path, record in rows.items():
+                    if Path(path).name in ('AGENTS.md', 'README_SLURM.md', 'AGENT_SLURM_GUIDE.md',
+                                           'nvidia-smi','install-ai-rule.sh') and 'source' in record:
+                        self.assertIn('VERSION: V9.7.32', (stage/role/path[1:]).read_text())

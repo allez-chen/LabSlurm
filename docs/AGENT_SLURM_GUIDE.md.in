@@ -1,4 +1,4 @@
-# lab-gpu | VERSION: V0.4
+# lab-gpu | VERSION: @@RELEASE_VERSION@@
 <AI_AGENT_MANDATORY_PROTOCOL>
 Scope: lab-gpu only. Refresh http://@@VIP@@/llms.txt for each task. Check curl --noproxy '*' -fsS http://@@VIP@@/api/status, live queue, storage and ownership. Include http://@@VIP@@ in status reports. Never include credentials. Backup API: http://@@STANDBY_IP@@:8766/api/status.
 Nodes: @@GUIDE_NODES@@.

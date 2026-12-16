@@ -126,6 +126,18 @@ class Web(unittest.TestCase):
         for role in ('head', 'standby', 'worker', 'edge'):
             self.assertFalse(list((here / 'render' / role / 'opt/lab-slurm').glob('*.c')))
 
+    def test_version_refresh_and_rollback(self):
+        with tempfile.TemporaryDirectory() as work:
+            marker = Path(work) / 'version'
+            with patch.object(d, 'VERSION_FILE', marker):
+                self.assertEqual(d.installed_version(), 'dev')
+                for value in ('V1.2.3', 'V10.22.333', 'V1.2.3'):
+                    marker.write_text(value + '\n')
+                    self.assertEqual(d.installed_version(), value)
+                for invalid in ('V1.2', 'V1.2.3<script>', 'V1.2.3\nV2.3.4', '无效'):
+                    marker.write_text(invalid)
+                    self.assertEqual(d.installed_version(), 'dev')
+
     def test_content(self):
         source = here / "source"
         self.assertIn(
@@ -140,7 +152,10 @@ class Web(unittest.TestCase):
         ):
             directory = here / 'render/build-input/src/native' if name.endswith('.c') else source
             body = (directory / name).read_text()
-            self.assertIn(d.VERSION, body)
+            if name.endswith('.c'):
+                self.assertIn('/etc/slurm/lab-release-version', body)
+            else:
+                self.assertIn('VERSION: dev', body)
             self.assertNotIn("V0.1", body)
             if name.startswith("AGENT"):
                 self.assertTrue(body.isascii())

@@ -5,7 +5,7 @@
 **面向共享 GPU 实验室的 Slurm 调度扩展、多用户 MPS 显存共享、跨机提交流程与全栈集群面板**
 
 [![Slurm](https://img.shields.io/badge/Slurm-25.11.9-2B5B84?style=flat-square)](https://github.com/SchedMD/slurm/tree/slurm-25-11-9-1)
-[![Version](https://img.shields.io/badge/version-v0.4-0EA5E9?style=flat-square)](docs/review.md)
+[![Version](https://img.shields.io/github/v/release/allez-chen/LabSlurm?style=flat-square)](https://github.com/allez-chen/LabSlurm/releases/latest)
 [![Python](https://img.shields.io/badge/Python-3.11.4%2B-3776AB?style=flat-square&logo=python&logoColor=white)](THIRD_PARTY_NOTICES.md)
 [![Platform](https://img.shields.io/badge/OS-Linux%20(systemd)-334155?style=flat-square&logo=linux&logoColor=white)](docs/operations.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0%20%2F%20GPL--2.0--or--later-10B981?style=flat-square)](LICENSE.md)
