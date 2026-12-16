@@ -116,3 +116,11 @@ class Release(unittest.TestCase):
             maintain.inspect(policy, evidence, vars(agent))
         with self.assertRaisesRegex(ValueError,'retagged'):
             maintain.inspect(policy, dict(evidence,node='a',tag='v1.0',commit='d'*40),vars(agent))
+
+    def test_prepublished_template_only_accepts_exact_previous_render(self):
+        source = b'@@RELEASE_VERSION@@ @@LOCAL_NODE@@'
+        values = dict(RELEASE_VERSION='V1.0.0', LOCAL_NODE='test')
+        agent.approved_template(b'V1.0.0 test', source, values, '/target')
+        for bad in (b'V1.0.0 other', b'V0.9.9 test', b'V1.0.0 test!'):
+            with self.assertRaisesRegex(ValueError, 'local changes'):
+                agent.approved_template(bad, source, values, '/target')

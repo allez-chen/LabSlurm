@@ -183,6 +183,11 @@ def approved_bytes(installed, expected, incoming, path):
     require(digest(installed) == expected or installed == incoming, 'local changes ' + path)
 
 
+def approved_template(installed, source, values, path):
+    expected = MARK.sub(lambda m: values[m[1]], source.decode()).encode()
+    require(installed == expected, 'local changes ' + path)
+
+
 def plan(policy, sources, tag=None, *, verified=None):
     values = dict(policy['values'], RELEASE_VERSION=display_version(tag or policy['tag']))
     # The repository cannot choose paths, permissions, command lines or site values.
@@ -201,7 +206,13 @@ def plan(policy, sources, tag=None, *, verified=None):
         require(stat.S_ISREG(st.st_mode) and st.st_uid == st.st_gid == 0 and st.st_nlink == 1
                 and stat.S_IMODE(st.st_mode) == spec['mode'] and not os.listxattr(p), 'metadata drift ' + path)
         old = p.read_bytes()
-        approved_bytes(old, spec['sha256'], data, path)
+        if old != data and digest(old) != spec['sha256'] and src.endswith('.in'):
+            # A manual rollout keeps the previous tag until the formal release.
+            # Render the SAME authenticated source, changing only the version variable.
+            previous = dict(values, RELEASE_VERSION=display_version(policy['tag']))
+            approved_template(old, sources[src], previous, path)
+        else:
+            approved_bytes(old, spec['sha256'], data, path)
         if verified is not None:
             verified[path] = digest(data)
         if old == data:
