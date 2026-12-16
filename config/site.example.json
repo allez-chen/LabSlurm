@@ -1,0 +1,59 @@
+{
+  "schema": 2,
+  "nodes": [
+    {
+      "slot": "head",
+      "name": "gpua",
+      "hostname": "gpua",
+      "ip": "192.0.2.11",
+      "profile": "rtx5090",
+      "partition": "rtx5090",
+      "data_mount": "/data",
+      "operator": "operatora"
+    },
+    {
+      "slot": "standby",
+      "name": "gpub",
+      "hostname": "hostb",
+      "ip": "192.0.2.12",
+      "profile": "pro6000",
+      "partition": "pro6000",
+      "data_mount": "/data",
+      "operator": "operatorb"
+    },
+    {
+      "slot": "worker",
+      "name": "gpuc",
+      "hostname": "hostc",
+      "ip": "192.0.2.13",
+      "profile": "ada6000",
+      "partition": "ada6000",
+      "data_mount": "/srv/storage",
+      "operator": "operatorc"
+    },
+    {
+      "slot": "edge",
+      "name": "gpud",
+      "hostname": "gpud",
+      "ip": "192.0.2.14",
+      "profile": "rtx5090d",
+      "partition": "rtx5090d",
+      "data_mount": "/data/volume",
+      "operator": "operatord"
+    }
+  ],
+  "VIP": "192.0.2.10",
+  "LAN": "192.0.2.0/24",
+  "PROXY_NET": "172.31.0.0/16",
+  "DOMAIN": "lab-cluster.local",
+  "ALT_DOMAIN": "compute.local",
+  "MAIL_HOST": "mail.example.invalid",
+  "OLD_MOUNT": "/srv/previous",
+  "DISPATCH_UID": 931,
+  "MPS_UID": 932,
+  "SLURM_UID": 933,
+  "DISPLAY_DEFAULTS": {},
+  "POOL_ALIASES": {},
+  "FIRST_UID": 10000,
+  "UID_LIMIT": 20000
+}

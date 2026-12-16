@@ -1,0 +1,12 @@
+[Unit]
+Description=Local private directory views for Slurm shared users and storage pools
+After=local-fs.target remote-fs.target network-online.target
+Wants=network-online.target
+Before=lab-pool-balancer.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /usr/local/libexec/lab-share-guard/gate.py
+TimeoutStartSec=80
+UMask=0077
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,170 @@
+"""Private per-job HOME for MPS. Run after entering the service identity."""
+
+import os, pwd, re, stat, sys, tempfile, subprocess
+from pathlib import Path
+
+sys.path.insert(0, '/usr/libexec')
+import lab_route as route
+
+
+def owned(p, uid, primary, aliases):
+    st = p.lstat()
+    if stat.S_ISLNK(st.st_mode) or st.st_mode & stat.S_IWOTH:
+        return False
+    m = re.match(
+        r'^/(?:shared|shared_pools/p_(?:5090|ada|pro6000))/users/\.access/([^/]+)/files(?:/|$)', str(p)
+    )
+    if m:
+        return m[1] == primary and st.st_uid in aliases
+    return st.st_uid == uid
+
+
+def repo(path, allowed):
+    try:
+        q = Path(path).resolve(strict=True)
+        if not q.is_dir():
+            q = q.parent
+        for root in [q, *q.parents]:
+            meta = root / '.git'
+            if not meta.exists():
+                continue
+            if not allowed(root) or not allowed(meta):
+                return
+            common = meta
+            if meta.is_file():
+                if meta.stat().st_size > 4096:
+                    return
+                line = meta.read_text().strip()
+                if not line.startswith('gitdir: '):
+                    return
+                common = (root / line[8:]).resolve(strict=True)
+                if not allowed(common):
+                    return
+                if (common / 'commondir').is_file():
+                    d = common / 'commondir'
+                    if not allowed(d) or d.stat().st_size > 4096:
+                        return
+                    common = (common / d.read_text().strip()).resolve(strict=True)
+            if not allowed(common) or not common.is_dir() or not allowed(common / 'config'):
+                return
+            if str(root).endswith('/*') or '\n' in str(root):
+                return
+            return str(root)
+    except (OSError, ValueError, UnicodeError, RuntimeError):
+        return
+
+
+def setup(cache, argv):
+    if os.getuid() != @@MPS_UID@@ or os.geteuid() != @@MPS_UID@@:
+        raise PermissionError('MPS account required')
+    uid = int(os.environ['LAB_REAL_UID'])
+    user = os.environ['LAB_REAL_USER']
+    if uid < 1000 or pwd.getpwuid(uid).pw_name != user:
+        raise PermissionError('MPS caller mismatch')
+    primary, targets = route.resolve(route.local(), user, uid)
+    allowed = lambda p: owned(p, uid, primary, {t['uid'] for t in targets.values()})
+    inputs = [Path.cwd()]
+    inputs.extend(x for x in os.environ.get('LAB_MPS_EXTRA_DIRS', '').split(':') if x)
+    inputs.extend(x for x in os.environ.get('LAB_MPS_SHARED_READ', '').split(':') if x)
+    inputs.extend(
+        x for x in argv[:12] if x.endswith(('.py', '.sh')) and not x.startswith('-') and '\n' not in x
+    )
+    trusted = {r for r in (repo(x, allowed) for x in inputs) if r}
+    job = os.environ.get('SLURM_JOB_ID', 'manual')
+    if not job.isdigit():
+        job = 'manual'
+    cache = Path(cache)
+    if cache.is_symlink() or not cache.is_dir() or cache.stat().st_uid != @@MPS_UID@@:
+        raise PermissionError(f'unsafe MPS home parent: {cache}')
+    home = Path(tempfile.mkdtemp(prefix='home-' + job + '-', dir=str(cache)))
+    for k in list(os.environ):
+        if k.startswith('GIT_CONFIG_') or k in (
+            'GIT_CONFIG',
+            'SUDO_UID',
+            'SUDO_USER',
+            'SUDO_GID',
+            'GIT_DIR',
+            'GIT_WORK_TREE',
+            'GIT_COMMON_DIR',
+        ):
+            del os.environ[k]
+    if os.environ.pop('LAB_ACL_LAYOUT', None) == '2' and job.isdigit():
+        # Preserve explicitly selected cache locations and app-managed output paths.
+        for key, leaf in (
+            ('XDG_CACHE_HOME', 'xdg'),
+            ('WARP_CACHE_PATH', 'warp'),
+            ('TORCHINDUCTOR_CACHE_DIR', 'inductor'),
+            ('TRITON_CACHE_DIR', 'triton'),
+            ('MPLCONFIGDIR', 'mpl'),
+            ('TORCH_EXTENSIONS_DIR', 'extensions'),
+            ('CUDA_CACHE_PATH', 'cuda'),
+            ('PYTHONPYCACHEPREFIX', 'pycache'),
+            ('TMPDIR', 'tmp'),
+        ):
+            if os.environ.get(key):
+                continue
+            folder = home / leaf
+            folder.mkdir(mode=0o700)
+            os.environ[key] = str(folder)
+        for key in ('TEMP', 'TMP'):
+            os.environ.setdefault(key, os.environ['TMPDIR'])
+        os.environ['LAB_JOB_CACHE_DIR'] = str(home)
+    xdg = home / '.config'
+    xdg.mkdir(mode=0o700)
+    conf = str(home / '.gitconfig')
+    os.environ.update(HOME=str(home), XDG_CONFIG_HOME=str(xdg), GIT_CONFIG_GLOBAL=conf)
+    # An empty entry resets inherited trust. Only verified, canonical paths follow.
+    for value in ['', *sorted(trusted)]:
+        subprocess.run(
+            ['/usr/bin/git', 'config', '--file', conf, '--add', 'safe.directory', value],
+            env={'HOME': str(home), 'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'},
+            check=True,
+        )
+    if 'LAB_JOB_LIB_PATH' in os.environ:
+        os.environ['LD_LIBRARY_PATH'] = os.environ.pop('LAB_JOB_LIB_PATH')
+    return trusted
+
+
+def note(stage, error=None):
+    try:
+        import lab_launch_trace as trace
+
+        trace.mark(stage, trace.failure(error) if error else 'ok')
+    except Exception:
+        pass
+
+
+if __name__ == '__main__':
+    stage = 'setup'
+    note(stage)
+    try:
+        if 'LAB_INPUT_FILES_V1' in os.environ:
+            import lab_input_check
+
+            try:
+                lab_input_check.launch()
+            except PermissionError as exc:
+                print('[lab-mps] Permission denied: required input check failed:', exc, file=sys.stderr)
+                note(stage, PermissionError(13, 'MPS input access'))
+                sys.exit(126)
+        if 'LAB_OUTPUT_PARENTS_V1' in os.environ:
+            import lab_output_check
+
+            try:
+                lab_output_check.launch()
+            except PermissionError:
+                print('[lab-mps] mps_output_denied: cannot create under --out-dir', file=sys.stderr)
+                note(stage, PermissionError(13, 'MPS output access'))
+                sys.exit(126)
+        setup(sys.argv[1], sys.argv[2:])
+        stage = 'exec'
+        note(stage)
+        os.execvp(sys.argv[2], sys.argv[2:])
+    except FileNotFoundError as exc:
+        note(stage, exc)
+        print('[lab-mps] missing executable or runtime path:', exc, file=sys.stderr)
+        sys.exit(127)
+    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+        note(stage, exc)
+        print('[lab-mps] setup or exec failed:', exc, file=sys.stderr)
+        sys.exit(126)

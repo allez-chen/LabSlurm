@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Cooperative legacy non-Slurm GPU safety audit (UUID-resolved via slurm_idx).
+# Never exits non-zero (which would DRAIN the entire node in Slurm);
+# steady-state legacy GPU locking is handled by lab-legacy-gpu-guard.timer.
+set -u
+[[ "${SLURM_JOB_USER:-}" == "root" ]] && exit 0
+GPUS="${SLURM_JOB_GPUS:-}"
+[[ -z "$GPUS" ]] && exit 0
+
+if [[ "${SLURM_JOB_TRES_PER_NODE:-}" == *"shard"* ]]; then
+  exit 0
+fi
+
+/usr/bin/python3 - "$GPUS" "${SLURM_JOB_ID:-?}" "${SLURM_JOB_USER:-?}" <<'PY' 2>/dev/null || true
+import json, os, re, subprocess, sys
+from pathlib import Path
+
+gpus_arg, job_id, job_user = sys.argv[1], sys.argv[2], sys.argv[3]
+
+sidx_to_uuid = {}
+try:
+    cached = json.loads(Path("/run/lab-slurmd-gres-map.json").read_text(encoding="utf-8"))
+    for uuid, info in (cached.get("map") or {}).items():
+        if isinstance(info, dict) and "slurm_idx" in info:
+            sidx_to_uuid[int(info["slurm_idx"])] = uuid
+except Exception:
+    pass
+
+if not sidx_to_uuid:
+    for p in sorted(Path("/proc/driver/nvidia/gpus").glob("*/information")):
+        try:
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            m_u = re.search(r"GPU UUID:\s*(\S+)", txt)
+            m_d = re.search(r"Device Minor:\s*(\d+)", txt)
+            if m_u and m_d:
+                sidx_to_uuid[int(m_d.group(1))] = m_u.group(1).strip()
+        except Exception:
+            pass
+
+for tok in gpus_arg.split(","):
+    tok = tok.strip()
+    if not tok.isdigit():
+        continue
+    sidx = int(tok)
+    target = sidx_to_uuid.get(sidx, str(sidx))
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "-i", target, "--query-compute-apps=pid", "--format=csv,noheader"],
+            text=True, timeout=4, stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        continue
+    for ln in out.splitlines():
+        pid_s = ln.strip()
+        if not pid_s.isdigit():
+            continue
+        try:
+            st = Path(f"/proc/{pid_s}").stat()
+            if st.st_uid == @@MPS_UID@@:
+                continue
+            cg = Path(f"/proc/{pid_s}/cgroup").read_text(errors="ignore")
+            if "slurm" in cg or "slurmd" in cg:
+                continue
+            subprocess.run(
+                ["logger", "-t", "slurm-prolog",
+                 f"Warning: job {job_id} ({job_user}) assigned sidx={sidx} ({target}) alongside non-Slurm PID {pid_s}"],
+                check=False, timeout=2,
+            )
+        except Exception:
+            continue
+PY
+exit 0

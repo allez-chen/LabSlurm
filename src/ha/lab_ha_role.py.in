@@ -1,0 +1,192 @@
+#!/usr/bin/python3 -I
+"""SlurmctldPrimaryOnProg and replication guards for the lab's Slurm 25.11 cluster."""
+import base64, stat, contextlib, fcntl, hashlib, io, os, secrets, socket, tarfile, tempfile, time
+from pathlib import Path
+
+ROOT = Path('/var/lib/slurm')
+FLAG = ROOT / 'ha_backup_was_active'
+ACK = ROOT / 'ha_imported_epoch'
+STATE = ROOT / 'ctld/job_state'
+BACKUP = '@@STANDBY_HOST@@'
+
+
+def on_backup():
+    return socket.gethostname().split('.')[0] == BACKUP
+
+
+@contextlib.contextmanager
+def lock():
+    with (ROOT / 'ha-transfer.lock').open('a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def write(path, data):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode='w') as f:
+        f.write(data + '\n')
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+    d = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
+
+
+def epoch(path=FLAG):
+    try:
+        return path.read_text().strip()
+    except FileNotFoundError:
+        return ''
+
+
+def promoted():
+    if on_backup():
+        with lock():
+            write(FLAG, secrets.token_hex(24))
+            print('lab-ha: native backup promotion recorded', flush=True)
+
+
+def version(head):
+    # 25.11 job_state: packstr(PROTOCOL_VERSION), protocol, timestamp, job_id_sequence.
+    if len(head) < 35 or head[:23] != b'\x00\x00\x00\x11PROTOCOL_VERSION\x00\x2c\x00':
+        raise ValueError('unrecognized Slurm job_state format')
+    return (int.from_bytes(head[23:31], 'big'), int.from_bytes(head[31:35], 'big'))
+
+
+# Both senders use the same regular-file wire format. Bound decoding and
+# reject incomplete snapshots before replacing any controller state.
+MAX_ARCHIVE = 64 * 1024**2
+MAX_UNPACKED = 512 * 1024**2
+MAX_ENTRIES = 65536
+REQUIRED = {"job_state", "node_state", "part_state", "assoc_mgr_state"}
+
+
+def _transient(name):
+    return name.endswith(".new") or name.startswith((".sync.", ".stage_ctld."))
+
+
+def _fail_scan(error):
+    raise error
+
+
+def pack(root):
+    """Use directory-relative reads, checking file type and consistency per file."""
+    root=root.resolve(strict=True)
+    last=None
+    for attempt in range(3):
+        buf=io.BytesIO()
+        count=total=0
+        required=set(REQUIRED)
+        try:
+            with tarfile.open(fileobj=buf,mode='w:gz') as archive:
+                for directory,dirs,files,parent in os.fwalk(root,onerror=_fail_scan):
+                    dirs[:]=sorted(d for d in dirs if not _transient(d))
+                    relative=Path(directory).relative_to(root)
+                    for name in sorted(files):
+                        if _transient(name):continue
+                        fd=os.open(name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent)
+                        with os.fdopen(fd,'rb') as src:
+                            before=os.fstat(fd)
+                            if not stat.S_ISREG(before.st_mode):
+                                raise ValueError('expected a regular controller file')
+                            total+=before.st_size
+                            count+=1
+                            if total>MAX_UNPACKED or count>MAX_ENTRIES:
+                                raise ValueError('controller state exceeds the snapshot limit')
+                            entry=tarfile.TarInfo(str(relative/name))
+                            required.discard(entry.name)
+                            entry.size=before.st_size
+                            entry.mode=before.st_mode&0o755
+                            entry.mtime=int(before.st_mtime)
+                            archive.addfile(entry,src)
+                            after=os.fstat(fd)
+                            if before.st_size!=after.st_size or before.st_mtime_ns!=after.st_mtime_ns:
+                                raise OSError('file changed during snapshot')
+            if required:raise OSError('incomplete controller snapshot')
+            raw=buf.getvalue()
+            if len(raw)>MAX_ARCHIVE:raise ValueError('compressed snapshot too large')
+            return base64.b64encode(raw).decode('ascii'),hashlib.sha256(raw).hexdigest(),count
+        except OSError as exc:
+            last=exc
+            if attempt<2:time.sleep(.08)
+    raise RuntimeError('unable to collect stable controller files') from last
+
+
+def validate(raw, digest, local=STATE):
+    if len(raw)>MAX_ARCHIVE or not digest or hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError('missing or invalid snapshot digest')
+    with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as tf:
+        files = set()
+        total=0
+        for m in tf:
+            total+=m.size
+            if (
+                m.type != tarfile.REGTYPE or m.size<0 or total>MAX_UNPACKED or len(files)>=MAX_ENTRIES or not m.name or m.name=="."
+                or m.name in files
+                or str(Path(m.name)) != m.name
+                or m.name.startswith('/')
+                or '..' in Path(m.name).parts
+            ):
+                raise ValueError('invalid state archive member')
+            files.add(m.name)
+        if not REQUIRED <= files:
+            raise ValueError('incomplete controller snapshot')
+        inc = version(tf.extractfile('job_state').read(35))
+    if inc[0] > time.time() + 5:
+        raise ValueError('future controller state')
+    if local.exists():
+        with local.open('rb') as f:
+            cur = version(f.read(35))
+        if inc[0] < cur[0] or inc[1] < cur[1]:
+            raise ValueError(f'refusing job_state rollback {cur} -> {inc}')
+    return inc
+
+
+def permit_push(st, token):
+    if not on_backup() or not st['primary_up']:
+        return False
+    mark = epoch()
+    return not mark or (bool(token) and secrets.compare_digest(mark, token))
+
+
+def need_pull(st):
+    if not st.get('ok') or st.get('host') != BACKUP or st.get('protocol') != 2:
+        raise ValueError('unverified backup role')
+    if st['backup_was_active'] != bool(st.get('promotion')):
+        raise ValueError('missing promotion proof')
+    return st['backup_was_active']
+
+
+if __name__ == '__main__':
+    promoted()
+
+
+def install(raw, digest, target=ROOT / 'ctld'):
+    """Publish an entire validated snapshot, retaining the ctld symlink if present."""
+    import ctypes, pwd, shutil
+
+    target = target.resolve(strict=True)
+    stamp = validate(raw, digest, target / 'job_state')
+    user = pwd.getpwnam('slurm')
+    stage = Path(tempfile.mkdtemp(prefix='.stage_ctld.', dir=target.parent))
+    try:
+        with tarfile.open(fileobj=io.BytesIO(raw), mode='r:gz') as tf:
+            for m in tf:
+                out = stage / m.name
+                out.parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+                with out.open('xb') as dst:
+                    shutil.copyfileobj(tf.extractfile(m), dst)
+                    os.fchmod(dst.fileno(), m.mode & 0o755)
+                    os.fchown(dst.fileno(), user.pw_uid, user.pw_gid)
+        for directory, _, _ in os.walk(stage, topdown=False):
+            os.chown(directory, user.pw_uid, user.pw_gid)
+            os.chmod(directory, 0o750)
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.renameat2(-100, os.fsencode(stage), -100, os.fsencode(target), 2) != 0:
+            err = ctypes.get_errno()
+            raise OSError(err, os.strerror(err))
+        return stamp
+    finally:
+        shutil.rmtree(stage)

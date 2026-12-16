@@ -1,0 +1,17 @@
+[Unit]
+Description=Per-GPU Shared _labmps NVIDIA MPS Control Daemons
+After=network-online.target systemd-tmpfiles-setup.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=_labmps
+Group=_labmps
+KillMode=process
+ExecStart=/opt/lab-slurm/bin/lab-mps-daemons.sh start
+ExecStartPost=/opt/lab-slurm/bin/lab-mps-daemons.sh check
+ExecReload=/opt/lab-slurm/bin/lab-mps-daemons.sh ensure
+ExecStop=/opt/lab-slurm/bin/lab-mps-daemons.sh stop
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,22 @@
+[Unit]
+Description=Local incremental shared storage ACLs for lab MPS
+After=lab-share-guard.service local-fs.target
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -IB /usr/libexec/lab_storage_acl.py
+Restart=on-failure
+RuntimeDirectory=lab-storage-acl
+RuntimeDirectoryMode=0700
+UMask=0077
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_FOWNER
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Lab GPU 3-Pool /shared Auto-Balancer (Engine A)
+After=network-online.target slurmctld.service
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/bin/python3 -I /opt/lab-slurm/bin/lab-pool-balancer.py --max-moves 3
+TimeoutStartSec=3600

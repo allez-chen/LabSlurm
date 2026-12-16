@@ -1,0 +1,270 @@
+"""Storage-side operations for the existing forced SSH control channel.
+No externally supplied command, filesystem root, or rsync argument is executed.
+"""
+
+import base64, ctypes, hashlib, json, os, re, shutil, stat
+from contextlib import contextmanager
+from pathlib import Path
+
+POOLS = {
+    '@@HEAD@@': 'p_5090',
+    '@@STANDBY_HOST@@': 'p_pro6000',
+    '@@WORKER_HOST@@': 'p_ada',
+}
+LOCAL = POOLS.get(os.uname().nodename)
+PRIMARY = 'p_5090'
+BASE = Path('/run/lab-share-guard')
+PRIVATE = '.lab-transfer-v2'
+DENY = {'envs', '.cache', '.local', '.conda', 'logs', 'tools'}
+DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+RATE = 10000
+
+
+def valid(user, rel):
+    if not isinstance(user, str) or not re.fullmatch('[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62}', user):
+        raise ValueError('owner')
+    parts = rel.split('/')
+    if len(parts) > 48 or len(rel) > 2048 or parts[0] in DENY or rel == 'projects':
+        raise ValueError('protected')
+    if any(
+        not c or c.startswith('.') or '.migrating_old_' in c or any(ord(a) < 32 for a in c)
+        for c in parts
+    ):
+        raise ValueError('component')
+    return parts
+
+
+def validate(r):
+    if os.geteuid() != 0 or LOCAL is None or r['pool'] != LOCAL:
+        raise PermissionError('invalid storage host')
+    user = r['user']
+    valid(user, r['rel'])
+    base = BASE / LOCAL / 'raw'
+    if not any(
+        row.split()[4] == str(base) and ' - ext4 ' in row
+        for row in Path('/proc/self/mountinfo').read_text().splitlines()
+    ):
+        raise OSError('missing local pool mount')
+    if not (base / user).is_dir() or (base / user).is_symlink():
+        raise ValueError('no storage home')
+    if 'token' in r and not re.fullmatch('[0-9a-f]{40}', r['token']):
+        raise ValueError('token')
+    return base
+
+
+def child(fd, name, create=False, private=False):
+    if create:
+        try:
+            os.mkdir(name, 0o700 if private else 0o770, dir_fd=fd)
+        except FileExistsError:
+            pass
+    new = os.open(name, DIR, dir_fd=fd)
+    st = os.fstat(new)
+    if st.st_dev != os.fstat(fd).st_dev or (private and (st.st_uid != 0 or st.st_mode & 0o077)):
+        os.close(new)
+        raise PermissionError('unsafe mount or stage')
+    return new
+
+
+@contextmanager
+def parent(r, stage=False, create=False):
+    base = validate(r)
+    fd = os.open(base, DIR)
+    try:
+        parts = [PRIVATE, r['token']] if stage else [r['user']] + valid(r['user'], r['rel'])
+        for name in parts[:-1]:
+            nxt = child(fd, name, create, stage)
+            os.close(fd)
+            fd = nxt
+        yield fd, parts[-1]
+    finally:
+        os.close(fd)
+
+
+def directory(r, stage=False, create=False):
+    with parent(r, stage, create) as (fd, name):
+        if stage and create:
+            try:
+                os.mkdir(name, 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+        return child(fd, name)
+
+
+def signature(fd, digest=False, flush=False):
+    sha = hashlib.sha256()
+    files = size = mtime = dirs = 0
+    links = {}
+
+    def put(record):
+        sha.update(json.dumps(record, ensure_ascii=True, separators=(',', ':')).encode() + b'\n')
+
+    def walk(p, sub):
+        nonlocal files, size, mtime, dirs
+        if len(sub) > 110:
+            raise ValueError('tree too deep')
+        root = os.fstat(p)
+        dirs += 1
+        mtime = max(mtime, root.st_mtime_ns)
+
+        def meta(s, handle):
+            attrs = []
+            if handle is not None:
+                for key in sorted(os.listxattr(handle)):
+                    if key.startswith(('user.', 'system.posix_acl_')):
+                        attrs.append((key, os.getxattr(handle, key).hex()))
+            return [s.st_uid, s.st_gid, s.st_mode, s.st_mtime_ns // 10**9, attrs]
+
+        if digest:
+            put([sub, meta(root, p)])
+        for name in sorted(os.listdir(p)):
+            s = os.stat(name, dir_fd=p, follow_symlinks=False)
+            if s.st_dev != root.st_dev:
+                raise ValueError('nested mount')
+            path = sub + [name]
+            mtime = max(mtime, s.st_mtime_ns)
+            if stat.S_ISDIR(s.st_mode):
+                d = child(p, name)
+                try:
+                    walk(d, path)
+                finally:
+                    os.close(d)
+                continue
+            files += 1
+            size += s.st_size
+            if stat.S_ISLNK(s.st_mode):
+                if digest:
+                    put([path, meta(s, None), os.readlink(name, dir_fd=p)])
+                continue
+            if not stat.S_ISREG(s.st_mode) or s.st_mode & 0o6000:
+                raise ValueError('unsupported file type')
+            if not digest:
+                continue
+            f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=p)
+            try:
+                if not os.path.samestat(s, os.fstat(f)):
+                    raise ValueError('changed inode')
+                group = None
+                if s.st_nlink > 1:
+                    group = links.setdefault(s.st_ino, path)
+                put([path, meta(s, f), s.st_size, group])
+                if group is None or group == path:
+                    h = hashlib.sha256()
+                    while True:
+                        data = os.read(f, 1024 * 1024)
+                        if not data:
+                            break
+                        h.update(data)
+                    sha.update(h.digest())
+                if flush:
+                    os.fsync(f)
+                if os.fstat(f).st_ctime_ns != s.st_ctime_ns:
+                    raise ValueError('file changed')
+            finally:
+                os.close(f)
+        if flush:
+            os.fsync(p)
+        if os.fstat(p).st_ctime_ns != root.st_ctime_ns:
+            raise ValueError('directory changed')
+
+    walk(fd, [])
+    return dict(
+        files=files,
+        dirs=dirs,
+        bytes=size,
+        mtime=mtime,
+        hash=sha.hexdigest() if digest else None,
+        ino=os.fstat(fd).st_ino,
+    )
+
+
+def inspect_tree(r, stage=False, digest=False, flush=False):
+    fd = directory(r, stage)
+    try:
+        return signature(fd, digest, flush)
+    finally:
+        os.close(fd)
+
+
+def rename(a, x, b, y, flags):
+    lib = ctypes.CDLL(None, use_errno=True)
+    rc = lib.renameat2(a, os.fsencode(x), b, os.fsencode(y), flags)
+    if rc:
+        raise OSError(ctypes.get_errno(), 'renameat2')
+    os.fsync(a)
+    os.fsync(b)
+
+
+def check_id(fd, name, ino):
+    s = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    if not stat.S_ISDIR(s.st_mode) or s.st_ino != ino:
+        raise ValueError('directory identity changed')
+
+
+def promote(r):
+    # Publish only into a nonexistent directory. A racing destination wins.
+    with parent(r, True) as (a, x), parent(r, False, True) as (b, y):
+        check_id(a, x, r['ino'])
+        rename(a, x, b, y, 1)
+
+
+def quarantine(r):
+    # Isolate the old source in a private, root-owned parent. Never delete
+    # anything by traversing a user-modifiable path.
+    with parent(r) as (a, x), parent(r, True, True) as (b, y):
+        check_id(a, x, r['ino'])
+        rename(a, x, b, y, 1)
+
+
+def drop_stage(r):
+    with parent(r, True) as (fd, name):
+        check_id(fd, name, r['ino'])
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise RuntimeError('unsafe rmtree')
+        shutil.rmtree('/proc/self/fd/%s/%s' % (fd, name))
+        os.fsync(fd)
+
+
+def handle(r):
+    validate(r)
+    op = r['op']
+    if op == 'scan':
+        return inspect_tree(r)
+    if op == 'digest':
+        return inspect_tree(r, r.get('stage', False), r.get('full', True), r.get('flush', False))
+    if op == 'prepare':
+        fd = directory(r, True, True)
+        try:
+            return dict(ino=os.fstat(fd).st_ino)
+        finally:
+            os.close(fd)
+    if op == 'promote':
+        promote(r)
+    elif op == 'quarantine':
+        quarantine(r)
+    elif op == 'drop':
+        drop_stage(r)
+    else:
+        raise ValueError('unknown operation')
+    return {}
+
+
+def stream(token):
+    if len(token) > 8192 or not re.fullmatch('[A-Za-z0-9_=-]+', token):
+        raise ValueError('bad stream envelope')
+    r = json.loads(base64.urlsafe_b64decode(token))
+    if r['op'] not in ('send', 'receive'):
+        raise ValueError('bad stream operation')
+    sending = r['op'] == 'send'
+    fd = directory(r, not sending)
+    if os.fstat(fd).st_ino != r['ino']:
+        raise ValueError('changed endpoint')
+    os.fchdir(fd)
+    args = ['/usr/bin/rsync', '--server']
+    if sending:
+        args += ['--sender']
+    args += ['-lHogtpAXrcxe.iLsfxCIvu', '--timeout=1800', '--bwlimit=' + str(RATE)]
+    if not sending:
+        args += ['--delete-delay', '--partial']
+    args += ['--numeric-ids', '.', './']
+    os.execv(args[0], args)

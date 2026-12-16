@@ -1,0 +1,8 @@
+[Unit]
+Description=Update Slurm resource profiles
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=12s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target

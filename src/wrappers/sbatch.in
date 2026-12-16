@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Transparent sbatch wrapper:
+- Rewrites '-p gpu-all' / '--partition=gpu-all' to exact per-node partitions
+  ('@@PARTITIONS@@') so every job is billed by its actual
+  allocated node's DRF (MAX_TRES) partition weights instead of gpu-all averages.
+- If no partition is specified on CLI, env (SBATCH_PARTITION), or #SBATCH header,
+  automatically defaults to '@@PARTITIONS@@'.
+"""
+import os
+import re
+import sys
+
+REAL_SBATCH = "/opt/lab-slurm/25.11.9/bin/sbatch"
+ALL_EXACT_PARTS = "@@PARTITIONS@@"
+
+
+def _rewrite_part_value(val):
+    parts = [p.strip() for p in val.split(",") if p.strip()]
+    out = []
+    for p in parts:
+        if p == "gpu-all":
+            for ep in ALL_EXACT_PARTS.split(","):
+                if ep not in out:
+                    out.append(ep)
+        else:
+            if p not in out:
+                out.append(p)
+    return ",".join(out) if out else ALL_EXACT_PARTS
+
+
+def _find_sbatch_header_partition(script_path):
+    try:
+        if not script_path or script_path == "-" or not os.path.isfile(script_path):
+            return None
+        with open(script_path, "r", encoding="utf-8", errors="ignore") as f:
+            for _ in range(120):
+                ln = f.readline()
+                if not ln:
+                    break
+                m = re.match(r"^\s*#SBATCH\s+(.*)", ln)
+                if not m:
+                    continue
+                body = m.group(1)
+                mp = re.search(r"(?:^|\s)(?:-p\s*|--partition(?:=|\s+))([^\s#]+)", body)
+                if mp:
+                    return mp.group(1).strip()
+    except Exception:
+        pass
+    return None
+
+
+def main():
+    args = sys.argv[1:]
+    if any(a in ("-h", "--help", "-V", "--version", "--usage") for a in args):
+        os.execv(REAL_SBATCH, [REAL_SBATCH, *args])
+
+    new_args = []
+    has_cli_part = False
+    has_wrap = False
+    i = 0
+    script_arg = None
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            new_args.extend(args[i:])
+            break
+        if a in ("-p", "--partition"):
+            has_cli_part = True
+            new_args.append(a)
+            if i + 1 < len(args):
+                new_args.append(_rewrite_part_value(args[i + 1]))
+                i += 2
+                continue
+        elif a.startswith("--partition="):
+            has_cli_part = True
+            new_args.append("--partition=" + _rewrite_part_value(a.split("=", 1)[1]))
+            i += 1
+            continue
+        elif a.startswith("-p") and len(a) > 2:
+            has_cli_part = True
+            new_args.append("-p" + _rewrite_part_value(a[2:]))
+            i += 1
+            continue
+        elif a == "--wrap" or a.startswith("--wrap="):
+            has_wrap = True
+            new_args.append(a)
+            if a == "--wrap" and i + 1 < len(args):
+                new_args.append(args[i + 1])
+                i += 2
+                continue
+            i += 1
+            continue
+        else:
+            if not a.startswith("-") and script_arg is None and not has_wrap:
+                # Could be value of a preceding short/long option; only treat as script if file exists
+                if os.path.isfile(a):
+                    script_arg = a
+            new_args.append(a)
+        i += 1
+
+    env_part = os.environ.get("SBATCH_PARTITION", "").strip()
+    if env_part and "gpu-all" in [x.strip() for x in env_part.split(",")]:
+        os.environ["SBATCH_PARTITION"] = _rewrite_part_value(env_part)
+
+    if not has_cli_part and not os.environ.get("SBATCH_PARTITION", "").strip():
+        hdr_part = _find_sbatch_header_partition(script_arg)
+        if hdr_part is None:
+            new_args = ["-p", ALL_EXACT_PARTS, *new_args]
+        elif "gpu-all" in [x.strip() for x in hdr_part.split(",")]:
+            new_args = ["-p", _rewrite_part_value(hdr_part), *new_args]
+
+    os.execv(REAL_SBATCH, [REAL_SBATCH, *new_args])
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+import base64, hashlib, hmac, json, os, pwd, sys, time
+from pathlib import Path
+import re
+
+sys.path.insert(0, '/usr/libexec')
+try:
+    import lab_launch_trace as trace
+except ImportError:
+    trace = None
+phase = 'dispatch'
+
+
+def mark(stage, reason='ok'):
+    if trace is not None:
+        trace.mark(stage, reason)
+
+
+KEY_PATH = Path("/etc/slurm/dispatch_hmac.key")
+
+
+def main():
+    global phase
+    import lab_route as route
+
+    if len(sys.argv) != 3:
+        sys.stderr.write("Usage: lab-dispatch-suid <payload_b64> <sig_hex>\n")
+        sys.exit(2)
+    payload_b64, sig_hex = sys.argv[1], sys.argv[2]
+    phase = "signature"
+    key = KEY_PATH.read_text(encoding="utf-8").strip().encode("utf-8")
+    expected = hmac.new(key, payload_b64.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig_hex):
+        sys.stderr.write("lab-dispatch-suid: invalid HMAC signature\n")
+        sys.exit(1)
+
+    phase = 'payload'
+    if payload_b64.startswith('gAAAA'):
+        req = json.loads(route.unpack(key, b"lab/job/v2", payload_b64))
+        if req.get("v") != 2:
+            sys.exit("invalid dispatch format")
+    else:
+        req = json.loads(base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8"))
+    phase = 'expired'
+    if time.time() > float(req.get("exp", 0)):
+        sys.stderr.write("lab-dispatch-suid: dispatch token expired\n")
+        sys.exit(1)
+
+    phase = 'node'
+    local_node = os.environ.get("SLURMD_NODENAME", "")
+    targets = req.get("targets")
+    if isinstance(targets, dict) and targets:
+        if not local_node or local_node not in targets:
+            sys.stderr.write(
+                f"lab-dispatch-suid: node {local_node!r} not in allowed targets {sorted(targets)}\n"
+            )
+            sys.exit(1)
+        tinfo = targets[local_node]
+        target_user = str(tinfo["user"])
+        target_uid = int(tinfo["uid"])
+    else:
+        target_node = str(req["node"])
+        if local_node and local_node != target_node:
+            sys.stderr.write(f"lab-dispatch-suid: node mismatch ({local_node} != {target_node})\n")
+            sys.exit(1)
+        target_user = str(req["target_user"])
+        target_uid = int(req["target_uid"])
+
+    phase = 'identity'
+    if not (1000 <= target_uid < 60000):
+        sys.stderr.write("lab-dispatch-suid: forbidden target uid\n")
+        sys.exit(1)
+
+    pw = pwd.getpwuid(target_uid)
+    if pw.pw_name != target_user:
+        sys.stderr.write("lab-dispatch-suid: target user/uid mismatch on local host\n")
+        sys.exit(1)
+
+    primary_user = str(req.get("primary_user", target_user))
+    out_tmpl = str(req.get("output", "") or "")
+    cwd_req = str(req.get("cwd", "") or "")
+    cmd = req.get("cmd")
+    phase = 'dispatch'
+    if not isinstance(cmd, list) or not cmd:
+        sys.stderr.write("lab-dispatch-suid: empty command\n")
+        sys.exit(1)
+
+    phase = 'binding'
+    # Ownership is re-evaluated before a credential switch, including local jobs.
+    if req.get('v') == 2:
+        try:
+            route.verify_target(req, local_node, pw)
+        except (ValueError, KeyError, TypeError, OSError) as e:
+            abort('binding', e, 126)
+    phase = 'identity'
+    os.initgroups(pw.pw_name, pw.pw_gid)
+    os.setresgid(pw.pw_gid, pw.pw_gid, pw.pw_gid)
+    os.setresuid(pw.pw_uid, pw.pw_uid, pw.pw_uid)
+    if os.getresuid() != (pw.pw_uid,) * 3 or os.getresgid() != (pw.pw_gid,) * 3:
+        abort('identity', 'local credential transition failed', 126)
+    phase = 'environment'
+    os.umask(0o027)
+    uid = str(pw.pw_uid)
+    job_id = os.environ.get('SLURM_JOB_ID', '0')
+    os.environ.update(
+        USER=pw.pw_name,
+        LOGNAME=pw.pw_name,
+        HOME=pw.pw_dir,
+        LAB_PRIMARY_USER=primary_user,
+        SLURM_JOB_USER=pw.pw_name,
+        SLURM_JOB_UID=uid,
+        SLURM_JOB_GID=str(pw.pw_gid),
+    )
+    origin = req.get('origin', {}).get('user', primary_user)
+
+    def translate(path):
+        origin_home = '/home/' + origin
+        if path == origin_home or path.startswith(origin_home + '/'):
+            return pw.pw_dir + path[len(origin_home) :]
+        return path
+
+    restored = route.environment(req.get('environment', {}))
+    for k in ('PATH', 'PYTHONPATH', 'LD_LIBRARY_PATH', 'CONDA_PREFIX', 'VIRTUAL_ENV'):
+        if k in restored:
+            restored[k] = ':'.join(translate(x) for x in restored[k].split(':'))
+    if restored.get('PATH'):
+        restored['PATH'] = restored['PATH'] + ':' + os.environ['PATH']
+    if restored.get('LD_LIBRARY_PATH'):
+        os.environ['LAB_JOB_LIB_PATH'] = restored['LD_LIBRARY_PATH']
+    phase = 'cwd'
+    target_cwd = translate(cwd_req)
+    if not os.path.isabs(target_cwd):
+        abort('cwd', 'expected an absolute path', 126, pw)
+    try:
+        os.chdir(target_cwd)
+    except OSError as e:
+        abort('cwd', e, 126, pw)
+    os.environ['PWD'] = os.getcwd()
+    os.environ['SLURM_SUBMIT_DIR'] = os.getcwd()
+    phase = 'output'
+    if not out_tmpl:
+        out_tmpl = 'slurm-%j.out' if req.get('v') == 2 else '/shared/logs/slurm-%j.out'
+    replacements = {
+        '%': '%',
+        'j': job_id,
+        'J': job_id,
+        'A': job_id,
+        'x': req.get('name', 'job').replace('/', '_'),
+        'N': local_node,
+        'u': pw.pw_name,
+        'n': '0',
+        't': '0',
+    }
+    path = re.sub(r'%([%jJAxNunt])', lambda m: replacements[m[1]], translate(out_tmpl))
+    route_notes = []
+    if cmd[:2] == ['/opt/lab-slurm/bin/lab-pool-exec', '--local-first']:
+        phase = 'route'
+        import lab_output
+
+        try:
+
+            def expand(item):
+                return re.sub(r'%([%jJAxNunt])', lambda m: replacements[m[1]], item)
+
+            cmd, route_notes = lab_output.prepare(
+                cmd, path, primary_user, local_node, job_id, restored, expand
+            )
+        except (ValueError, OSError) as e:
+            abort('output', e, 126, pw)
+    try:
+        phase = 'output'
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOCTTY, 0o640)
+        os.dup2(fd, 1)
+        os.dup2(fd, 2)
+        if fd > 2:
+            os.close(fd)
+    except (OSError, ValueError) as e:
+        abort('output', e, 126, pw)
+    # Nothing from the submitter's environment is used while privileged.
+    # Observation is optional; never delay exec for a missing collector.
+    try:
+        sys.path.insert(0, '/opt/lab-slurm/bin')
+        import lab_failure
+
+        lab_failure.register(job_id, path)
+    except Exception:
+        pass
+    if route_notes:
+        print('[lab-pool] ' + ', '.join(route_notes), file=sys.stderr, flush=True)
+    # Only a new, signed Auto launch may opt into following its own cpuset.
+    # This runs after the permanent identity switch. A custom pin is never widened.
+    if req.get('v') == 2 and req.get('cpu_auto') is True:
+        try:
+            import lab_cpu
+
+            lab_cpu.follow_cpuset(job_id, local_node)
+        except Exception as exc:
+            print('[lab-cpu] fixed fallback:', type(exc).__name__, file=sys.stderr)
+    os.environ.update(restored)
+    phase = 'command'
+    mark('acl' if cmd[0] == '/opt/lab-slurm/bin/lab-shared-mps' else 'exec')
+    try:
+        os.execvp(cmd[0], cmd)
+    except FileNotFoundError as e:
+        abort('command', e, 127)
+    except (OSError, ValueError) as e:
+        abort('command', e, 126)
+
+
+def abort(stage, exc, code, pw=None):
+    mark(phase, trace.failure(exc) if trace and isinstance(exc, Exception) else 'reject')
+    import syslog
+
+    job = os.environ.get('SLURM_JOB_ID', '0')
+    msg = f'[lab-dispatch] job={job} {stage}: {exc}'
+    print(msg, file=sys.stderr, flush=True)
+    kind = 'env' if isinstance(exc, (FileNotFoundError, NotADirectoryError)) else 'access'
+    syslog.openlog('lab-dispatch-status', syslog.LOG_PID, syslog.LOG_AUTHPRIV)
+    syslog.syslog(syslog.LOG_ERR, f'job={job} stage={stage} class={kind}')
+    if pw is not None and job.isdigit() and os.geteuid() == pw.pw_uid:
+        try:
+            d = Path(pw.pw_dir) / '.local/state/lab-slurm'
+            d.mkdir(parents=True, mode=0o700, exist_ok=True)
+            fd = os.open(
+                d / f'{job}.error', os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600
+            )
+            with os.fdopen(fd, 'a') as log:
+                log.write(msg + '\n')
+        except OSError:
+            pass
+    raise SystemExit(code)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except SystemExit as exc:
+        if exc.code and exc.code not in (126, 127):
+            mark(phase, 'reject')
+        raise
+    except Exception as exc:
+        if trace:
+            mark(phase, trace.failure(exc))
+        raise

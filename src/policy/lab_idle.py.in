@@ -1,0 +1,291 @@
+"""Read-only per-job activity. No job signals, command lines, logs or file contents."""
+
+import collections, datetime, json, os, sys, tempfile, time, subprocess
+from pathlib import Path
+
+NODES = @@NODE_NAMES@@
+PRIVATE = Path('/run/lab-private-ram')
+ROOT = Path('/run/lab-idle')
+WEB = 900
+MAIL = 1800
+GAP = 45
+BIN = '/opt/lab-slurm/25.11.9/bin'
+LABEL = {
+    'start': '尚未检测到 GPU 进程',
+    'low': '显存已占用，整卡计算活跃度低',
+    'quiet': '计算和读写活动低',
+    'nfs': '持续等待 NFS 存储',
+}
+
+
+def read(p):
+    try:
+        v = json.loads(p.read_text())
+        return v if isinstance(v, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def observe(groups):
+    # Only the root probe sees process metadata. No task paths are exported.
+    stop = time.monotonic() + 0.45
+    result = {}
+    ticks = os.sysconf('SC_CLK_TCK')
+    for jid, path in groups.items():
+        try:
+            if time.monotonic() > stop:
+                break
+            pids = set()
+            for f in path.rglob('cgroup.procs'):
+                pids.update(int(v) for v in f.read_text().split() if int(v) > 0)
+            if not pids or len(pids) > 256:
+                continue
+            cpu = io = 0
+            nfs = False
+            count = 0
+            for pid in sorted(pids):
+                if time.monotonic() > stop:
+                    return result
+                p = Path('/proc') / str(pid)
+                try:
+                    fields = (p / 'stat').read_text().rsplit(')', 1)[1].split()
+                    if fields[0] == 'Z' or ('/job_' + jid + '/') not in (p / 'cgroup').read_text():
+                        continue
+                    if (p / 'comm').read_text().strip() in ('slurmstepd', 'slurmd'):
+                        continue
+                    usage = dict(l.split(': ') for l in (p / 'io').read_text().splitlines())
+                    cpu += int(fields[11]) + int(fields[12])
+                    io += int(usage['rchar']) + int(usage['wchar'])
+                    count += 1
+                    if fields[0] == 'D' and 'nfs' in (p / 'stack').read_text().lower():
+                        nfs = True
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+            if count:
+                result[jid] = [path.stat().st_ino, cpu / ticks, io, nfs]
+        except (OSError, IndexError, ValueError, KeyError):
+            continue
+    return result
+
+
+def running():
+    raw = subprocess.check_output(
+        [BIN + '/squeue', '-h', '-t', 'R', '-o', '%i|%t|%N|%S|%U|%a|%k'], text=True, timeout=4
+    )
+    rows = {}
+    for line in raw.splitlines():
+        parts = line.split('|', 6)
+        if len(parts) != 7:
+            continue
+        j, state, node, start, uid, acct, comment = parts
+        if (
+            not j.isdigit()
+            or state != 'R'
+            or node not in NODES
+            or not uid.isdigit()
+            or 'LEGACY_HOLD' in comment
+        ):
+            continue
+        try:
+            begin = int(datetime.datetime.fromisoformat(start).timestamp())
+        except ValueError:
+            continue
+        rows[j] = (node, begin, uid, acct, comment)
+    return rows
+
+
+def transition(prev, ts, identity, metrics, cards):
+    inode, cpu, io, nfs = metrics
+    if prev.get('key') != identity or not 0 <= ts - prev.get('ts', 0) <= GAP:
+        prev = {}
+    if prev.get('ts') == ts:
+        return prev
+    dt = ts - prev['ts'] if prev else 0
+    curr = dict(ts=ts, key=identity, cpu=cpu, io=io)
+    quiet = dt > 0 and 0 <= cpu - prev['cpu'] < dt * 0.05 and 0 <= io - prev['io'] < dt * 65536
+    context = any(pids for util, pids in cards)
+    low = all(0 <= util < 3 for util, pids in cards)
+    mem = sum(sum(pids) for util, pids in cards)
+    # With multiple clients, busy cards cannot establish per-job idleness.
+    reason = ''
+    if not context:
+        reason = 'start'
+    elif low and mem > 2048:
+        reason = 'low'
+    elif low and quiet:
+        reason = 'quiet'
+    if nfs and (not context or low):
+        curr['nfs_since'] = prev.get('nfs_since', ts)
+        if ts - curr['nfs_since'] >= 300:
+            reason = 'nfs'
+    if reason:
+        curr['reason'] = reason
+        curr['since'] = prev.get('since', curr.get('nfs_since', ts) if reason == 'nfs' else ts)
+    return curr
+
+
+def calculate(queue, alloc, old, now, private=PRIVATE):
+    positions = collections.defaultdict(list)
+    for (node, idx), slot in alloc.items():
+        for job in slot.get('user_jobs', []):
+            j = str(job['id'])
+            if j in queue and queue[j][0] == node:
+                positions[j].append(idx)
+    out = {}
+    for node in NODES:
+        packet = read(private / (node + '.json'))
+        payload = packet.get('items', {}).get('_idle_v1', {})
+        ts = payload.get('ts', 0)
+        if not -2 <= now - ts <= GAP or not payload.get('valid'):
+            continue
+        gpu = payload.get('gpu', {})
+        for j, (n, start, uid, acct, _) in queue.items():
+            if node != n or j not in positions or start > ts:
+                continue
+            try:
+                metrics = payload['jobs'][j]
+                key = [node, start, metrics[0], uid, acct, sorted(positions[j])]
+                cards = []
+                for idx in positions[j]:
+                    util, pids = gpu[str(idx)]
+                    if not 0 <= util <= 100:
+                        raise ValueError()
+                    cards.append((util, [v for k, v in pids if k == j]))
+                out[j] = transition(old.get(j, {}), ts, key, metrics, cards)
+            except (KeyError, ValueError, TypeError, IndexError):
+                continue
+    return out
+
+
+def sample(groups, node):
+    d = read(Path('/run/lab-gpu-state') / (node + '.json'))
+    ts = int(d.get('data_timestamp') or 0)
+    if not d.get('probe_ok') or not d.get('apps_query_ok') or not -2 <= time.time() - ts <= 25:
+        return {}
+    gpu = {}
+    for g in d['gpus']:
+        gpu[str(g['slurm_idx'])] = [
+            g['util_gpu'],
+            [
+                [str(p['job_id']), p['mem_mib']]
+                for p in g['slurm_pids']
+                if p.get('job_id') and p.get('pid')
+            ],
+        ]
+    return dict(ts=ts, valid=bool(gpu), gpu=gpu, jobs=observe(groups))
+
+
+def alerts(rows=None, now=None):
+    now = int(time.time()) if now is None else now
+    rows = read(ROOT / 'state.json') if rows is None else rows
+    return {
+        j: r
+        for j, r in rows.items()
+        if r.get('reason') in LABEL and -2 <= now - r['ts'] <= GAP and r['ts'] - r['since'] >= WEB
+    }
+
+
+def badge(j, rows):
+    if j.get('state') != 'R':
+        return ''
+    jid = str(j['id'])
+    r = rows.get(jid)
+    if not r or not jid.isdigit():
+        return ''
+    try:
+        begin = int(datetime.datetime.fromisoformat(j['started']).timestamp())
+    except (KeyError, TypeError, ValueError):
+        return ''
+    if r['key'][:2] != [j['node'], begin]:
+        return ''
+    age = r['ts'] - r['since']
+    label = LABEL[r['reason']]
+    color = 'var(--warn-fg)' if age < MAIL else 'var(--err-fg)'
+    return f'<span class="td-sub" style="display:block;color:{color}">#{jid} · {label} · {age//60} 分钟</span>'
+
+
+def poll():
+    sys.path.insert(0, '/opt/lab-slurm/bin')
+    from lab_slurm_gres import query_slurm_gres_allocations
+
+    path = ROOT / 'state.json'
+    now = int(time.time())
+    state = calculate(running(), query_slurm_gres_allocations(timeout=4), read(path), now)
+    with tempfile.NamedTemporaryFile(mode='w', dir=ROOT, delete=False) as f:
+        json.dump(state, f, separators=(',', ':'))
+        os.fchmod(f.fileno(), 0o640)
+    os.replace(f.name, path)
+    print(
+        'tracked',
+        len(state),
+        'web',
+        len(alerts(state, now)),
+        'level2',
+        sum(r['ts'] - r['since'] >= MAIL for r in alerts(state, now).values()),
+    )
+
+
+def intended(r, jid, live, web, b, u):
+    n, start, uid, acct, comment = live
+    if r['key'][:2] != [n, start] or r['key'][3:5] != [uid, acct]:
+        return None
+    if uid == '@@DISPATCH_UID@@':
+        # Slurm dispatch account is not the mailbox. Confirm the original
+        # account and target binding without inheriting a billing alias.
+        owner = web.billing_id.dispatch_owner('--comment=' + comment)
+        if not owner or acct not in web.billing_id.accounts('u_' + owner.lower()):
+            return None
+        if owner not in b:
+            targets = (owner, 'auto') if owner in web.job_routes() else (owner,)
+            if owner not in web.billing_id.ALIASES or not any(
+                comment.startswith(f'LAB_OWNER={owner};LAB_TARGET={t};') for t in targets
+            ):
+                return None
+            local_uid = u.get(n, {}).get(owner, -1)
+            if local_uid < 1000 or list(u[n].values()).count(local_uid) != 1:
+                return None
+            return web.identity(n, local_uid, owner, b, u)
+        entry = b[owner].get(n) or {}
+        if not entry.get('user') or u[n].get(entry['user']) != entry.get('uid'):
+            return None
+        return web.identity(n, entry['uid'], entry['user'], b, u)
+    if not 1000 <= int(uid) < 60000:
+        return None
+    return web.owner_for_job(int(uid), acct, n, b, u)
+
+
+def notify(web, db):
+    # Clear expired items even if a previous HTTPS delivery failed.
+    now = int(time.time())
+    ready = {j: r for j, r in alerts(now=now).items() if r['ts'] - r['since'] >= MAIL}
+    allowed = set()
+    if ready:
+        b, u = web.identities()
+        routes = web.job_routes()
+        for j, row in running().items():
+            if j not in ready:
+                continue
+            owner = intended(ready[j], j, row, web, b, u)
+            if not owner:
+                continue
+            since = ready[j]['since'] + MAIL
+            node, _, uid, acct, comment = row
+            if uid == '@@DISPATCH_UID@@':
+                name = web.billing_id.dispatch_owner('--comment=' + comment)
+            else:
+                name = next((k for k, v in u.get(node, {}).items() if v == int(uid)), None)
+            recipient, route_since = web.job_recipient(name, owner, node, acct, b, u, routes)
+            if recipient and since >= route_since:
+                allowed.add((recipient, j, since, node))
+    with db:
+        for ticket, owner, data in db.execute(
+            "SELECT ticket,owner,data FROM notices WHERE kind='idle' AND sent IS NULL"
+        ).fetchall():
+            if (owner, *json.loads(data)) not in allowed:
+                db.execute('DELETE FROM notices WHERE ticket=? AND sent IS NULL', (ticket,))
+    for owner, j, ts, n in allowed:
+        web.rpc('event', owner=owner, event='idle', job=j, when=ts, node=n)
+
+
+if __name__ == '__main__':
+    poll()

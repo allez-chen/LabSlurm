@@ -1,0 +1,14 @@
+[Unit]
+Description=Lab Slurm job management audit
+After=systemd-journald.service network.target
+[Service]
+Type=oneshot
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+UMask=0077
+TimeoutStartSec=70
+User=slurm
+Group=slurm
+ExecStart=/usr/bin/python3 -I -B /usr/local/lib/lab-job-audit/flags.py

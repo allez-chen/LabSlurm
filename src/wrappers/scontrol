@@ -1,0 +1,5 @@
+#!/bin/sh
+case " $* " in
+ *" show "*|*" ping "*|*" version "*|*" --version "*|*" listpids "*) exec /opt/lab-slurm/25.11.9/bin/scontrol "$@" ;;
+esac
+exec /usr/bin/python3 -I -B /usr/local/lib/lab-job-audit/client.py scontrol "$@"

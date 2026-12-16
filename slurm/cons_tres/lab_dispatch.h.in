@@ -1,0 +1,347 @@
+/* Dispatch-only filter for Slurm 25.11.9 select/cons_tres. Only job-local
+ * bitmaps are narrowed. No shell, RPC, network or waiting on a producer. */
+#include <stdio.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <stdlib.h>
+
+#define LAB_DIR "/run/lab-dispatch/"
+#define LAB_MODE_FILE "/etc/slurm/lab-dispatch.mode"
+
+static int lab_option(const char *s, const char *key, int fallback)
+{
+    const char *p = s ? strstr(s,key) : NULL;
+    if (!p || (p!=s && p[-1]!=';')) return fallback;
+    p+=strlen(key);
+    char *end;
+    long v=strtol(p,&end,10);
+    return (end>p && (*end==';'||!*end) && v>=0 && v<=1024)?(int)v:fallback;
+}
+
+static int lab_read(const char *name, char *buf, size_t len)
+{
+    int fd=open(name,O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0) return 0;
+    struct stat st;
+    ssize_t n=0;
+    if(!fstat(fd,&st) && S_ISREG(st.st_mode) && st.st_size>0 && st.st_size<len &&
+        (st.st_uid==0 || st.st_uid==geteuid()) && !(st.st_mode&0022)) {
+        n=read(fd,buf,len-1);
+        if(n!=st.st_size) n=0;
+    }
+    close(fd);
+    if(n<=0) return 0;
+    buf[n]=0;return 1;
+}
+
+static bool lab_present(sock_gres_t *sg, int t)
+{
+    bitstr_t *b=sg->bits_any_sock;
+    if(b && t<bit_size(b) && bit_test(b,t)) return true;
+    for(int s=0;sg->bits_by_sock && s<sg->sock_cnt;s++){
+        b=sg->bits_by_sock[s];
+        if(b && t<bit_size(b) && bit_test(b,t)) return true;
+    }
+    return false;
+}
+static void lab_restrict(bitstr_t *b,int t)
+{
+    if(!b) return;
+    bool hit=t<bit_size(b) && bit_test(b,t);
+    bit_clear_all(b);
+    if(hit) bit_set(b,t);
+}
+/* A prediction applies only to this pending job, card and set of incumbents. */
+static bool lab_match(job_record_t *job,const char *node,int idx,unsigned int sig,bool veto)
+{
+    char path[160],buf[240],key[33];
+    unsigned int ids[4]={0};
+    long when;
+    const char *tag=job->comment?strstr(job->comment,";LAB_KEY="):NULL;
+    if(!tag || idx<0 || idx>=4 || !sig || strlen(tag+9)<33) return false;
+    snprintf(path,sizeof(path),"/run/lab-auto/%s%u.%s",veto?"avoid-":"",job->job_id,node);
+    if(!lab_read(path,buf,sizeof(buf))) return false;
+    time_t now=time(NULL);
+    if(sscanf(buf,"%ld %32[0-9a-f] %u %u %u %u",&when,key,&ids[0],&ids[1],&ids[2],&ids[3])!=6)
+        return false;
+    return when>=now-30 && when<=now+3 && strlen(key)==32 &&
+        !strncmp(tag+9,key,32) && tag[41]==';' && ids[idx]==sig;
+}
+
+#include "retry.h"
+#define LAB_SLICE_GIB 4
+/* Ranking only. Slurm has already checked allocation, access, memory,
+ * compatibility, retries, co-location history, and per-account limits.
+ * No recommendation can override a retry or make an ineligible slot legal. */
+typedef struct { unsigned demand, priority, job; long expected; } lab_pressure_t;
+
+static lab_pressure_t lab_pressure(const char *node, time_t now)
+{
+    lab_pressure_t none = {0}, q = {0};
+    char path[160], data[192];
+    unsigned unit;
+    long ts;
+    if (snprintf(path,sizeof(path),"/run/lab-auto/queue.%s",node) >= sizeof(path) ||
+        !lab_read(path,data,sizeof(data)) ||
+        sscanf(data,"v1 %ld %u %u %u %u %ld",&ts,&unit,&q.job,&q.demand,
+               &q.priority,&q.expected)!=6 ||
+        ts>now+3 || ts<now-35 || !q.job || !q.priority ||
+        unit!=LAB_SLICE_GIB || !q.demand || q.demand>96/unit)
+        return none;
+    return q;
+}
+
+static double lab_idle_bonus(lab_pressure_t q, const job_record_t *job, time_t now,
+                             int count, unsigned width, unsigned request,
+                             unsigned held, bool auto_mps)
+{
+    if (count) return 0;
+    if (!auto_mps || !q.job || q.job==job->job_id || job->priority>q.priority ||
+        q.demand>width || q.demand<=width/2 || request>=q.demand ||
+        q.demand+held>width || request+q.demand+held<=width)
+        return 5000.0;
+    /* A short, hard-bounded job can exploit the protected gap; predictions
+     * alone never waive protection. Native backfill has final authority. */
+    if (job->time_limit>0 && job->time_limit<=30 &&
+        q.expected>now+(long)job->time_limit*60+90)
+        return 5000.0;
+    return 1500.0;
+}
+
+#include "limit.h"
+#include "ram_floor.h"
+/* Built once from the same inventory as the per-partition GRES declarations. */
+typedef struct {
+    const char *name;
+    unsigned int vram_gib;
+    double compute;
+} lab_hw_t;
+static const lab_hw_t lab_node_hw[] = {
+@@C_HARDWARE@@
+    {NULL, 0, 0}
+};
+
+static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool whole, uint64_t allocated)
+{
+    const lab_hw_t *hw = lab_node_hw;
+    if (!node) return -1;
+    while (hw->name && strcmp(node, hw->name)) ++hw;
+    if (!hw->name) return -1;
+    gres_node_state_t *ns=sg->gres_state_node->gres_data;
+    gres_job_state_t *js=sg->gres_state_job->gres_data;
+    char file[160],buf[2048],*save=NULL,*row;
+    if(strlen(node)>70 || strchr(node,'/')) return -1;
+    snprintf(file,sizeof(file),LAB_DIR "%s.slots",node);
+    if(!lab_read(file,buf,sizeof(buf))) {info("lab-placement job=%u node=%s reject=no_snapshot",job->job_id,node);return -1;}
+    row=strtok_r(buf,"\n",&save);
+    long stamp,observed;
+    int slots=0;
+    time_t now=time(NULL);
+    if(!row || sscanf(row,"v1 %ld %ld %d",&stamp,&observed,&slots)!=3 ||
+       stamp<now-30 || stamp>now+5 || observed<now-60 || observed>now+5 ||
+       slots<1 || slots>32) {info("lab-placement job=%u node=%s reject=stale_snapshot",job->job_id,node);return -1;}
+    bool auto_mode=lab_option(job->comment,"LAB_AUTO=",0)==1;
+    int mps=lab_option(job->comment,"LAB_MPS=",-1);
+    int manual=auto_mode ? -1 : lab_option(job->comment,"LAB_TIER=",1);
+    int vram=lab_option(job->comment,"LAB_VRAM=",0);
+    if(mps<0 && !whole){
+        char hist[4096]; unsigned int id; int tag;
+        if(lab_read("/etc/slurm/lab-dispatch.legacy",hist,sizeof(hist))){
+            char *ptr=NULL;
+            for(char *p=strtok_r(hist,"\n",&ptr);p;p=strtok_r(NULL,"\n",&ptr))
+                if(sscanf(p,"%u %d",&id,&tag)==2 && id==job->job_id) {mps=tag;break;}
+        }
+    }
+    unsigned allowed=lab_allowed_cards(job,node);
+    retry_grant grants[LAB_RETRIES],who={0};
+    int length=lab_load_grants(grants);
+    if(length && !lab_identity(job,&who))who.job=0;
+    lab_pressure_t queue = lab_pressure(node,now);
+    int best=-1; double score=-1.0; bool best_mixed=false;
+    char logbuf[2048]={0};
+    size_t pos=0;
+#define LAB_TRACE(...) { if(pos<sizeof(logbuf)) pos+=snprintf(logbuf+pos,sizeof(logbuf)-pos,__VA_ARGS__); }
+#define LAB_DENY(reason) { LAB_TRACE(" %d/%d:%s",t,physical,reason); continue; }
+    for(int i=0;i<slots;i++){
+        unsigned host_mb=0, left_mb=0, sampled_mb=0;
+        int bw=-1,cpu=-1,total=0,reason=0,physical=i,src=0,load_state=0,compute_default=0;
+        unsigned int sig=0;
+        int t,shards,n,mode,free_mb,w,limit,sm,avg_w=-1,avg_sm=-1,low=0;
+        row=strtok_r(NULL,"\n",&save);
+        if(!row || sscanf(row,"%d %d %d %d %d %d %d %d %u %d %d %d %d %d %d %d %d %d %d %u %u %u %d",&t,&shards,&n,&mode,&free_mb,&w,&limit,&sm,&sig,&avg_w,&avg_sm,&low,&bw,&cpu,&total,&reason,&physical,&src,&load_state,&host_mb,&left_mb,&sampled_mb,&compute_default)<8 || t!=i){info("lab-placement job=%u node=%s reject=bad_snapshot",job->job_id,node);return -1;}
+        if(!(allowed & (1U<<i))) LAB_DENY("card_limit")
+        if(mode<0) LAB_DENY(reason==1?"disk":reason==2?"legacy":reason==3?"exclusive_hold":"process_mismatch")
+        if(mode>3 || (mode==3 && n<2) || n<0 || shards<0 || limit<=0 || w<0 || sm<0 || sm>100 || free_mb<0 || !lab_present(sg,t)) LAB_DENY("invalid_or_unavailable")
+        int claim=lab_pick_grant(grants,length,&who,job,node,t);
+        unsigned held=0;
+        bool conflict=false;
+        for(int k=0;k<length;k++){
+            retry_grant *r=&grants[k];
+            if(k==claim || r->index!=t || strcmp(node,r->node))continue;
+            if(whole || !r->units || r->mps<0 || r->mps!=mps){conflict=true;break;}
+            held+=r->units;
+        }
+        if(conflict)LAB_DENY("retry_hold")
+        if(whole){
+            if(n || shards || mode!=0 || (ns->gres_bit_alloc &&
+               (t>=bit_size(ns->gres_bit_alloc)||bit_test(ns->gres_bit_alloc,t)))) LAB_DENY("whole_busy")
+        }else{
+            if(t>=ns->topo_cnt || !ns->topo_gres_cnt_alloc || !ns->topo_gres_cnt_avail ||
+               ns->topo_gres_cnt_alloc[t]!=(uint64_t)shards ||
+               ns->topo_gres_cnt_avail[t]<(uint64_t)shards+held+js->gres_per_node) LAB_DENY("shards_or_allocation_mismatch")
+            if((n==0)!=(shards==0) || (mode==0)!=(n==0)) LAB_DENY("startup")
+        }
+        /* Untagged jobs: infer a conservative upper bound from allocated slices. */
+        int peak_mb=vram*1024;
+        if(!whole && !peak_mb && ns->topo_gres_cnt_avail[t]){
+            int size=hw->vram_gib;
+            peak_mb=(int)(js->gres_per_node*size*1024/ns->topo_gres_cnt_avail[t]);
+        }
+        /* Full-width shard requests consume the entire physical card on
+         * smaller nodes. Only nominal capacity includes a rounding tolerance.
+         * Other requests retain both their budget and the shared reserve. */
+        bool full_width=whole || (js->gres_per_node==ns->topo_gres_cnt_avail[t]);
+        int nominal=hw->vram_gib;
+        if(full_width && (n || shards || mode!=0)) LAB_DENY("full_busy")
+        if(vram>nominal || (!whole && vram>4*js->gres_per_node)) LAB_DENY("request_width")
+        if(full_width && vram==nominal) peak_mb-=1024;
+        /* The MPS client can allocate up to the entire 4 GiB shard budget.
+         * Keep the user's original request for full GPU and non-MPS paths. */
+        if(!full_width && mps==1){
+            if(js->gres_per_node>24)LAB_DENY("oversized")
+            peak_mb=(int)js->gres_per_node*4096;
+        }
+        if(free_mb<peak_mb+(int)held*4096+(full_width?0:2048)) LAB_DENY("vram")
+        bool extra=false;
+        bool mixed=n && (mode==3 || (mode==1 && mps==0) || (mode==2 && mps==1));
+        if(n){
+            if(mps!=0 && mps!=1) LAB_DENY("incompatible_mode")
+            if(mixed && compute_default!=1) LAB_DENY("mixed_compute_mode")
+            /* Every addition must pass live load admission. An unchanged
+             * group needs 2 minutes for ordinary sharing and 5 for overflow.
+             * Only a fresh matching forecast can bridge that gap for #4. */
+            if(!sig || observed>now || now-observed>25 || w<=0) LAB_DENY("load_missing")
+            if(load_state==2) LAB_DENY("load_warmup")
+            if(load_state==3) LAB_DENY("load_cpu")
+            if(load_state==4) LAB_DENY("load_gpu")
+            if(load_state==5) LAB_DENY("load_ram")
+            if(load_state!=1) LAB_DENY("load_missing")
+            if (!host_mb || !job->details) LAB_DENY("load_missing")
+            bool automatic = job->comment && strstr(job->comment, ";LAB_RAM=E2;");
+            bool elastic = job->comment && strstr(job->comment, ";LAB_RAM=E1;");
+            if (!lab_shared_ram(host_mb, left_mb, sampled_mb, allocated,
+                                job->details->pn_min_memory, automatic, elastic))
+                LAB_DENY(automatic ? "ram_auto_floor" : "ram_manual_floor")
+            extra=(low==1);
+            if(n>=4 && !extra) LAB_DENY("load_five")
+            if(n==3 && !extra && (!auto_mode || !lab_match(job,node,t,sig,false)))
+                LAB_DENY("fourth_unproven")
+            if(auto_mode){
+                if(n==1 && lab_match(job,node,t,sig,true)) LAB_DENY("poor_pair")
+                if(n==2 && !extra && lab_match(job,node,t,sig,true)) LAB_DENY("poor_trio")
+                /* Power and duty cycle rank candidates, never veto by magnitude. */
+                if(avg_w>0 && avg_sm>=0 && avg_sm<=100){w=avg_w;sm=avg_sm;}
+            }else{
+                if(!extra && !mps && n>=(manual==0?3:2)) LAB_DENY("manual_count")
+                double min_w = mps ? (manual==0?0.08:manual==1?0.10:0.45) :
+                                     (manual==0?0.13:manual==1?0.22:0.55);
+                double floor_w = mps ? (manual==0?25:manual==1?35:150) :
+                                       (manual==0?40:manual==1?75:180);
+                if(limit-w<min_w*limit || limit-w<floor_w) LAB_DENY("manual_power")
+                double power=1.0-(double)w/limit;
+                double idle=1.0-sm/100.0;
+                double blend=mps?0.85*power+0.15*idle:0.65*power+0.35*idle;
+                double eff=hw->compute;
+                if(manual==2 && eff*blend/(1+(mps?0.25:0.35)*n)<22.0) LAB_DENY("manual_efficiency")
+            }
+        }
+        double cap=whole?1.0:(double)ns->topo_gres_cnt_avail[t];
+        double space=whole?1.0:1.0-(shards+held)/cap;
+        double free_ratio=(double)free_mb/(total>0?total:nominal*1024);
+        if(space>free_ratio)space=free_ratio;
+        double power=w>=limit?0.0:1.0-(double)w/limit;
+        double dram=bw>=0 && bw<=100?1.0-bw/100.0:0.5;
+        double host=cpu>=0 && cpu<=100?1.0-cpu/100.0:0.5;
+        double bonus=lab_idle_bonus(queue,job,now,n,(unsigned)cap,
+              (unsigned)js->gres_per_node,held,auto_mode && mps==1 && !whole && claim<0);
+        /* Prefer an already occupied card only if the stable, five-minute
+         * low-load test passed and placement will not remove another fit.
+         * A free card that preserves a large slot still outranks this. */
+        if (claim<0 && n==1 && auto_mode && mps==1 && !whole && extra &&
+            queue.job && queue.job!=job->job_id && queue.priority>=job->priority &&
+            queue.demand>cap/2 && queue.demand<=cap && js->gres_per_node<queue.demand &&
+            (shards+held+queue.demand>cap || shards+held+queue.demand+js->gres_per_node<=cap))
+            bonus=3000.0;
+        double rank=bonus+300*space+250*power+2*(100-sm)+150*dram+100*host;
+        if(claim>=0)rank+=10000.0;
+        if(mixed)rank-=20000.0;
+        LAB_TRACE(" %d/%d:score=%.2f,free=%.3f,W=%d/%d,sm=%d,bw=%d,src=%d,cpu=%d,low=%d,retry=%d,mix=%d",t,physical,rank,space,w,limit,sm,bw,src,cpu,low,claim>=0,mixed)
+        /* Mixed cards form the last tier even if packing or retry points
+         * are large. Still rank by least contention within that tier. */
+        if(best<0 || (best_mixed && !mixed) || (best_mixed==mixed && rank>score)){
+            score=rank;best=t;best_mixed=mixed;
+        }
+    }
+#undef LAB_TRACE
+#undef LAB_DENY
+    info("lab-placement job=%u node=%s candidate=%d sample=%ld slots=%s",job->job_id,node,best,observed,logbuf);
+    return best;
+}
+
+static bool lab_active(void)
+{
+    char mode[24];
+    return lab_read(LAB_MODE_FILE,mode,sizeof(mode)) && !strncmp(mode,"enforce",7);
+}
+
+/* Auto RAM admission. The node reserves the unused part of every grant.
+ * Charge any newer Slurm allocations within this scheduling pass too. */
+static bool lab_ram_admit(job_record_t *job,const char *node,uint64_t allocated)
+{
+    if(!job->comment || !strstr(job->comment,";LAB_RAM=E2;")) return true;
+    char path[160],buf[180];
+    long stamp;
+    unsigned long long free_mb,base_mb;
+    if(strlen(node)>70 || strchr(node,'/')) return false;
+    snprintf(path,sizeof(path),"/run/lab-admission/%s",node);
+    if(!lab_read(path,buf,sizeof(buf)) ||
+       sscanf(buf,"v1 %ld %llu %llu",&stamp,&free_mb,&base_mb)!=3)
+        return false;
+    time_t now=time(NULL);
+    if(stamp>now+5 || stamp<now-50) return false;
+    uint64_t request=job->details->pn_min_memory;
+    if(!request || request==NO_VAL64 || (request & MEM_PER_CPU)) return false;
+    uint64_t newer=allocated>base_mb ? allocated-base_mb : 0;
+    return newer<=free_mb && request<=free_mb-newer;
+}
+
+static bool lab_filter(list_t *socks,job_record_t *job,const char *node,uint64_t allocated)
+{
+    if(!lab_active()) return true;
+    if(!lab_ram_admit(job,node,allocated)){info("lab-placement job=%u node=%s reject=ram_admission",job->job_id,node);return false;}
+    list_itr_t *it=list_iterator_create(socks);
+    sock_gres_t *sg;
+    bool ok=true;
+    while((sg=list_next(it))){
+        if(!sg->gres_state_job || !sg->gres_state_node) continue;
+        const char *name=sg->gres_state_job->gres_name;
+        gres_job_state_t *js=sg->gres_state_job->gres_data;
+        if(!name || !js || !js->gres_per_node || js->gres_per_node==NO_VAL64) continue;
+        bool whole=!strcmp(name,"gpu");
+        if(!whole && strcmp(name,"shard")) continue;
+        if(whole && js->gres_per_node!=1){
+            if(lab_reserved_mask(node) || lab_allowed_cards_for(job,node,js->gres_per_node)!=~0U){ok=false;break;}
+            continue;
+        }
+        if(whole && ((job->name && !strncmp(job->name,"legacy-gpu-hold-",16) &&
+           (job->user_id==0 || (job->user_id==@@DISPATCH_UID@@ && job->comment && strstr(job->comment,"LEGACY_HOLD=1;")))))) continue;
+        int best=lab_choose(sg,job,node,whole,allocated);
+        debug2("lab-filter job=%u node=%s result=%d",job->job_id,node,best);
+        if(best<0){ok=false;break;}
+        lab_restrict(sg->bits_any_sock,best);
+        for(int i=0;sg->bits_by_sock && i<sg->sock_cnt;i++) lab_restrict(sg->bits_by_sock[i],best);
+    }
+    list_iterator_destroy(it);
+    return ok;
+}

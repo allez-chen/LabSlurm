@@ -1,0 +1,9 @@
+[Unit]
+Description=Refresh Slurm shared directory views for new bindings and mounts
+[Timer]
+OnBootSec=20s
+OnUnitInactiveSec=45s
+AccuracySec=3s
+Unit=lab-share-guard.service
+[Install]
+WantedBy=timers.target

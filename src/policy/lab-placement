@@ -1,0 +1,7 @@
+#!/bin/bash
+set -eu
+[[ ${1:-} =~ ^[0-9]+$ ]] || { echo '用法 lab-placement JOBID'; exit 2; }
+echo '原始余片按 Slurm 槽位排列，未扣除保护限制。slot/物理GPU，candidate 为节点候选，-1 表示无可选卡。src 1 带宽，2 读写活跃，0 缺测。'
+/opt/lab-slurm/25.11.9/bin/sacct -Xj "$1" -o JobID,State,NodeList,Start,End
+/opt/lab-slurm/25.11.9/bin/squeue -h -j "$1" -o '%i %T %R' || :
+journalctl --no-pager -u slurmctld -u lab-auto-learn -g "lab-placement job=$1 " -o short-iso || echo '本控制器无选卡日志，检查主备切换、日志保留期和上游排队条件。'

@@ -1,0 +1,15 @@
+[Unit]
+Description=Lab Slurm Standby Web Dashboard & HA Broker (port 8766)
+After=network-online.target
+
+[Service]
+Type=simple
+Environment=LAB_WEB_PORTS=8766
+ExecStart=/usr/bin/python3 /opt/lab-slurm/web/server.py
+Restart=always
+RestartSec=3
+IPAddressDeny=any
+IPAddressAllow=127.0.0.0/8 ::1/128 @@LAN@@ @@PROXY_NET@@
+
+[Install]
+WantedBy=multi-user.target

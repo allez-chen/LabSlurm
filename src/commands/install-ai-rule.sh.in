@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Idempotent one-line installer for lab members' personal computers (Linux / macOS / WSL).
+# Configures Claude Code, OpenAI Codex, Antigravity/Gemini, and Cursor to read the lab GPU Slurm guide
+# before submitting jobs to @@ENDPOINT_IPS@@ (lab-gpu cluster).
+set -euo pipefail
+
+BEGIN_MARK="<!-- LAB-GPU-SLURM-RULE-BEGIN -->"
+END_MARK="<!-- LAB-GPU-SLURM-RULE-END -->"
+
+CORE=$(cat <<'RULE'
+# lab-gpu | VERSION: V0.4
+Only for the following nodes: @@ENDPOINT_IPS@@. Refresh http://@@VIP@@/llms.txt or /opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md before each cluster task. Check /api/status with curl --noproxy '*'. Include http://@@VIP@@ in job and usage reports without secrets.
+Verify the primary account and /shared. Use /shared/users/PRIMARY/{projects,envs}. Preserve existing paths and automatic output routing. Target the affected filesystem. Verify the backing pool and reclaimable space. For approved migrations follow /llms.txt. Prefer a verified lab-migrate service or dedicated rsync over SSH between storage hosts. Use ionice -c2 -n7 nice -n 15 at both ends where supported. Keep training NFS unchanged. Throttle only your transfer if it slows training.
+GPU: lab-submit --vram PLAN_GIB --type C|CG -- CMD. Default --cpus auto starts at 2 logical CPUs without history and can borrow or return one at a time. Use --cpus N when fixed cores are required. Plan from padded full-run process peaks. Shared VRAM caps are fixed. Blind IsaacLab uses C and shared_MPS=ON. Never launch directly except under the documented UPGRADE-DRAIN procedure.
+Before submission, trace required files through launchers and configs. Put repeated --input-file PATH checks and dedicated --out-dir parents before --. Run --dry-run, then --preflight-only with identical paths for MPS. Fix denied file reads without broad grants or disabling MPS.
+LAB-GPU-JOB-SAFETY-v1 / LAB-GPU-GOAL-SCOPE-v1: verify owner, authorization, job ID and live state. Protect unfinished jobs. ST retains resources. Never pause to free capacity, bypass a denial or cancel holds. Use lab-cancel only in scope. Stop and report if a duplicate left PD.
+RULE
+)
+RULE_BODY="$BEGIN_MARK
+$CORE
+$END_MARK"
+
+upsert_block() {
+  local target="$1"
+  mkdir -p "$(dirname "$target")"
+  touch "$target"
+  python3 - "$target" "$BEGIN_MARK" "$END_MARK" "$RULE_BODY" <<'PY'
+import sys
+from pathlib import Path
+path, b, e, body = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+txt = path.read_text(encoding="utf-8", errors="ignore")
+if b in txt and e in txt:
+    pre = txt[:txt.index(b)]
+    post = txt[txt.index(e) + len(e):]
+    new_txt = pre.rstrip("\n") + ("\n\n" if pre.strip() else "") + body + "\n" + post.lstrip("\n")
+else:
+    new_txt = (txt.rstrip("\n") + "\n\n" if txt.strip() else "") + body + "\n"
+path.write_text(new_txt, encoding="utf-8")
+PY
+  echo "[OK] Updated $target"
+}
+
+# 1. Claude Code
+upsert_block "$HOME/.claude/CLAUDE.md"
+
+# 2. OpenAI Codex
+upsert_block "$HOME/.codex/AGENTS.md"
+
+# 3. Antigravity / Gemini conditional global rule
+mkdir -p "$HOME/.gemini/config/rules"
+{
+  printf '%s\n' '---' 'trigger: model_decision' 'description: lab-gpu Slurm jobs on @@ENDPOINT_NAMES@@ (@@ENDPOINT_IPS@@).' '---' "$CORE"
+} > "$HOME/.gemini/config/rules/lab-gpu-slurm.md"
+if [[ -d "$HOME/.cursor" ]]; then
+  mkdir -p "$HOME/.cursor/rules"
+  printf '%s\n' '---' 'description: lab-gpu Slurm operations on @@ENDPOINT_IPS@@.' 'alwaysApply: false' '---' "$CORE" > "$HOME/.cursor/rules/lab-gpu-slurm.mdc"
+fi
+echo "[OK] lab-gpu rules installed."

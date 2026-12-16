@@ -1,0 +1,452 @@
+"""Private per-job alerts. Share the job-events snapshot, never read a job's files."""
+
+import collections
+import json
+import math
+import re
+import threading
+import time
+from pathlib import Path
+
+# One sacct request per lab_job_events cache period, even with concurrent pages.
+_snapshot_lock = threading.Lock()
+_cached = None
+_gpu_lock = threading.Lock()
+_gpu = {}
+_GIB = 1024**3
+_MAX_AGE = 60
+
+
+def _key(j, uid, account, submitted, start, node, restart):
+    return (j, uid, account, submitted, start, node, restart)
+
+
+def snapshot(api):
+    """Attach minimal private metadata to the web-only view of je.snapshot.
+
+    Slurm's Comment can be empty after a job exits. Inspect only the final
+    broker-supplied label of SubmitLine for dispatcher jobs. Discard that field,
+    job names and raw arguments before attaching any data to the cache.
+    """
+    global _cached
+    je = api['je']
+    extra = {}
+
+    def fetch(cmd, timeout):
+        if not cmd[-1].endswith(',Restarts,JobName'):
+            return api['run_cmd'](cmd, timeout=timeout)
+        fields = cmd[-1] + ',AllocTRES,SubmitLine'
+        raw = api['run_cmd']([*cmd[:-1], fields], timeout=timeout)
+        if raw.startswith('ERR:'):
+            return raw
+        clean = []
+        for line in raw.splitlines():
+            p = line.split('|', 17)
+            # Broker forbids separators inside job names. Never trust a
+            # user-supplied command or job name for dispatch ownership.
+            clean.append('|'.join(p[:16]))
+            if len(p) != 18 or not p[14].isdigit() or p[15].startswith('legacy-gpu-hold-'):
+                continue
+            owner = p[1]
+            mode = ''
+            mps = None
+            target = ''
+            if p[2] == '@@DISPATCH_UID@@':
+                if p[1] != '_labdispatch':
+                    continue
+                owner = api['billing_id'].dispatch_owner(p[17])
+                if not owner:
+                    continue
+                tag = p[17].rsplit('--comment=', 1)[-1]
+                mt = re.match(r'^LAB_OWNER=([A-Za-z0-9_.-]+);LAB_TARGET=([A-Za-z0-9_.-]+);', tag)
+                if not mt or mt[1] != owner:
+                    continue
+                target = mt[2]
+                mps = ';LAB_MPS=1;' in tag
+                mode = 'auto' if ';LAB_RAM=E2;' in tag else ('manual' if ';LAB_RAM=E1;' in tag else '')
+                if ';LAB_TIER=2;' in tag:
+                    mps = None  # Heavy can reserve extra shards to cover compute.
+            if not p[0].isdigit() or not re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', owner or ''):
+                continue
+            tres = dict(v.split('=', 1) for v in p[16].split(',') if '=' in v)
+            key = _key(p[0], p[2], p[3], je.epoch(p[6]), je.epoch(p[7]), p[10], int(p[14]))
+            extra[key] = (owner, target, tres.get('mem', ''), tres.get('gres/shard', ''), mps, mode)
+        return '\n'.join(clean)
+
+    with _snapshot_lock:
+        base = je.snapshot(fetch, api['SLURM_BIN'])
+        if _cached is not None and _cached[0] is base:
+            return _cached[1]
+        # Preserve public event rendering. Private ownership never falls back
+        # to the billing account when the existing snapshot lacks evidence.
+        # Preserve the submitted identity in the personal recent list, even
+        # where two identities intentionally share a billing account.
+        rows = {}
+        for jid, row in base.get('rows', {}).items():
+            meta = extra.get(
+                _key(
+                    row['j'],
+                    row['uid'],
+                    row['acct'],
+                    row['sub'],
+                    row['start'],
+                    row['node'],
+                    row['restart'],
+                )
+            )
+            rows[jid] = (
+                dict(row, owner=meta[0])
+                if meta and row['uid'] == '@@DISPATCH_UID@@'
+                else row
+            )
+        view = dict(base, rows=rows, _job_meta=extra)
+        _cached = (base, view)
+        return view
+
+
+def observe(payload):
+    """Called only on an authenticated node telemetry post, not on page views.
+
+    One counter per live MPS client job. Unknown attribution, multi-client jobs,
+    missing data, a PID change or a gap invalidates the continuous sample window.
+    """
+    try:
+        _observe(payload)
+    except (KeyError, ValueError, OverflowError, TypeError, AttributeError):
+        return
+
+
+def _observe(payload):
+    node = payload['node']
+    if not isinstance(node, str) or not payload.get('apps_query_ok') or not payload.get('probe_ok'):
+        return
+    now = time.time()
+    ts = float(payload['data_timestamp'])
+    if not -3 <= now - ts <= _MAX_AGE:
+        return
+    samples = collections.defaultdict(list)
+    for card in payload['gpus']:
+        total = float(card['mem_total_mib']) / 1024
+        for proc in card.get('slurm_pids', []):
+            j = str(proc.get('job_id', ''))
+            if not re.fullmatch('[1-9][0-9]{0,8}', j):
+                continue
+            samples[j].append(
+                (
+                    card['uuid'],
+                    int(proc['pid']),
+                    proc.get('type', ''),
+                    float(proc['mem_mib']) / 1024,
+                    total,
+                )
+            )
+    with _gpu_lock:
+        for key in list(_gpu):
+            if now - _gpu[key]['ts'] > _MAX_AGE or (
+                key[0] == node and key[1] not in samples and _gpu[key]['ts'] < ts
+            ):
+                del _gpu[key]
+        for j, clients in samples.items():
+            key = (node, j)
+            prev = _gpu.get(key, {})
+            if prev.get('ts', 0) >= ts:
+                continue
+            uuid, pid, kind, used, total = clients[0]
+            if (
+                len(clients) != 1
+                or not uuid
+                or pid < 1
+                or not 0 < used <= total <= 100
+                or 'M' not in kind.split('+')
+                or not set(kind.split('+')) <= {'M', 'C', 'G'}
+            ):
+                _gpu.pop(key, None)
+                continue
+            ident = (uuid, pid, total)
+            if prev.get('identity') != ident or ts - prev['ts'] > 45:
+                prev = dict(identity=ident, first=ts, count=0, peak=0, recent=[])
+            _gpu[key] = dict(
+                identity=ident,
+                first=prev['first'],
+                count=prev['count'] + 1,
+                ts=ts,
+                peak=max(prev['peak'], used),
+                recent=(prev['recent'] + [(ts, used)])[-3:],
+            )
+        if len(_gpu) > 4096:
+            _gpu.clear()
+
+
+def _verified(sess, bindings, states):
+    if not sess or not sess.get('is_personal'):
+        return False
+    p, home, login, uid = (sess.get(k) for k in ('primary_user', 'login_node', 'login_user', 'uid'))
+    if not p or not login or home not in states or type(uid) is not int or not 1000 <= uid < 60000:
+        return False
+    if states[home].get('user_uids', {}).get(login) != uid:
+        return False
+    matched = [
+        k
+        for k, v in bindings.items()
+        if home in v and (v[home].get('user') == login or v[home].get('uid') == uid)
+    ]
+    if p in bindings:
+        linked = bindings[p].get(home, {})
+        return matched == [p] and linked.get('uid') == uid and linked.get('user') == login
+    return p == login and not matched and not any(k.lower() == p.lower() for k in bindings)
+
+
+def _owned(sess, x, meta, bindings, states, billing):
+    primary = sess['primary_user']
+    account = x['acct']
+    if account not in billing.accounts('u_' + primary.lower()):
+        return False
+    node = x['node']
+    # Cancellations while waiting have no node identity. Only a final broker
+    # label and a verified session are evidence of ownership in that case.
+    if x['st'] == 'CANCELLED' and node in ('None assigned', 'None', '(null)', ''):
+        if x['uid'] != '@@DISPATCH_UID@@' or meta[0] != primary:
+            return False
+        names = {v['user'] for v in bindings.get(primary, {}).values()}
+        return meta[1] in names | {'auto', sess['login_user']}
+    if node not in states:
+        return False
+    if primary in bindings:
+        bound = bindings[primary].get(node, {})
+    elif node == sess['login_node']:
+        bound = dict(user=sess['login_user'], uid=sess['uid'])
+    else:
+        return False
+    login = bound.get('user')
+    if (
+        not login
+        or type(bound.get('uid')) is not int
+        or states[node].get('user_uids', {}).get(login) != bound['uid']
+    ):
+        return False
+    if x['uid'] == '@@DISPATCH_UID@@':
+        return meta[0] == primary and meta[1] in ('auto', login)
+    return meta[0] == login and str(bound['uid']) == x['uid']
+
+
+def _alert(x, group, title, text, kind='warn'):
+    j = x['j']
+    if group.startswith(('ram', 'gpu')):
+        href, cta = '/jobs?mine=1#job-' + j, '查看作业'
+    else:
+        href, cta = '/account?job=' + j + '#job-history', '查看记录'
+    key = f"{group}-{j}-{x['sub']}-{x['start']}-{x['restart']}"
+    return dict(
+        id=key,
+        title='作业 #' + j + ' ' + title,
+        detail=text,
+        kind=kind,
+        href=href,
+        cta=cta,
+        job=j,
+        group=group,
+        dismiss='忽略',
+    )
+
+
+def _memory(x, meta, ram, now, api):
+    if not ram or not -5 <= now - ram['ts'] <= _MAX_AGE or ram['ts'] < x['start']:
+        return
+    limit = api['lab_ram'].memory(meta[2], 1)
+    _, peak, hits = ram['items'][x['j']]
+    if not peak or not limit or not 0 < peak / _GIB < 65536:
+        return
+    peak /= _GIB
+    waiting = False
+    if meta[5]:
+        elastic = ram['items'].get('_elastic', {})
+        grant = elastic.get('jobs', {}).get(x['j'], {})
+        if (
+            grant.get('start') == x['start']
+            and grant.get('account') == x['acct']
+            and elastic.get('node') == x['node']
+            and -5 <= now - elastic.get('ts', 0) <= _MAX_AGE
+        ):
+            waiting = grant.get('waiting', False)
+        if waiting:
+            return _alert(
+                x,
+                'ram-wait',
+                '正在等待内存扩容',
+                f'主机内存申请 {limit:g} GiB，峰值 {peak:.1f} GiB。请留意节点可用内存。',
+            )
+        if meta[5] == 'auto' and not hits:
+            return
+    if hits:
+        return _alert(
+            x,
+            'ram-limit',
+            '曾触及主机内存限制',
+            f'已记录峰值 {peak:.1f} GiB。请核对内存用量及扩容记录。',
+        )
+    if peak / limit < 0.90:
+        return
+    return _alert(
+        x,
+        'ram-high',
+        '主机内存接近申请量' if peak < limit else '已使用弹性内存',
+        f'申请 {limit:g} GiB，迄今峰值 {peak:.1f} GiB。下次可考虑 {math.ceil(max(peak*1.3,peak+2))} GiB。',
+    )
+
+
+def _completed_memory(x, meta, api, cache):
+    """Use the learner's finalized cgroup peak only for this verified job attempt."""
+    if x['st'] != 'COMPLETED' or meta[5] == 'auto' or not x['start'] or x['elapsed'] < 900:
+        return
+    try:
+        if 'past' not in cache:
+            cache['past'] = {}
+            cache['past'] = json.loads(Path('/var/lib/lab-auto/history.json').read_bytes())['past']
+        record = cache['past'].get(f"{x['j']}_{x['start']}", {})
+        if record.get('ram_ok') is not True or record.get('pressure'):
+            return
+        if record['end'] != x['start'] + x['elapsed'] or abs(record['end'] - x['end']) > 2:
+            return
+        limit = api['lab_ram'].memory(meta[2], 1)
+        peak = float(record['peak'])
+        if not 0 < peak < limit / 2 or record['req'] != limit:
+            return
+        style, note = api['lab_ram'].advice(limit, peak, 0, x['elapsed'], completed=True)
+        if style == 'warn':
+            return f'主机内存申请 {limit:g} GiB，采样峰值 {peak:.1f} GiB。{note}。'
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return
+
+
+def _vram(x, meta, widths, now):
+    if not meta[4] or not meta[3].isdigit():
+        return
+    count = int(meta[3])
+    slots = widths.get(x['node'], 0)
+    if not 0 < count < slots:
+        return
+    with _gpu_lock:
+        r = _gpu.get((x['node'], x['j']))
+    if not r or not -3 <= now - r['ts'] <= _MAX_AGE or r['first'] < x['start']:
+        return
+    capacity = r['identity'][2]
+    unit = round(capacity / slots)
+    if unit not in (2, 4) or abs(capacity - unit * slots) > 1:
+        return
+    quota = unit * count
+    if r['peak'] > quota * 1.05:
+        return
+    recent = r['recent']
+    if (
+        len(recent) == 3
+        and recent[-1][0] - recent[0][0] >= 20
+        and min(value for _, value in recent) >= 0.9 * quota
+    ):
+        return _alert(
+            x,
+            'gpu-high',
+            '显存接近 MPS 上限',
+            f'连续 3 次采样均达到配额的 90%，当前 {recent[-1][1]:.1f} / {quota} GiB。请留意显存余量。',
+        )
+    if (
+        r['first'] - x['start'] <= 120
+        and r['ts'] - r['first'] >= 900
+        and r['count'] >= 45
+        and r['peak'] < quota * 0.5
+        and max(1.3 * r['peak'], r['peak'] + 2) <= quota - unit
+    ):
+        return _alert(
+            x,
+            'gpu-low',
+            '可复核显存预留',
+            f'配额 {quota} GiB，进程采样峰值 {r["peak"]:.1f} GiB。请覆盖评估、保存等阶段后再决定是否减少。',
+        )
+
+
+def _build(sess, api):
+    if not sess or not sess.get('is_personal'):
+        return []
+    now = int(time.time())
+    bindings = api['load_bindings']().get('users', {})
+    states = {}
+    for n in api['NODES']:
+        try:
+            row = json.loads((Path(api['STATE_DIR']) / (n + '.json')).read_text())
+            if row.get('node') == n and -5 <= now - row['timestamp'] <= 120:
+                states[n] = row
+        except (OSError, KeyError, TypeError, AttributeError, ValueError):
+            continue
+    if not _verified(sess, bindings, states):
+        return []
+    je = api['je']
+    snap = snapshot(api)
+    if snap.get('error'):
+        return []
+    finished = []
+    warnings = []
+    widths = api['get_shards_per_gpu_map']()
+    ram = {}
+    history = {}
+    for x in snap.get('rows', {}).values():
+        try:
+            key = _key(x['j'], x['uid'], x['acct'], x['sub'], x['start'], x['node'], x['restart'])
+            meta = snap.get('_job_meta', {}).get(key)
+            if not meta or not _owned(sess, x, meta, bindings, states, api['billing_id']):
+                continue
+            if x['st'] == 'RUNNING' and x['start'] and not x['end']:
+                n = x['node']
+                if n not in ram:
+                    try:
+                        ram[n] = json.loads((api['lab_ram'].PRIVATE / (n + '.json')).read_text())
+                    except (OSError, ValueError):
+                        ram[n] = {}
+                for fn, args in (
+                    (_memory, (x, meta, ram[n], now, api)),
+                    (_vram, (x, meta, widths, now)),
+                ):
+                    try:
+                        notice = fn(*args)
+                    except (KeyError, ValueError, TypeError, OverflowError, AttributeError, IndexError):
+                        continue
+                    if notice:
+                        warnings.append(notice)
+            else:
+                events = snap.get('events', {}).get(x['j'], ())
+                result = je.visible_result(x, events, now)
+                if not result:
+                    continue
+                outcome, until = result
+                title, tone = {
+                    'done': ('已完成', 'ok'),
+                    'cancel': ('已取消', 'info'),
+                    'failed': ('运行失败', 'error'),
+                }[outcome]
+                detail = je.classification(x, events)[0] if outcome == 'failed' else ''
+                item = _alert(x, outcome, title, detail, tone)
+                item.update(ended=x['end'], until=until)
+                if outcome == 'done':
+                    review = _completed_memory(x, meta, api, history)
+                    if review:
+                        item.update(detail=review, ram_review=True)
+                finished.append((x['end'], int(x['j']), item))
+        except (KeyError, ValueError, TypeError, OverflowError, AttributeError, IndexError):
+            continue
+    finished.sort(key=lambda v: v[:2], reverse=True)
+    return warnings + [v[2] for v in finished]
+
+
+def build(sess, api):
+    """Keep malformed or unavailable telemetry out of the request's failure path."""
+    try:
+        return _build(sess, api)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        AttributeError,
+        TypeError,
+        IndexError,
+        OverflowError,
+        RuntimeError,
+    ):
+        return []

@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+cmd=$(basename "$0")
+cat >&2 <<MSG
+[lab-gpu] Direct '$cmd' on compute node ($(hostname -s)) is disabled (AllocNodes=@@HEAD@@) to prevent cross-server UID collision.
+-> Use 'lab-submit --vram <PEAK_GB> --compute light|normal|heavy --type C|CG -- <command>' directly on this machine (it safely forwards via controller @@HEAD@@ / @@HEAD_IP@@ with your bound account!),
+   or submit on @@HEAD_IP@@ (@@HEAD@@).
+-> Guide: /shared/AGENT_SLURM_GUIDE.md  |  http://@@DOMAIN@@/docs
+MSG
+exit 1

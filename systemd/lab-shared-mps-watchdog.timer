@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic 15s Health Check for Shared _labmps NVIDIA MPS Daemons
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=15s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

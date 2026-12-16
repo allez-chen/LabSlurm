@@ -1,0 +1,86 @@
+{
+  "rtx5090": {
+    "gpu_model": "RTX 5090",
+    "gres_type": "rtx_5090",
+    "arch": "blackwell",
+    "vram_gib": 32,
+    "gpus": 4,
+    "sockets": 1,
+    "cores_per_socket": 16,
+    "threads_per_core": 2,
+    "memory_mib": 120000,
+    "request_limit_gib": 117,
+    "compute": 70,
+    "placement_compute": 70,
+    "weight": 10,
+    "billing": {
+      "gpu": 100.0,
+      "shard": 12.5,
+      "cpu": 12.5,
+      "mem": 3.33
+    }
+  },
+  "pro6000": {
+    "gpu_model": "PRO 6000",
+    "gres_type": "pro6000",
+    "arch": "blackwell",
+    "vram_gib": 96,
+    "gpus": 4,
+    "sockets": 1,
+    "cores_per_socket": 24,
+    "threads_per_core": 2,
+    "memory_mib": 245000,
+    "request_limit_gib": 240,
+    "compute": 46,
+    "placement_compute": 46,
+    "weight": 20,
+    "billing": {
+      "gpu": 136.0,
+      "shard": 5.67,
+      "cpu": 11.33,
+      "mem": 2.27
+    }
+  },
+  "ada6000": {
+    "gpu_model": "RTX 6000 Ada",
+    "gres_type": "rtx_6000_ada",
+    "arch": "ada",
+    "vram_gib": 48,
+    "gpus": 2,
+    "sockets": 1,
+    "cores_per_socket": 32,
+    "threads_per_core": 2,
+    "memory_mib": 120000,
+    "request_limit_gib": 117,
+    "compute": 39,
+    "placement_compute": 39,
+    "weight": 30,
+    "billing": {
+      "gpu": 84.0,
+      "shard": 7.0,
+      "cpu": 2.63,
+      "mem": 1.44
+    }
+  },
+  "rtx5090d": {
+    "gpu_model": "RTX 5090 D",
+    "gres_type": "rtx_5090_d",
+    "arch": "blackwell",
+    "vram_gib": 32,
+    "gpus": 1,
+    "sockets": 8,
+    "cores_per_socket": 1,
+    "threads_per_core": 1,
+    "memory_mib": 58000,
+    "request_limit_gib": 56,
+    "compute": 76,
+    "placement_compute": 70,
+    "weight": 12,
+    "billing": {
+      "gpu": 104.0,
+      "shard": 13.0,
+      "cpu": 13.0,
+      "mem": 1.86
+    }
+  }
+}

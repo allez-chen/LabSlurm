@@ -1,0 +1,106 @@
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static volatile unsigned char g_checked = 0;
+
+static ssize_t read_small_file(const char *path, char *buf, size_t cap) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, buf, cap - 1);
+    close(fd);
+    if (n < 0) return -1;
+    buf[n] = '\0';
+    return n;
+}
+
+static void write_all_stderr(const char *msg, size_t len) {
+    while (len > 0) {
+        ssize_t w = write(2, msg, len);
+        if (w <= 0) break;
+        msg += w;
+        len -= (size_t)w;
+    }
+}
+
+static void maybe_notify_or_enforce(void) {
+    if (__atomic_exchange_n(&g_checked, 1, __ATOMIC_SEQ_CST)) {
+        return;
+    }
+    uid_t u = getuid();
+    uid_t eu = geteuid();
+    if (u < 1000 || eu < 1000 || u != eu) {
+        return;
+    }
+    const char *sup = getenv("LAB_SUPPRESS_NOTICE");
+    if (sup && sup[0] == '1' && sup[1] == '\0') {
+        return;
+    }
+    char comm[64];
+    if (read_small_file("/proc/self/comm", comm, sizeof(comm)) > 0) {
+        if (strncmp(comm, "nvidia-smi", 10) == 0) {
+            return;
+        }
+    }
+    char cg[4096];
+    if (read_small_file("/proc/self/cgroup", cg, sizeof(cg)) > 0) {
+        if (strstr(cg, "slurm") != NULL) {
+            return;
+        }
+    }
+    char mode[64];
+    int enforce = 0;
+    if (read_small_file("/etc/slurm/cuda_hook_mode", mode, sizeof(mode)) > 0) {
+        if (strncmp(mode, "off", 3) == 0) {
+            return;
+        }
+        if (strncmp(mode, "enforce", 7) == 0) {
+            const char *byp = getenv("LAB_SLURM_BYPASS");
+            if (!(byp && byp[0] == '1' && byp[1] == '\0')) {
+                enforce = 1;
+            }
+        }
+    }
+    static const char notice_msg[] =
+        "\n[lab-gpu | VERSION: V0.4 | http://@@VIP@@/ ] Unmanaged GPU init. Read /opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md (UPGRADE-DRAIN exception).\n"
+        "lab-submit --vram PLAN_GIB --type C|CG -- CMD (defaults: --compute auto --mem auto)\n";
+    static const char block_msg[] =
+        "\n[lab-gpu | VERSION: V0.4 | http://@@VIP@@/ ] Unmanaged GPU execution blocked. Do not retry directly. Read /opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md.\n"
+        "lab-submit --vram PLAN_GIB --type C|CG -- CMD (defaults: --compute auto --mem auto)\n";
+    if (enforce) {
+        write_all_stderr(block_msg, sizeof(block_msg) - 1);
+        _exit(99);
+    }
+    write_all_stderr(notice_msg, sizeof(notice_msg) - 1);
+}
+
+void *dlopen(const char *filename, int flags) {
+    static void *(*real_dlopen)(const char *, int) = NULL;
+    if (!real_dlopen) {
+        real_dlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+    }
+    if (filename) {
+        const char *base = strrchr(filename, '/');
+        base = base ? base + 1 : filename;
+        if (strncmp(base, "libcuda.so", 10) == 0) {
+            maybe_notify_or_enforce();
+        }
+    }
+    return real_dlopen ? real_dlopen(filename, flags) : NULL;
+}
+
+int cuInit(unsigned int flags) {
+    maybe_notify_or_enforce();
+    int (*real_cuInit)(unsigned int) = (int (*)(unsigned int))dlsym(RTLD_NEXT, "cuInit");
+    if (!real_cuInit) {
+        void *(*real_dlopen)(const char *, int) = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+        if (real_dlopen) {
+            void *h = real_dlopen("libcuda.so.1", RTLD_LAZY);
+            if (h) real_cuInit = (int (*)(unsigned int))dlsym(h, "cuInit");
+        }
+    }
+    return real_cuInit ? real_cuInit(flags) : 100;
+}

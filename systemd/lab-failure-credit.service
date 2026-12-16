@@ -1,0 +1,13 @@
+[Unit]
+Description=Match confirmed Slurm node failures to a single new GPU job
+After=slurmctld.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab-failure-credit.py
+StateDirectory=lab-failure-credit
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+TimeoutStartSec=28

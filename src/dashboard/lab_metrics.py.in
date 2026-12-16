@@ -1,0 +1,353 @@
+"""Stateless resource, accounting and time formatting for the web and metrics endpoints."""
+
+import html
+import time
+
+PER_USER_NODES = frozenset(@@PER_USER_NODES@@)
+
+
+def split_gpu_procs(g):
+    # Filter out idle <2.5 GiB & <5% util CUDA context stubs, matching lab-legacy-gpu-guard.py & lab-submit.
+    slr = g.get("slurm_pids", [])
+    leg = g.get("legacy_pids", [])
+    if slr:
+        active_leg = [x for x in leg if x.get("mem_mib", 0.0) >= 2560.0]
+        stub_leg = [x for x in leg if x.get("mem_mib", 0.0) < 2560.0]
+    else:
+        leg_mib = sum(x.get("mem_mib", 0.0) for x in leg)
+        is_act = bool(leg) and (leg_mib >= 2560.0 or g.get("util_gpu", 0.0) >= 5.0)
+        active_leg = leg if is_act else []
+        stub_leg = [] if is_act else leg
+    return slr, active_leg, stub_leg
+
+
+def render_metrics(st):
+    lines = [
+        "# HELP slurm_lab_gpu_total Total GPUs per node",
+        "# TYPE slurm_lab_gpu_total gauge",
+        "# HELP slurm_lab_gpu_legacy_busy GPUs with active non-Slurm compute processes",
+        "# TYPE slurm_lab_gpu_legacy_busy gauge",
+        "# HELP slurm_lab_gpu_slurm_busy GPUs with active Slurm compute processes",
+        "# TYPE slurm_lab_gpu_slurm_busy gauge",
+        "# HELP slurm_lab_gpu_util_percent GPU utilization percent",
+        "# TYPE slurm_lab_gpu_util_percent gauge",
+        "# HELP slurm_lab_gpu_power_watts GPU power draw in watts",
+        "# TYPE slurm_lab_gpu_power_watts gauge",
+        "# HELP slurm_lab_jobs_count Current Slurm jobs by state",
+        "# TYPE slurm_lab_jobs_count gauge",
+    ]
+    for n, nd in st["nodes"].items():
+        gpus = nd.get("gpus", [])
+        lines.append(f'slurm_lab_gpu_total{{node="{n}"}} {len(gpus)}')
+        lines.append(
+            f'slurm_lab_gpu_legacy_busy{{node="{n}"}} {sum(1 for g in gpus if not g.get("slurm_pids") and split_gpu_procs(g)[1])}'
+        )
+        lines.append(
+            f'slurm_lab_gpu_slurm_busy{{node="{n}"}} {sum(1 for g in gpus if g.get("slurm_pids"))}'
+        )
+        for g in gpus:
+            idx = g["index"]
+            lines.append(f'slurm_lab_gpu_util_percent{{node="{n}",gpu="{idx}"}} {g.get("util_gpu", 0)}')
+            lines.append(f'slurm_lab_gpu_power_watts{{node="{n}",gpu="{idx}"}} {g.get("power_w", 0)}')
+    run_cnt = sum(
+        1 for j in st["jobs"] if j["state"] == "R" and not j["name"].startswith("legacy-gpu-hold-")
+    )
+    st_cnt = sum(
+        j["state"] == "ST" and not j["name"].startswith("legacy-gpu-hold-") for j in st["jobs"]
+    )
+    lines.append(f'slurm_lab_jobs_count{{state="stopped"}} {st_cnt}')
+    hold_cnt = sum(
+        1 for j in st["jobs"] if j["state"] == "R" and j["name"].startswith("legacy-gpu-hold-")
+    )
+    pd_cnt = sum(1 for j in st["jobs"] if j["state"] == "PD")
+    lines.append(f'slurm_lab_jobs_count{{state="running"}} {run_cnt}')
+    lines.append(f'slurm_lab_jobs_count{{state="legacy_hold"}} {hold_cnt}')
+    lines.append(f'slurm_lab_jobs_count{{state="pending"}} {pd_cnt}')
+    return "\n".join(lines) + "\n"
+
+
+def short_gpu_model(raw_name):
+    s = (raw_name or "").strip()
+    if "PRO 6000" in s:
+        return "RTX PRO 6000 Max-Q"
+    if "5090 D" in s:
+        return "RTX 5090 D"
+    if "5090" in s:
+        return "RTX 5090"
+    if "6000 Ada" in s:
+        return "RTX 6000 Ada"
+    for pref in ("NVIDIA GeForce ", "NVIDIA ", "GeForce "):
+        if s.startswith(pref):
+            s = s[len(pref) :]
+    return s or "GPU"
+
+
+def dual_meter(used, total, reserved, note, *, host=False):
+    actual = (100.0 * used / total) if (used is not None and total) else None
+    tone = "err" if (actual or 0.0) >= 90.0 else ("warn" if (actual or 0.0) >= 78.0 else "info")
+    pct_cls = f" {tone}" if tone in ("warn", "err") else ""
+    if actual is None:
+        if host:
+            return (
+                '<div class="host-stat dual-meter">'
+                '<div class="host-top num">'
+                '<span class="host-lhs"><span class="host-lbl">内存</span> <span class="host-detail">等待采样</span></span>'
+                ' <span class="host-rhs"><span class="host-pct mono">—</span></span>'
+                '</div><div class="dual-track"></div></div>'
+            )
+        return (
+            '<td class="meter-cell dual-meter">'
+            '<div class="meter-top num"><span class="mono" style="color:var(--text-muted)">暂无采样</span>'
+            '<span class="host-rhs"><span class="host-pct mono">—</span></span></div>'
+            '<div class="dual-track"></div></td>'
+        )
+    u_s = f"{used:.0f}" if (host and used >= 100.0) else f"{used:.1f}"
+    t_s = f"{total:.0f}" if (host and total >= 100.0) else f"{total:.1f}"
+    amount = f"{u_s} / {t_s} GiB"
+    tip = f"实际占用 {used:.1f} / {total:.1f} GiB ({actual:.1f}%) · {note}"
+    r_w = min(100.0, max(0.0, float(reserved))) if reserved is not None else None
+    a_w = min(100.0, max(1.5 if actual > 0.2 else 0.0, float(actual)))
+
+    def bar(kind, pct):
+        return "" if pct is None else f'<i class="{kind}" style="width:{pct:.3f}%"></i>'
+
+    tick = (
+        f'<i class="tick" style="left:{min(99.7, r_w):.3f}%"></i>'
+        if (r_w is not None and 0.0 < r_w <= actual)
+        else ""
+    )
+    if host:
+        sub_html = (
+            f'<span class="host-sub">已提交 <span class="mono">{r_w:.0f}%</span> · </span>'
+            if r_w is not None
+            else ""
+        )
+        return (
+            f'<div class="host-stat dual-meter {tone}" title="{html.escape(tip, quote=True)}">'
+            f'<div class="host-top num">'
+            f'<span class="host-lhs"><span class="host-lbl">内存</span> <span class="host-detail mono">{html.escape(amount)}</span></span>'
+            f' <span class="host-rhs">{sub_html}<span class="host-pct mono{pct_cls}">{actual:.1f}%</span></span>'
+            f'</div>'
+            f'<div class="dual-track">{bar("reserve", r_w)}{bar("used", a_w)}{tick}</div></div>'
+        )
+    show_sub = (r_w is not None) and (actual >= 0.5 or r_w >= 0.5)
+    sub_html = (
+        f'<span class="host-sub">已提交 <span class="mono">{r_w:.0f}%</span> · </span>'
+        if show_sub
+        else ""
+    )
+    return (
+        f'<td class="meter-cell dual-meter {tone}" title="{html.escape(tip, quote=True)}">'
+        f'<div class="meter-top num">'
+        f'<span class="mono">{html.escape(amount)}</span>'
+        f'<span class="host-rhs">{sub_html}<span class="host-pct mono{pct_cls}">{actual:.0f}%</span></span>'
+        f'</div>'
+        f'<div class="dual-track">{bar("reserve", r_w)}{bar("used", a_w)}{tick}</div></td>'
+    )
+
+
+def gpu_memory_meter(g, valid):
+    slot = g.get("slurm_alloc") or {}
+    shards = (g.get("colocate") or {}).get("max_shards", 0)
+    total = g.get("mem_total_mib", 0) / 1024
+    actual = g.get("mem_used_mib", 0) / 1024 if valid else None
+    if not g.get("allocation_verified") or not shards:
+        return dual_meter(actual, total, None, "Slurm 分配数据待核对")
+    used = shards if slot.get("exclusive") else slot.get("used_shards", 0)
+    reason = (
+        "整卡存量保护" if slot.get("hold_jids") else "整卡独占" if slot.get("exclusive") else "分片分配"
+    )
+    tip = f"Slurm {reason} · 已提交 {used}/{shards} 片，折合约 {total*used/shards:.1f} GiB · 按分片比例折算"
+    return dual_meter(actual, total, 100 * used / shards, tip)
+
+
+def _disk_usage(nd, key, disk):
+    """Prefer the same fresh mount reading that triggered the storage banner."""
+    used, free = disk.get("used", 0), disk.get("available", 0)
+    guard = nd.get("storage") or {}
+    reading = (guard.get("disks") or {}).get(key) or {}
+    available = reading.get("available_bytes")
+    stamp = guard.get("timestamp")
+    capacity = used + free
+    if (
+        disk.get("path") and reading.get("path") == disk["path"]
+        and reading.get("level") in ("warn", "block", "ok")
+        and isinstance(stamp, (int, float)) and -5 <= time.time() - stamp <= 120
+        and type(available) is int and 0 <= available <= capacity
+    ):
+        return capacity - available, available
+    return used, free
+
+
+def render_host_metrics(nd, node_name="", slurm_node=None):
+    metrics = nd.get("host_metrics") or {}
+    age = time.time() - float(metrics.get("sampled_at") or 0)
+    fresh = -5 <= age <= 90
+    cells = []
+
+    def _fmt_cap(b):
+        val = float(b or 0)
+        if val >= 1024**4:
+            v = val / (1024**4)
+            return f"{v:.1f} TiB" if v >= 10.0 else f"{v:.2f} TiB"
+        if val >= 1024**3:
+            v = val / (1024**3)
+            return f"{v:.0f} GiB" if v >= 100.0 else f"{v:.1f} GiB"
+        return fmt_bytes(val)
+
+    def meter(label, pct, detail, tip, sub_html=""):
+        if not fresh or pct is None:
+            msg = "数据已过期" if (not fresh and metrics) else "等待采样"
+            cells.append(
+                f'<div class="host-stat"><div class="host-top">'
+                f'<span class="host-lhs"><span class="host-lbl">{label}</span> <span class="host-detail">{msg}</span></span>'
+                f' <span class="host-rhs"><span class="host-pct mono num">—</span></span></div>'
+                f'<div class="host-track"></div></div>'
+            )
+            return
+        pct = min(100.0, max(0.0, float(pct)))
+        tone = "err" if pct >= 90.0 else ("warn" if pct >= 78.0 else "info")
+        pct_cls = f" {tone}" if tone in ("warn", "err") else ""
+        bar_w = max(pct, 1.5) if pct > 0.2 else 0.0
+        sub_part = f'<span class="host-sub">{sub_html} · </span>' if sub_html else ""
+        kind = "host-stat cpu-stat" if label == "CPU" else "host-stat"
+        cells.append(
+            f'<div class="{kind}" title="{html.escape(tip, quote=True)}">'
+            f'<div class="host-top num">'
+            f'<span class="host-lhs"><span class="host-lbl">{label}</span> <span class="host-detail mono">{html.escape(detail)}</span></span>'
+            f' <span class="host-rhs">{sub_part}<span class="host-pct mono{pct_cls}">{pct:.1f}%</span></span>'
+            f'</div>'
+            f'<div class="host-track"><div class="meter-fill {tone}" style="width:{bar_w:.1f}%"></div></div>'
+            f'</div>'
+        )
+
+    sn = slurm_node or {}
+    auto = sn.get("cpu_auto") or {}
+    counts = str(sn.get("cpus", "")).split("/")
+    cap = int(auto.get("capacity") or nd.get("cpu_total") or 0)
+    allocated_cpu = int(counts[0]) if len(counts) == 4 and counts[0].isdigit() else None
+    cpu_busy = auto.get('busy') if auto else metrics.get('cpu_pct')
+    detail = f"{cap} 核"
+    sub = ""
+    if auto and allocated_cpu is not None:
+        detail = f"已分配 {allocated_cpu}/{cap} 核"
+        sub = "使用率"
+    meter(
+        "CPU", cpu_busy, detail, "已分配为 Slurm 基础配额，使用率按受管逻辑 CPU 的实际用量计算。", sub
+    )
+    total, avail = nd.get("mem_total_gib", 0), nd.get("mem_avail_gib")
+    used = (total - avail) if (total and avail is not None and 0 <= avail <= total) else None
+    allocated = (slurm_node or {}).get("alloc_mem_mib")
+    limit = (slurm_node or {}).get("real_mem_mib")
+    if allocated is not None and limit:
+        reserved = 100 * allocated / limit
+        note = (
+            f"Slurm 已申请 {allocated/1024:.2f} / {limit/1024:.2f} GiB · 未申请 {(limit-allocated)/1024:.2f} GiB（仅按申请量预留，低内存时停派）"
+            " · 不含排队请求"
+        )
+    else:
+        reserved, note = None, "暂无数据 · 等待 Slurm 内存分配信息"
+    cells.append(dual_meter(used if fresh else None, total, reserved, note, host=True))
+
+    for key, label in (("system", "系统盘"), ("data", "数据盘")):
+        disk = (metrics.get("disks") or {}).get(key) or {}
+        d_used, d_free = _disk_usage(nd, key, disk)
+        capacity = d_used + d_free
+        raw_path = str(disk.get("path", "") or "")
+        dev = str(disk.get("device", "") or "")
+        if node_name in PER_USER_NODES and key == "data":
+            disp_path = f"/data/* ({dev})" if dev else "/data/*"
+        elif node_name in PER_USER_NODES and dev:
+            disp_path = f"{raw_path} ({dev})"
+        else:
+            disp_path = raw_path
+        meter(
+            label,
+            (100.0 * d_used / capacity) if capacity else None,
+            f"{_fmt_cap(d_used)} / {_fmt_cap(capacity)}" if capacity else "",
+            f"{disp_path} · 已用 {fmt_bytes(d_used)} / 可用总容量 {fmt_bytes(capacity)} · 剩余 {fmt_bytes(d_free)}（分区总容量 {fmt_bytes(disk.get('total', 0))}）",
+            sub_html=(
+                f'剩 <span class="mono">{html.escape(fmt_bytes(d_free))}</span>' if capacity else ""
+            ),
+        )
+
+    cls = "host-metrics cols-3" if len(cells) == 3 else "host-metrics"
+    return f'<div class="{cls}">' + "".join(cells) + "</div>"
+
+
+def parse_elapsed_seconds(s):
+    if not s:
+        return 0
+    days = 0
+    rest = s.strip()
+    if "-" in rest:
+        d_s, rest = rest.split("-", 1)
+        try:
+            days = int(d_s)
+        except Exception:
+            days = 0
+    parts = rest.split(":")
+    try:
+        if len(parts) == 3:
+            return days * 86400 + int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+        if len(parts) == 2:
+            return days * 86400 + int(parts[0]) * 60 + int(parts[1])
+        return days * 86400 + int(parts[0])
+    except Exception:
+        return 0
+
+
+def fmt_duration_sec(sec):
+    sec = max(0.0, float(sec))
+    if sec < 60:
+        return f"{sec:.0f} 秒"
+    if sec < 3600:
+        return f"{sec/60:.1f} 分钟"
+    return f"{sec/3600:.2f} 小时"
+
+
+def fmt_gpu_hours(gh):
+    gh = max(0.0, float(gh))
+    if gh <= 0.0:
+        return "0"
+    if gh < 0.01:
+        return f"{gh:.4f}"
+    if gh < 1.0:
+        return f"{gh:.3f}"
+    return f"{gh:.2f}"
+
+
+def _parse_mem_gib(val_s, unit_s):
+    v = float(val_s)
+    u = (unit_s or "M").upper()
+    if u == "K":
+        return v / (1024.0 * 1024.0)
+    if u == "M":
+        return v / 1024.0
+    if u == "G":
+        return v
+    if u == "T":
+        return v * 1024.0
+    return v
+
+
+def fmt_bytes(b):
+    val = float(b or 0)
+    if val >= 1024**4:
+        return f"{val / (1024 ** 4):.2f} TiB"
+    if val >= 1024**3:
+        return f"{val / (1024 ** 3):.2f} GiB"
+    if val >= 1024**2:
+        return f"{val / (1024 ** 2):.1f} MiB"
+    if val >= 1024:
+        return f"{val / 1024:.0f} KiB"
+    return f"{int(val)} B"
+
+
+def fmt_mtime_short(ts):
+    if not ts or int(ts) <= 0:
+        return "-"
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(int(ts)))
+    except Exception:
+        return "-"

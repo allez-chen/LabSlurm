@@ -1,0 +1,406 @@
+#!/usr/bin/python3
+"""First fresh GPU submission after a confirmed infrastructure failure. No requeue or cancellation."""
+import sys
+import datetime, subprocess, time, json, os, tempfile, re, logging
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lab_billing_identity as identities
+
+BIN = '/opt/lab-slurm/25.11.9/bin/'
+ROOT = Path('/var/lib/lab-failure-credit')
+START = Path('/etc/slurm/lab-failure-credit.since')
+BOOST = -20000
+NODES = frozenset(@@NODE_NAMES@@)
+
+
+def cmd(*args):
+    return subprocess.check_output([BIN + args[0], *args[1:]], text=True, timeout=6)
+
+
+def epoch(s):
+    try:
+        return int(datetime.datetime.fromisoformat(s).timestamp())
+    except ValueError:
+        return 0
+
+
+def atomic(path, obj):
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as f:
+        json.dump(obj, f, separators=(',', ':'))
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+
+
+def parse(line):
+    v = line.split('|', 15)
+    if len(v) != 16:
+        return None
+    (
+        jid,
+        acct,
+        user,
+        uid,
+        status,
+        submit,
+        start,
+        end,
+        restarts,
+        failed,
+        node,
+        reason,
+        exitcode,
+        tres,
+        name,
+        submitline,
+    ) = v
+    if name.startswith('legacy-gpu-hold-'):
+        return None
+    owner = identities.dispatch_owner(submitline) if uid == '@@DISPATCH_UID@@' else user
+    if not owner or identities.canonical('u_' + owner.lower()) != identities.canonical(acct):
+        return None
+    if not (
+        jid.isdigit() and uid.isdigit() and restarts.isdigit() and re.fullmatch('u_[a-z0-9._-]+', acct)
+    ):
+        return None
+    if not (uid == '@@DISPATCH_UID@@' or 1000 <= int(uid) < 60000):
+        return None
+    if not re.search(r'(^|,)gres/(gpu|shard)(:[^=,]+)?=[1-9]', tres):
+        return None
+    # The broker supplies this option before the job name; ignore user-controlled values after -J.
+    tag = (
+        re.match(r'^\S*/sbatch --nice=-20000 --extra=lab-recovery-([0-9]+)-([0-9]+) ', submitline)
+        if uid == '@@DISPATCH_UID@@'
+        else None
+    )
+    return dict(
+        ticket=(tag[1] + '.' + tag[2] if tag else ''),
+        j=int(jid),
+        owner=owner.lower(),
+        acct=acct,
+        uid=uid,
+        st=status.split()[0],
+        sub=epoch(submit),
+        start=epoch(start),
+        end=epoch(end),
+        restarts=int(restarts),
+        failed=failed,
+        node=node,
+        reason=reason,
+        exit=exitcode,
+    )
+
+
+from lab_job_events import machine, DELAY
+
+
+def reconcile(state, rows, active, now, cutover, attested):
+    # Use the final attempt only. A successful native requeue is not a new submission.
+    latest = {}
+    for x in rows:
+        if not x or not x['sub']:
+            continue
+        j = x['j']
+        if j not in latest or (x['restarts'], x['sub'], x['end']) > (
+            latest[j]['restarts'],
+            latest[j]['sub'],
+            latest[j]['end'],
+        ):
+            latest[j] = x
+    events = state.setdefault('events', {})
+    for j, x in latest.items():
+        if x['end'] < cutover or not machine(x, attested) or j in active:
+            continue
+        k = f"{j}.{x['end']}"
+        events.setdefault(
+            k,
+            dict(
+                account=x['acct'],
+                owner=x['owner'],
+                job=j,
+                end=x['end'],
+                ready=x['end'] + DELAY,
+                cause=x['st'],
+                node=x['node'],
+            ),
+        )
+    # Reconstruct an accepted ticket on failover before allocating another one.
+    for x in sorted(latest.values(), key=lambda z: (z['sub'], z['j'])):
+        e = events.get(x.get('ticket', ''))
+        if (
+            not e
+            or 'new' in e
+            or e['owner'] != x['owner']
+            or x['j'] <= e['job']
+            or x['sub'] < e['end']
+            or identities.canonical(e['account']) != identities.canonical(x['acct'])
+        ):
+            continue
+        e.update(
+            new=x['j'],
+            target_acct=x['acct'],
+            uid=x['uid'],
+            submit=x['sub'],
+            action='broker',
+            phase='early' if x['sub'] < e['end'] + DELAY else 'late',
+        )
+    # Sort by original creation time, then numeric job ID. One credit per submission.
+    bound = {v['new'] for v in events.values() if 'new' in v}
+    for x in sorted(latest.values(), key=lambda z: (z['sub'], z['j'])):
+        if x['j'] in bound or x['sub'] < cutover or x['restarts']:
+            continue
+        due = [
+            e
+            for e in events.values()
+            if 'new' not in e
+            and e['owner'] == x['owner']
+            and identities.canonical(e['account']) == identities.canonical(x['acct'])
+            and now >= x['sub'] >= e['end'] + DELAY
+            and x['j'] > e['job']
+        ]
+        if not due:
+            continue
+        e = min(due, key=lambda z: (z['end'], z['job']))
+        e.update(new=x['j'], target_acct=x['acct'], submit=x['sub'], uid=x['uid'], action='selected')
+        bound.add(x['j'])
+    actions = []
+    for e in events.values():
+        if 'new' not in e:
+            continue
+        j = e['new']
+        x = latest.get(j)
+        q = active.get(j)
+        if not x or x['acct'] != e['target_acct'] or x['owner'] != e['owner']:
+            continue
+        if e.get('action') == 'broker' and not e['submit']:
+            e['submit'] = x['sub']
+        if x['restarts'] or x['sub'] != e['submit']:
+            if q and q['acct'] == e['target_acct'] and q['nice'] == BOOST and q['st'] == 'PD':
+                actions.append((e, 0))
+            e['action'] = 'requeued'
+            continue
+        if e['action'] == 'broker':
+            if x['st'] != 'PENDING':
+                e['action'] = 'started' if x['start'] else 'already_dispatched_or_finished'
+            elif q and q['nice'] == BOOST:
+                e['action'] = 'applied'
+            elif q and q['nice'] == 0:
+                e['action'] = 'selected'
+            else:
+                continue
+        if e['action'] != 'selected':
+            continue
+        if x['st'] != 'PENDING' or (q and q['st'] != 'PD'):
+            e['action'] = 'already_dispatched_or_finished'
+            continue
+        if not q:
+            continue
+        if q['acct'] != e['target_acct'] or q['sub'] != e['submit'] or q['uid'] != e['uid']:
+            continue
+        if q['nice'] == BOOST:
+            e['action'] = 'applied'
+            continue
+        if q['nice'] != 0 or q['priority'] <= 0:
+            e['action'] = 'manual_or_held'
+            continue
+        if now - e['submit'] > 90:
+            e['action'] = 'late_no_change'
+            continue
+        if now - e['submit'] >= 2:
+            actions.append((e, BOOST))
+    return actions
+
+
+def getq():
+    q = {}
+    for line in cmd('squeue', '-h', '-o', '%i|%a|%t|%V|%y|%Q|%U|%j').splitlines():
+        v = line.split('|', 7)
+        if len(v) != 8 or not v[0].isdigit():
+            continue
+        j, acct, st, t, nice, prio, uid, name = v
+        q[int(j)] = dict(
+            acct=acct,
+            st=st,
+            sub=epoch(t),
+            nice=int(nice),
+            priority=int(prio),
+            uid=uid,
+            hold=name.startswith('legacy-gpu-hold-'),
+        )
+    return q
+
+
+def primary():
+    return b' @@VIP@@/' in subprocess.check_output(
+        ['/usr/sbin/ip', '-o', '-4', 'addr', 'show'], timeout=3
+    )
+
+
+def main():
+    now = int(time.time())
+    cut = int(START.read_text())
+    path = ROOT / 'ledger.json'
+    state = json.loads(path.read_text()) if path.exists() else {}
+    since = max(cut - 2, min(now - 2100, state.get('last', cut) - 90))
+    if now < cut:
+        return
+    rows = recent_rows(since)
+    attested = confirmed()
+    q = getq()
+    ops = reconcile(state, rows, q, now, cut, attested)
+    state['last'] = now
+    atomic(path, state)
+    if ops and primary():
+        for e, amount in ops:
+            j = e['new']
+            y = getq().get(j)
+            if not y or y != q.get(j) or y['hold'] or not primary():
+                continue
+            if amount and (
+                y['sub'] < e['end'] + (0 if e.get('phase') == 'early' else DELAY)
+                or int(time.time()) - y['sub'] > 90
+            ):
+                continue
+            cmd('scontrol', 'update', 'JobId=' + str(j), 'Nice=' + str(amount))
+            fresh = getq().get(j)
+            if fresh and fresh['nice'] == amount:
+                e['action'] = 'applied' if amount else 'requeued'
+                e['ts'] = int(time.time())
+                atomic(path, state)
+                print('failure-credit', e['job'], '->', j, 'nice', amount, flush=True)
+
+
+# Serialize a successful broker submission with the periodic accounting pass.
+# The caller supplies only verified identity fields, never a requested bonus.
+import fcntl, contextlib
+from lab_job_events import confirmed, gpu_retries
+
+
+@contextlib.contextmanager
+def locked():
+    with (ROOT / 'credit.lock').open('a') as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def eligible(state, owner, account, now, holds, attested, cut):
+    events = state.setdefault('events', {})
+    for j, h in holds.items():
+        if int(j) <= 0 or h['end'] < cut or h['end'] > now:
+            continue
+        if not (h.get('machine') or f"{j}|{h['node']}|{h['end']}" in attested):
+            continue
+        if h.get('owner') != owner or h.get('account') != account:
+            continue
+        key = f"{j}.{h['end']}"
+        if key not in events:
+            # Never treat a controller's requeue as a new failure.
+            if int(j) in getq():
+                continue
+            events[key] = dict(
+                account=account,
+                owner=owner,
+                job=int(j),
+                end=h['end'],
+                ready=h['end'] + DELAY,
+                cause='machine',
+                node=h['node'],
+            )
+    available = [
+        e
+        for e in events.values()
+        if 'new' not in e
+        and e['owner'] == owner
+        and identities.canonical(e['account']) == identities.canonical(account)
+        and cut <= e['end'] <= now
+    ]
+    if not available:
+        return None
+    # Match ledger reconciliation order, with a live reservation preferred.
+    return min(available, key=lambda e: (now >= e['end'] + DELAY, e['end'], e['job']))
+
+
+def flags(event, now, nodes, parts):
+    if event is None:
+        return []
+    result = ['--nice=' + str(BOOST), '--extra=lab-recovery-%d-%d' % (event['job'], event['end'])]
+    if now < event['end'] + DELAY and len(nodes) > 1 and event['node'] in nodes:
+        result.append('--prefer=' + parts[event['node']])
+    return result
+
+
+def submit(sb, script, owner, account, nodes, parts):
+    def run(args):
+        return subprocess.run(args, input=script, text=True, capture_output=True)
+
+    owner = owner.lower()
+    if (
+        not primary()
+        or not START.is_file()
+        or not ROOT.is_dir()
+        or identities.canonical('u_' + owner) != account
+    ):
+        return run(sb)
+    path = ROOT / 'ledger.json'
+    with locked():
+        now = int(time.time())
+        state = json.loads(path.read_text()) if path.exists() else {}
+        cut = int(START.read_text())
+        e = eligible(state, owner, account, now, gpu_retries(now, private=True), confirmed(), cut)
+        if not e:
+            return run(sb)
+        # Confirm there wasn't a concurrent requeue or a submission on the
+        # previous controller. Never delay/duplicate a normal submission.
+        seen = recent_rows(max(e['end'] - 2, now - 2100))
+        active = getq()
+        fault = next((r for r in seen if r and r['j'] == e['job'] and r['end'] == e['end']), None)
+        if e['job'] in active or (fault and not machine(fault, confirmed())):
+            return run(sb)
+        reconcile(state, seen, active, now, cut, confirmed())
+        if 'new' in e:
+            atomic(path, state)
+            return run(sb)
+        opts = flags(e, now, nodes, parts)
+        # Leave --comment last for the authenticated ownership parser.
+        res = run([sb[0], *opts, *sb[1:]])
+        if res.returncode:
+            return res
+        m = re.search(r'Submitted batch job (\d+)', res.stdout)
+        if m:
+            e.update(
+                new=int(m[1]),
+                target_acct=account,
+                uid='@@DISPATCH_UID@@',
+                submit=0,
+                action='broker',
+                phase='early' if now < e['end'] + DELAY else 'late',
+                ts=now,
+            )
+            try:
+                atomic(path, state)
+            except OSError:
+                logging.exception('recover accepted ticket from Slurm accounting')
+            res.stdout += (
+                '[lab-submit] machine recovery #%d: try available resources immediately, priority if pending.\n'
+                % e['job']
+            )
+        return res
+
+
+def recent_rows(since):
+    start = datetime.datetime.fromtimestamp(since).isoformat()
+    lines = cmd(
+        'sacct',
+        '-aDXnP',
+        '-S',
+        start,
+        '-o',
+        'JobIDRaw,Account,User,UID,State,Submit,Start,End,Restarts,FailedNode,NodeList,Reason,ExitCode,ReqTRES,JobName,SubmitLine',
+    ).splitlines()
+    return [parse(s) for s in lines]
+
+
+def run_once():
+    with locked():
+        main()

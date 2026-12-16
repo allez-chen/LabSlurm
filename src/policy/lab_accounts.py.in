@@ -1,0 +1,265 @@
+"""Cluster account numbers and server enrollment. Only verified bindings authorize access."""
+
+from pathlib import Path
+import lab_account_links as links
+import json, fcntl, crypt, subprocess, contextlib
+
+FIRST_UID, UID_LIMIT = links.FIRST_UID, links.UID_LIMIT
+BIND = Path('/etc/slurm/user_bindings.json')
+LOCK = '/run/lab-account-registry.lock'
+NODES = links.NODES
+
+
+class Denied(Exception):
+    pass
+
+
+def need(cond, msg):
+    if not cond:
+        raise Denied(msg)
+
+
+def config():
+    try:
+        b = json.loads(BIND.read_text())
+        need(isinstance(b['users'], dict), 'Invalid bindings')
+        return b
+    except Exception:
+        raise Denied('账号清单暂不可用，请稍后重试。')
+
+
+def anchor(owner, members, login):
+    return next((n for n in NODES if members.get(n, {}).get('user') == owner), login)
+
+
+def unused(owner, members):
+    names = {owner} | {v['user'] for v in members.values()}
+    try:
+        rows = subprocess.check_output(
+            ['/opt/lab-slurm/25.11.9/bin/squeue', '-a', '-h', '-o', '%u|%k'], timeout=6, text=True
+        )
+    except Exception:
+        raise Denied('无法核对在途任务，请稍后再试。')
+    for row in rows.splitlines():
+        user, sep, comment = row.partition('|')
+        need(user and sep, '无法核对在途任务，请稍后再试。')
+        if user in names or (
+            user == '_labdispatch' and any(comment.startswith('LAB_OWNER=' + n + ';') for n in names)
+        ):
+            raise Denied('还有运行中或排队的作业。请等相关任务结束后再解绑。')
+
+
+@contextlib.contextmanager
+def exclusive():
+    need(not Path('/etc/slurm/uid-window.json').exists(), '账号维护中，请稍后重试。')
+    with open(LOCK, 'a') as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Denied('正在处理其他账号变更，请稍后重试。')
+        need(not Path('/etc/slurm/uid-window.json').exists(), '账号维护中，请稍后重试。')
+        need(
+            not any(
+                Path('/etc/slurm', name).exists()
+                for name in ('lab-controller-plan.json', 'lab-controller-receiving.json')
+            ),
+            '控制器交接中，请稍后重试。',
+        )
+        need(
+            b' @@VIP@@/'
+            in subprocess.check_output(['/usr/sbin/ip', '-o', '-4', 'addr', 'show'], timeout=4),
+            '请从当前主控的统一入口操作。',
+        )
+        yield
+
+
+def probe(node, name, call):
+    result = call(node, dict(action='check_new_user', username=name, registry=True))
+    need(
+        isinstance(result, dict)
+        and result.get('ok') is True
+        and result.get('registry') == 1
+        and all(type(result.get(k)) is bool for k in ('exists', 'home_exists', 'storage_exists'))
+        and 'local' in result
+        and (result['local'] is None or isinstance(result['local'], dict))
+        and isinstance(result.get('used_ids'), list)
+        and all(type(i) is int for i in result['used_ids']),
+        node + ' 账号核验失败。',
+    )
+    return result
+
+
+def provision(sess, targets, pw, pw2, call, sync, ensure, *, new_name=None, key='', sudo=False):
+    """Admin creates only selected local accounts; same-name logins need explicit linking."""
+    name = new_name
+    need(
+        sess.get('is_root') and links.valid_new_name(name),
+        '需要管理员登录及有效用户名。',
+    )
+    need(
+        isinstance(pw, str) and 6 <= len(pw) <= 512 and pw == pw2 and '\0' not in pw,
+        '密码至少 6 位，且两次输入须一致。',
+    )
+    need(
+        targets and set(targets) <= set(NODES) and len(set(targets)) == len(targets),
+        '请选择有效服务器。',
+    )
+    try:
+        key = links.authorized_keys(key)
+    except ValueError as e:
+        raise Denied(str(e)) from e
+    with exclusive():
+        b = config()
+        records = {n: probe(n, name, call) for n in NODES}
+        used = set()
+        for values in b['users'].values():
+            for row in values.values():
+                used.update((row['uid'], row['gid']))
+        for node, entry in records.items():
+            used.update(entry['used_ids'])
+            if node in targets:
+                need(
+                    not entry['exists']
+                    and not entry['home_exists']
+                    and node not in b['users'].get(name, {}),
+                    node
+                    + ' 已有同名账号、组、主目录或登记记录。请取消勾选该机，已有账号可在跨机账号绑定中关联。',
+                )
+        existing = any(v['local'] is not None for v in records.values())
+        if existing:
+            need(
+                all(v['local'] is None or 1000 < v['local']['uid'] < 60000 for v in records.values()),
+                '不能补建系统账号。',
+            )
+        else:
+            need(
+                not any(v['storage_exists'] for v in records.values()),
+                '已有同名共享目录，请先核对归属。',
+            )
+        uid = next((u for u in range(FIRST_UID, UID_LIMIT) if u not in used), None)
+        need(uid, '账号编号已用完。')
+        member = dict(user=name, uid=uid, gid=uid)
+        try:
+            links.validate_owner(name, dict.fromkeys(targets, member), b['users'])
+            links.check_members(call, b['users'], {})
+        except ValueError as e:
+            raise Denied(str(e)) from e
+        password_hash = crypt.crypt(pw, crypt.mksalt(crypt.METHOD_SHA512))
+        need(password_hash and not password_hash.startswith('*'), '账号密码初始化失败。')
+        result = []
+        created = {}
+        for node in NODES:
+            if node not in targets:
+                result.append(
+                    (node, 'skip', '未更改已有账号' if records[node]['local'] else '未选择该服务器')
+                )
+                continue
+            try:
+                res = call(
+                    node,
+                    dict(
+                        action='create_user',
+                        username=name,
+                        uid=uid,
+                        pw_hash=password_hash,
+                        ssh_key=key,
+                        grant_sudo=bool(sudo),
+                        purpose='register_local' if existing else 'new',
+                    ),
+                )
+                ok = (
+                    res.get('ok')
+                    and res.get('username') == name
+                    and res.get('uid') == uid
+                    and probe(node, name, call)['local'] == member
+                )
+            except Exception:
+                ok = False
+            if not ok:
+                result.append((node, False, '创建或回读未确认，请核对后再操作。'))
+                continue
+            created[node] = member
+            result.append(
+                (
+                    node,
+                    True,
+                    '账号已创建，请本人登录原账号后绑定。' if existing else '已创建并核验 UID/GID。',
+                )
+            )
+        if created and not existing:
+            try:
+                ensure(name)
+                links.publish(call, b, name, created)
+            except Exception:
+                result.append(
+                    ('跨机配置', False, '本地账号已创建，集群配置未全部确认，请先核对绑定和共享目录。')
+                )
+        return uid, result
+
+
+def bind_existing(sess, form, call, verify, ensure):
+    """Require independent target credentials. No UID, password or home changes."""
+    node = form.get('target_node')
+    action = form.get('action')
+    need(
+        sess.get('is_personal') and node in NODES and node != sess.get('login_node'),
+        '请操作其他服务器上的个人账号。',
+    )
+    need(action in ('bind_one', 'unbind_one'), '未知操作。')
+    target = None
+    if action == 'bind_one':
+        login = form.get('target_user', '').strip()
+        pw = form.get('target_password', '')
+        need(links.NAME.fullmatch(login) and pw and len(pw) <= 512, '请填写目标服务器用户名和密码。')
+        ok, info = verify(node, login, pw)
+        need(
+            ok
+            and isinstance(info, dict)
+            and links.member_shape(dict(user=login, uid=info.get('uid'), gid=info.get('gid'))),
+            '目标服务器身份验证失败，请核对账号和密码。',
+        )
+        target = dict(user=login, uid=info['uid'], gid=info['gid'])
+    with exclusive():
+        b = config()
+        users = b['users']
+        owner = sess['primary_user']
+        src = sess['login_node']
+        current = dict(user=sess['login_user'], uid=sess['uid'], gid=sess['gid'])
+        need(links.current_login(sess, users), '登录信息已变化，请重新登录。')
+        records = dict(users.get(owner, {}))
+        if not records:
+            orig = probe(src, owner, call)
+            need(orig.get('local') == current, '无法核实主账号。')
+            try:
+                need(
+                    links.original_login(owner, src, current),
+                    '请登录原有账号，不能用新增同名账号认领历史身份。',
+                )
+            except ValueError as exc:
+                raise Denied(str(exc)) from exc
+        records.setdefault(src, current)
+        primary = anchor(owner, records, src)
+        if target:
+            need(node not in records, '该服务器已绑定，请先核对已有账号。')
+            if node == '@@HEAD@@':
+                need(
+                    target['user'] == owner,
+                    '@@HEAD@@ 账号须与主账号同名。请从 @@HEAD@@ 登录后绑定其他服务器。',
+                )
+            records[node] = target
+        else:
+            need(
+                node in records and node != primary and form.get('confirm') == 'yes',
+                '只能确认解绑非主账号。',
+            )
+            unused(owner, records)
+            records.pop(node)
+        try:
+            links.validate_owner(owner, records, users)
+            if target and owner not in users:
+                links.check_members(call, users, records)
+                ensure(owner)
+            links.publish(call, b, owner, records)
+        except ValueError as e:
+            raise Denied(str(e)) from e
+        return node + (' 已完成绑定。' if target else ' 已解除绑定，原账号和文件保留。')

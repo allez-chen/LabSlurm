@@ -1,0 +1,49 @@
+--- a/src/plugins/select/cons_tres/job_resources.c
++++ b/src/plugins/select/cons_tres/job_resources.c
+@@ -406,6 +406,8 @@
+ 			part_data_dump_res(p_ptr);
+ 		}
+ 	}
++	extern void lab_retry_job(job_record_t *, bool);
++	if(new_alloc && action==JOB_RES_ACTION_NORMAL)lab_retry_job(job_ptr,false);
+ 	return SLURM_SUCCESS;
+ }
+ 
+--- a/src/plugins/select/cons_tres/job_test.c
++++ b/src/plugins/select/cons_tres/job_test.c
+@@ -44,6 +44,7 @@
+ 
+ #include "src/slurmctld/licenses.h"
+ #include "src/common/slurm_time.h"
++#include "lab_dispatch.h"
+ 
+ typedef struct {
+ 	int action;
+@@ -644,6 +645,7 @@
+ 			return NULL;
+ 		}
+ 
++        if (!test_only && (!will_run || node_usage == select_node_usage || lab_reserved_mask(node_ptr->name) || lab_allowed_cards(job_ptr,node_ptr->name)!=~0U) && !lab_filter(sock_gres_list,job_ptr,node_ptr->name,node_usage[node_i].alloc_memory)) { _free_avail_res(avail_res); return NULL; }
+ 		/* Favor nodes with more co-located GPUs */
+ 		node_ptr->sched_weight =
+ 			(node_ptr->sched_weight & 0xffffffffffffff00) |
+@@ -2646,7 +2648,7 @@
+ 	list_for_each(job_list, _build_cr_job_list, &args);
+ 
+ 	/* Test with all preemptable jobs gone */
+-	if (preemptee_candidates || args.start) {
++	if (preemptee_candidates || (args.start && (args.start > now || !job_ptr->gres_list_req || !lab_active()))) {
+ 		bit_or(node_bitmap, orig_map);
+ 		rc = _job_test(job_ptr, node_bitmap, min_nodes, max_nodes,
+ 			       req_nodes, SELECT_MODE_WILL_RUN, tmp_cr_type,
+--- a/src/plugins/select/cons_tres/select_cons_tres.c
++++ b/src/plugins/select/cons_tres/select_cons_tres.c
+@@ -755,6 +755,8 @@
+ 
+ 	log_flag(SELECT_TYPE, "%pJ", job_ptr);
+ 
++	extern void lab_retry_job(job_record_t *, bool);
++	lab_retry_job(job_ptr,true);
+ 	job_res_rm_job(select_part_record, select_node_usage, NULL,
+ 		       job_ptr, JOB_RES_ACTION_NORMAL, NULL);
+ 

@@ -1,0 +1,395 @@
+"""Controller-only observations. No job actions, user files, command lines or billing writes."""
+
+import collections
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+import tempfile
+import time
+
+PRIVATE = Path('/var/lib/lab-auto')
+WINDOWS = (30, 120, 300, 900, 3600)
+DAY = 86400
+MAX_GAP = 35
+KEY = re.compile(r';LAB_KEY=([0-9a-f]{32});')
+BIN = '/opt/lab-slurm/25.11.9/bin/'
+NODESET = frozenset(@@NODE_NAMES@@)
+
+
+def occupancy(processes, allocations):
+    """Count one job per physical card. Unknown processes cannot be merged."""
+    known = {str(r['id']) for r in allocations if str(r.get('id', '')).isdigit()}
+    unknown = len(allocations) - sum(str(r.get('id', '')).isdigit() for r in allocations)
+    for proc in processes:
+        jid = str(proc.get('job_id') or '')
+        if jid.isdigit() and int(jid) > 0:
+            known.add(jid)
+        else:
+            unknown += 1
+    return len(known) + unknown
+
+
+def write(path, value):
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as f:
+        json.dump(value, f, separators=(',', ':'), allow_nan=False)
+    os.replace(f.name, path)
+
+
+def read(path):
+    try:
+        return json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+
+
+def q90(nums):
+    return sorted(nums)[math.ceil(len(nums) * 0.9) - 1]
+
+
+def prediction(samples):
+    if not samples:
+        return None
+    samples = sorted(samples, key=lambda r: r[1])[-50:]
+    values = [r[2] for r in samples]
+    p = q90(values)
+    estimate = math.ceil(max(1.3 * p, p + 300))
+    # A short run or a lone cluster of concurrent repeats is weak evidence.
+    count = len(samples)
+    spread = max(values) / max(1, min(values))
+    grade = 'cold' if count < 3 else 'shadow'
+    if count >= 6 and spread <= 2:
+        grade = 'high' if count >= 10 and spread <= 1.5 else 'medium'
+    return dict(n=count, p50=int(statistics.median(values)), p90=p, seconds=estimate, grade=grade)
+
+
+def families(owner, name, cpus, vram, mps, node):
+    """Historical priors only. Keep workload sizes, strip seeds, run IDs and timestamps."""
+    name = re.sub(
+        r'(?i)(?:^|[_.-])(?:(?:seed|run|trial|repeat|s|r)[_.-]?\d+|20\d{6}[-_]\d{6})(?=$|[_.-])',
+        '',
+        name,
+    )
+    name = re.sub(r'(?i)^(?:[0-9a-f]{7,12}[-_])(?=[a-z])', '', name)
+    tokens = re.findall(r'[a-z0-9]+', name.lower())
+    if not tokens or not owner:
+        return []
+
+    def hashed(label, fields):
+        return label + ':' + hashlib.sha256(json.dumps([owner, *fields]).encode()).hexdigest()[:32]
+
+    keys = []
+    if len(name) >= 5 and name not in (
+        'lab-job',
+        'lab-train',
+        'training',
+        'default',
+        'experiment',
+        'python',
+    ):
+        keys.append(hashed('repeat', [name, cpus, vram, mps, node]))
+        keys.append(hashed('hardware_pool', [name, cpus, vram, mps]))
+    role = next(
+        (
+            v
+            for v in tokens
+            if v
+            in ('train', 'eval', 'evaluation', 'test', 'play', 'benchmark', 'sim', 'infer', 'sweep')
+        ),
+        '',
+    )
+    critical = [
+        v
+        for v in tokens
+        if re.fullmatch(
+            r'\d+(?:k|m|steps|epochs|iters|envs)|(?:steps|epochs|iters|batch|bs|envs)\d+', v
+        )
+    ]
+    if len(tokens) >= 2 and len(name) >= 6 and name not in ('lab-job', 'lab-train'):
+        prefix = tokens[:2] if not role else [tokens[0], role]
+        keys.append(hashed('family', [prefix, critical, cpus, math.ceil(vram / 8), mps]))
+    if role:
+        # A coarse, same-owner prior is for replay only. Never promote it
+        # to admission evidence, hard time limits or RAM/retry lookup.
+        keys.append(hashed('cohort', [role, critical, math.ceil(cpus / 4), math.ceil(vram / 16), mps]))
+    return keys
+
+
+def lookup(profiles, strict, families):
+    tried = [(k, profiles[k]) for k in [strict, *families] if k in profiles]
+    if not tried:
+        return None
+    key, entry = next(((k, v) for k, v in tried if v['n'] >= 3), tried[0])
+    return dict(entry, source=key.split(':')[0] if ':' in key else 'exact')
+
+
+def learn(rows, now, owner_parser):
+    """Use only the final broker marker and accounting fields. Discard SubmitLine."""
+    by_key = collections.defaultdict(dict)
+    completed = 0
+    aliases = {}
+    for row in rows:
+        vals = row.split('|', 11)
+        if len(vals) != 12:
+            continue
+        j, state, start, end, duration, node, uid, restarts, user, cpus, name, line = vals
+        if not (
+            j.isdigit()
+            and state == 'COMPLETED'
+            and uid == '@@DISPATCH_UID@@'
+            and user == '_labdispatch'
+            and restarts == '0'
+            and node in NODESET
+            and duration.isdigit()
+            and int(duration) > 0
+            and owner_parser(line)
+        ):
+            continue
+        label = line.rsplit('--comment=', 1)[-1].strip()
+        match = KEY.search(label)
+        if not match or 'LEGACY_HOLD' in label:
+            continue
+        try:
+            begin, finish = (int(dt.datetime.fromisoformat(x).timestamp()) for x in (start, end))
+        except ValueError:
+            continue
+        if not now - 30 * DAY < finish <= now or not 0 < finish - begin <= 7 * DAY + 300:
+            continue
+        if abs(finish - begin - int(duration)) > 5:
+            continue
+        mps = int(';LAB_MPS=1;' in label)
+        key = f'{match[1]}.{node}.{mps}'
+        aliases[key] = []
+        v = re.search(r';LAB_VRAM=(\d+);', label)
+        if v and cpus.isdigit():
+            aliases[key] = families(owner_parser(line), name, int(cpus), int(v[1]), mps, node)
+        completed += 1
+        for k in [key, *aliases[key]]:
+            by_key[k][j] = (begin, finish, int(duration))
+    estimates = {}
+    coverage = collections.Counter()
+    for key, runs in by_key.items():
+        independent = []
+        for sample in sorted(runs.values(), key=lambda v: v[1]):
+            if independent and sample[0] < independent[-1][1]:
+                continue
+            independent.append(sample)
+        advice = prediction(independent)
+        if not advice:
+            continue
+        if ':' in key:
+            if advice['n'] < 3:
+                continue
+            if not key.startswith('repeat:') or advice['n'] < 6:
+                advice['grade'] = 'shadow'
+        estimates[key] = advice
+        coverage[advice['grade']] += 1
+    return dict(
+        ts=now,
+        profiles=estimates,
+        counts=dict(coverage),
+        completed=completed,
+        exact=len(aliases),
+        basis=dict(collections.Counter(lookup(estimates, k, v)['source'] for k, v in aliases.items())),
+    )
+
+
+def durations(now):
+    path = PRIVATE / 'duration.json'
+    meta = read(path)
+    if meta.get('completed') and 0 <= now - meta.get('ts', 0) < 300:
+        return meta
+    import lab_billing_identity
+
+    fields = 'JobIDRaw,State,Start,End,ElapsedRaw,NodeList,UID,Restarts,User,ReqCPUS,JobName,SubmitLine'
+    raw = subprocess.check_output(
+        [BIN + 'sacct', '-aXnP', '-S', 'now-30days', '-o', fields],
+        timeout=4,
+        text=True,
+        errors='replace',
+        stderr=subprocess.DEVNULL,
+    )
+    data = learn(raw.splitlines(), now, lab_billing_identity.dispatch_owner)
+    write(path, data)
+    return data
+
+
+def numeric(value, maximum=1e9):
+    if type(value) not in (int, float) or not math.isfinite(value) or not 0 <= value <= maximum:
+        return None
+    return round(value, 2)
+
+
+def observe(node, g, d, ram, live, alloc, now, blocked):
+    idx = int(g['slurm_idx'])
+    if not d.get('probe_ok') or not d.get('apps_query_ok') or blocked(g, now):
+        return
+    ts = int(min(d['timestamp'], d['data_timestamp']))
+    if not -5 <= now - ts <= 45:
+        return
+    procs = g['slurm_pids']
+    jobs = sorted({str(p.get('job_id') or '') for p in procs})
+    expected = {str(x['id']) for x in alloc.get((node, idx), {}).get('user_jobs', [])}
+    modes = {int('M' in p.get('type', '')) for p in procs}
+    if not jobs or set(jobs) != expected or len(modes) != 1:
+        return
+    members = []
+    for j in jobs:
+        v = live.get(j, {})
+        if (
+            v.get('node') != node
+            or v.get('st') != 'R'
+            or v.get('mps') not in modes
+            or not v.get('key')
+            or not 0 < v.get('start', 0) <= ts
+        ):
+            return
+        members.append([j, v['start'], v['key']])
+    sig = hashlib.sha256(
+        json.dumps([g['uuid'], members, next(iter(modes))], separators=(',', ':')).encode()
+    ).hexdigest()
+    cpu = numeric(d.get('host_metrics', {}).get('cpu_pct'), 100)
+    gpu = numeric(g.get('util_gpu'), 100)
+    mem = numeric(g.get('mem_used_mib'))
+    power = numeric(g.get('power_w'))
+    dram = numeric(g.get('dram_bw_pct'), 100)
+    if gpu is None or mem is None:
+        return
+    # Never split a card-level counter by PID count.
+    vals = dict(
+        gpu_pct=gpu,
+        vram_mib=mem,
+        watts=power,
+        dram_bw_pct=dram,
+        cpu_pct=cpu,
+        dram_activity_pct=numeric(g.get('util_mem_pct'), 100),
+    )
+    host = ram.get(node, {})
+    if abs(ts - host.get('ts', 0)) <= 30:
+        try:
+            vals['group_ram_mib'] = round(sum(host['items'][j][0] for j in jobs) / 2**20, 2)
+        except (KeyError, TypeError, IndexError):
+            pass
+    return dict(
+        ts=ts,
+        group=sig,
+        card=node + '/' + str(idx),
+        size=len(jobs),
+        mps=next(iter(modes)),
+        keys=sorted(v[2] for v in members),
+        starts=[v[1] for v in members],
+        metrics=vals,
+    )
+
+
+def finish(seg, period, points):
+    begin, end = points[0][0], points[-1][0]
+    if end <= begin:
+        return None
+    report = dict(
+        card=seg['card'],
+        group=seg['group'],
+        keys=seg['keys'],
+        size=seg['size'],
+        mps=seg['mps'],
+        start=begin,
+        end=end,
+        period=period,
+        samples=len(points),
+        startup=begin - max(seg['starts']) < 120,
+        metrics={},
+    )
+    for k in set().union(*(x[1].keys() for x in points)):
+        v = [(t, m.get(k)) for t, m in points if m.get(k) is not None]
+        if len(v) != len(points):
+            continue
+        vals = [x[1] for x in v]
+        mean = sum((b - a) * (x + y) / 2 for (a, x), (b, y) in zip(v, v[1:])) / (end - begin)
+        report['metrics'][k] = dict(
+            mean=round(mean, 2), peak=max(vals), p95=sorted(vals)[math.ceil(0.95 * len(vals)) - 1]
+        )
+    report['vram_delta_mib'] = points[-1][1]['vram_mib'] - points[0][1]['vram_mib']
+    return report
+
+
+def advance(state, samples, now):
+    active = state.setdefault('active', {})
+    records = []
+    for card in list(active):
+        seg = active[card]
+        sample = samples.get(card)
+        if sample and sample['ts'] < seg['last']:
+            del samples[card]
+            continue
+        if sample and sample['group'] == seg['group'] and sample['ts'] - seg['last'] <= MAX_GAP:
+            continue
+        if sample is None and now - seg['last'] <= MAX_GAP:
+            continue
+        records.append(
+            dict(
+                card=card,
+                group=seg['group'],
+                keys=seg['keys'],
+                size=seg['size'],
+                start=seg['first'],
+                end=seg['last'],
+                period='segment',
+                samples=seg['count'],
+            )
+        )
+        del active[card]
+    for card, obs in samples.items():
+        ts = obs['ts']
+        if card not in active:
+            active[card] = {k: obs[k] for k in ('card', 'group', 'size', 'mps', 'keys', 'starts')}
+            active[card].update(first=ts, last=0, count=0, points=[], bounds={})
+        seg = active[card]
+        if ts <= seg['last']:
+            continue
+        seg['last'] = ts
+        seg['count'] += 1
+        points = seg['points']
+        points.append([ts, obs['metrics']])
+        for width in WINDOWS:
+            begin = seg['bounds'].get(str(width), seg['first'])
+            if ts - begin < width:
+                continue
+            chunk = [pt for pt in points if pt[0] >= begin]
+            if len(chunk) >= max(3, math.ceil(width / 24)) and chunk[-1][0] - chunk[0][0] >= width:
+                records.append(finish(seg, width, chunk))
+            seg['bounds'][str(width)] = ts
+        seg['points'] = [pt for pt in points if pt[0] >= ts - max(WINDOWS)]
+    state['ts'] = now
+    return records
+
+
+def collect(now, live, gpu, ram, alloc, blocked):
+    root = PRIVATE / 'windows'
+    root.mkdir(exist_ok=True, mode=0o700)
+    state = read(root / 'active.json')
+    observations = {}
+    for node, d in gpu.items():
+        for card in d.get('gpus', []):
+            try:
+                item = observe(node, card, d, ram, live, alloc, now, blocked)
+            except (KeyError, TypeError, ValueError, IndexError):
+                continue
+            if item:
+                observations[item['card']] = item
+    reports = advance(state, observations, now)
+    if reports:
+        day = root / ('card-' + time.strftime('%Y%m%d', time.localtime(now)) + '.jsonl')
+        with day.open('a', encoding='utf-8') as f:
+            for report in reports:
+                f.write(json.dumps(report, separators=(',', ':')) + '\n')
+        os.chmod(day, 0o600)
+    write(root / 'active.json', state)
+    for path in root.glob('card-????????.jsonl'):
+        if re.fullmatch(r'card-\d{8}\.jsonl', path.name) and path.stat().st_mtime < now - 30 * DAY:
+            path.unlink()
+    return dict(cards=len(observations), windows=len(reports))

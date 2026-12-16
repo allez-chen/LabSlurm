@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# Run a pure-CUDA command inside the cross-user _labmps shared MPS sandbox.
+# Keeps caller's group + ACL file ownership while enabling cross-user MPS spatial parallelism + hard VRAM cap.
+set -euo pipefail
+_lab_trace() {
+  if [[ "${SLURM_JOB_ID:-}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    /usr/bin/python3 -ISB /usr/libexec/lab_launch_trace.py "$@" 2>/dev/null || :
+  fi
+}
+if [[ $# -eq 0 ]]; then
+  echo "Usage: lab-shared-mps <command> [args...]" >&2
+  exit 2
+fi
+# A partition change may select a different GPU width. A job may never
+# raise the cap above the matching local allocation.
+if [[ -n "${LAB_MPS_PLAN:-}" || -n "${LAB_MPS_SHARD_COUNT:-}" ]]; then
+  case "$(hostname -s)" in
+@@MPS_CASES@@
+    *) echo "Unknown GPU node" >&2; exit 2 ;;
+  esac
+  width="${LAB_MPS_SHARD_COUNT:-}"
+  if [[ -n "${LAB_MPS_PLAN:-}" ]]; then
+    [[ -z "$width" ]] || exit 2
+    if [[ "$LAB_MPS_PLAN" == v2:* ]]; then
+      pairs="${LAB_MPS_PLAN#v2:}"
+      [[ "$pairs" =~ ^[a-z0-9]+=[1-9][0-9]?(,[a-z0-9]+=[1-9][0-9]?)*$ ]] || exit 2
+      IFS=, read -ra plan <<< "$pairs"
+      for item in "${plan[@]}"; do
+        if [[ "${item%=*}" == "$node" ]]; then
+          [[ -z "$width" ]] || exit 2
+          width="${item#*=}"
+        fi
+      done
+    else
+      [[ "$LAB_MPS_PLAN" =~ ^[0-9]{1,2}(,[0-9]{1,2}){3}$ ]] || exit 2
+      IFS=, read -ra plan <<< "$LAB_MPS_PLAN"
+      width="${plan[slot]:-0}"
+    fi
+    unset LAB_MPS_PLAN
+  fi
+  unset LAB_MPS_SHARD_COUNT
+  [[ "$width" =~ ^[1-9][0-9]?$ ]] && ((width <= total)) || exit 2
+  if [[ -n "${SLURM_SHARDS_ON_NODE:-}" && "$SLURM_SHARDS_ON_NODE" != "$width" ]]; then
+    echo "Slurm allocation and host plan differ" >&2; exit 2
+  fi
+  export LAB_MPS_MEM_LIMIT="$((width * 4))G"
+  if ((width == total)); then
+    unset LAB_MPS_MEM_LIMIT LAB_MPS_OUT_DIR LAB_MPS_EXTRA_DIRS CUDA_MPS_PIPE_DIRECTORY CUDA_MPS_LOG_DIRECTORY CUDA_MPS_PINNED_DEVICE_MEM_LIMIT
+    _lab_trace exec
+    exec "$@"
+  fi
+fi
+if [[ "$(id -u)" == "@@MPS_UID@@" ]]; then
+  exec /opt/lab-slurm/bin/lab-shared-mps-inner "$@"
+else
+  _lab_trace acl
+  exec /usr/libexec/lab-mps-suid "$@"
+fi

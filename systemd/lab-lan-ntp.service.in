@@ -1,0 +1,13 @@
+[Unit]
+Description=Lab GPU Cluster LAN-Only RFC5905 NTPv4 Responder (@@HEAD_IP@@:123)
+After=network-online.target systemd-timesyncd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/lab-slurm/lab-lan-ntp.py
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

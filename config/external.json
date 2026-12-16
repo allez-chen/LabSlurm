@@ -1,0 +1,26 @@
+{
+  "required_private_files": [
+    "/etc/munge/munge.key",
+    "/etc/slurm/dispatch_hmac.key",
+    "/etc/slurm/cluster_admin_ed25519",
+    "/etc/slurm/cluster_known_hosts",
+    "/etc/slurm/slurmdbd.conf"
+  ],
+  "optional_private_files": [
+    "/etc/lab-slurm-email/secret",
+    "/etc/lab-slurm-email/mirror",
+    "/etc/slurm/lab-reviewed-failures.json",
+    "/etc/slurm/lab-notice-identities.json",
+    "/etc/slurm/lab-id-history.json",
+    "/etc/slurm/lab-scheduling-incumbents.json",
+    "/etc/slurm/lab-login-proofs.json"
+  ],
+  "mutable_state": [
+    "/etc/slurm/user_bindings.json",
+    "/etc/slurm/billing_aliases.json",
+    "/etc/slurm/display_names.json",
+    "/var/lib/slurm",
+    "/var/lib/lab-job-mail",
+    "/var/lib/lab-slurm-notices"
+  ]
+}

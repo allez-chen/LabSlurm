@@ -1,0 +1,51 @@
+/* Read-only, fixed-target role probe. Build against the installed Slurm 25.11.9. */
+#include "config.h"
+#include <errno.h>
+#include <pwd.h>
+#include <stdio.h>
+#include <string.h>
+#include "slurm/slurm.h"
+#include "src/common/slurm_protocol_api.h"
+#include "src/common/slurm_protocol_defs.h"
+#include "src/common/slurm_protocol_socket.h"
+
+#if SLURM_VERSION_NUMBER != 0x190b09
+#error "Revalidate the status RPC ABI against the installed Slurm release"
+#endif
+
+int main(int argc, char **argv)
+{
+    if (argc != 2 || (strcmp(argv[1], "0") && strcmp(argv[1], "1")))
+        return 2;
+    int i = argv[1][0] - '0';
+    struct passwd *account = getpwnam("slurm");
+    if (!account)
+        return 2;
+    uid_t uid = account->pw_uid;
+    slurm_init("/etc/slurm/slurm.conf");
+    slurm_msg_t req = SLURM_MSG_INITIALIZER, resp = SLURM_MSG_INITIALIZER;
+    slurm_set_addr(&req.address, 6817, i ? "@@STANDBY_IP@@" : "@@HEAD_IP@@");
+    req.msg_type = REQUEST_CONTROL_STATUS;
+    slurm_msg_set_r_uid(&req, uid);
+    /* Single RPC per process. Distinguish failure to open a connection from
+     * an indeterminate reply on an established connection. */
+    void *conn = slurm_open_msg_conn(&req.address, req.tls_cert);
+    if (!conn) {
+        puts("unreachable");
+        return 0;
+    }
+    if (slurm_send_recv_msg(conn, &req, &resp, 1600) != SLURM_SUCCESS)
+        return 3;
+    /* Slurm 25.11 slurm_resp_msg_init normally omits the return credential.
+     * A reply alone is never a takeover permit. Require the local promotion
+     * marker and service/VIP checks separately. */
+    if (resp.msg_type != RESPONSE_CONTROL_STATUS || !resp.data ||
+        (resp.auth_ids_set ? resp.auth_uid != uid : !(resp.flags & SLURM_NO_AUTH_CRED)))
+        return 3;
+    control_status_msg_t *state = resp.data;
+    if (state->backup_inx != i)
+        return 4;
+    puts(state->control_time > 0 ? "active" : "standby");
+    slurm_free_msg_members(&resp);
+    return 0;
+}

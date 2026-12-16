@@ -1,0 +1,55 @@
+"""Keep the most recent authenticated snapshot inside the cluster. Never block a web request on NFS."""
+
+from pathlib import Path
+import json, os, sqlite3, tempfile
+from cryptography.fernet import Fernet
+from contextlib import closing
+
+TABLES = ('subscriptions', 'codes', 'limits', 'notices')
+
+
+def sync(db, box, directory):
+    with db:
+        db.execute("CREATE TABLE IF NOT EXISTS replica(epoch INTEGER)")
+        db.execute('BEGIN IMMEDIATE')
+        mark = db.execute('SELECT epoch FROM replica').fetchone()
+        epoch = mark[0] if mark else 0
+        data = {t: db.execute('SELECT * FROM ' + t).fetchall() for t in TABLES}
+    name = os.uname().nodename
+    other = '@@STANDBY_HOST@@' if name == '@@HEAD@@' else '@@HEAD@@'
+    peer = directory / (other + '.bin')
+    local = directory / (name + '.bin')
+    if peer.is_file():
+        snap = json.loads(box.decrypt(peer.read_bytes()))
+        if snap['epoch'] > epoch:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('SELECT epoch FROM replica').fetchone() != mark:
+                    return
+                for t in TABLES:
+                    rows = snap[t]
+                    db.execute('DELETE FROM ' + t)
+                    if rows:
+                        db.executemany(
+                            'INSERT INTO ' + t + ' VALUES(' + ','.join('?' for _ in rows[0]) + ')', rows
+                        )
+                db.execute('DELETE FROM replica')
+                db.execute('INSERT INTO replica VALUES(?)', (snap['epoch'],))
+            return
+    if not epoch:
+        return
+    if local.exists() and json.loads(box.decrypt(local.read_bytes()))['epoch'] >= epoch:
+        return
+    data['epoch'] = epoch
+    payload = box.encrypt(json.dumps(data).encode())
+    with tempfile.NamedTemporaryFile(dir=directory, delete=False) as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, local)
+
+
+if __name__ == '__main__':
+    box = Fernet((Path(os.environ['CREDENTIALS_DIRECTORY']) / 'mirror').read_bytes())
+    with closing(sqlite3.connect('/var/lib/lab-job-mail/subscriptions.sqlite3', timeout=4)) as db:
+        sync(db, box, Path('/shared/.lab-email-sync'))

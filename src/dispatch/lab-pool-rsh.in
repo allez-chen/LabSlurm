@@ -1,0 +1,34 @@
+#!/usr/bin/python3 -I
+"""Rsync transport: only the fixed command on the storage node is allowed."""
+import os, sys
+
+if os.getuid() != 0:
+    sys.exit(1)
+ip = os.environ['LAB_POOL_IP']
+if ip not in ('@@WORKER_IP@@', '@@STANDBY_IP@@'):
+    sys.exit(2)
+os.execv(
+    '/usr/bin/ssh',
+    [
+        'ssh',
+        '-T',
+        '-o',
+        'BatchMode=yes',
+        '-o',
+        'ConnectTimeout=6',
+        '-o',
+        'ServerAliveInterval=30',
+        '-o',
+        'ServerAliveCountMax=5',
+        '-o',
+        'IdentitiesOnly=yes',
+        '-o',
+        'StrictHostKeyChecking=yes',
+        '-o',
+        'UserKnownHostsFile=/etc/slurm/cluster_known_hosts',
+        '-i',
+        '/etc/slurm/cluster_admin_ed25519',
+        'root@' + ip,
+        'lab-pool-v2:' + os.environ['LAB_POOL_TOKEN'],
+    ],
+)

@@ -1,0 +1,414 @@
+#!/usr/bin/python3
+"""Controller-local, private history. Only Slurm metadata and existing probes."""
+import sys, os, datetime, time, subprocess, json, tempfile, re, logging
+from collections import defaultdict, Counter
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lab_auto as a
+from lab_gpu_admit import blocked
+from lab_slurm_gres import query_slurm_gres_allocations
+
+ROOT = Path('/var/lib/lab-auto')
+OFFERS = Path('/run/lab-auto')
+BIN = '/opt/lab-slurm/25.11.9/bin/'
+NODES = @@NODE_NAMES@@
+G = 1024**3
+
+
+def read(p):
+    try:
+        return json.loads(p.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save(p, data, public=False):
+    with tempfile.NamedTemporaryFile(mode='w', dir=p.parent, delete=False) as f:
+        f.write(data if isinstance(data, str) else json.dumps(data, separators=(',', ':')))
+    if public:
+        os.chmod(f.name, 0o644)
+    os.replace(f.name, p)
+
+
+def call(*args):
+    return subprocess.check_output([BIN + args[0], *args[1:]], text=True, timeout=7).splitlines()
+
+
+def queue_audit(pending):
+    # Slurm may reject before the GPU plugin is called. Preserve its reported
+    # reason separately from the contemporaneous raw free-shard snapshot.
+    path = ROOT / 'pending-audit.json'
+    previous = read(path)
+    if not pending and not previous:
+        return
+    view = {}
+    for partition, node in @@PART_NODE@@.items():
+        try:
+            head, *rows = Path('/run/lab-dispatch', node + '.slots').read_text().splitlines()
+            if not -5 <= time.time() - int(head.split()[2]) <= 60:
+                continue
+            free = []
+            for line in rows:
+                vals = list(map(int, line.split()))
+                free.append(str(int(round(vals[14] / 4096)) - vals[1]))
+            view[partition] = '/'.join(free)
+        except (IndexError, ValueError, OSError):
+            continue
+    current = {}
+    for j, (reason, part, gres) in pending.items():
+        if not re.fullmatch(r'[a-zA-Z0-9_,.:/-]+', reason + part + gres):
+            continue
+        free = view.get(part, 'unknown')
+        msg = f'queue={reason} partition={part} requested={gres} raw_free_shards={free}'
+        current[j] = msg
+        if previous.get(j) != msg:
+            print(f'lab-placement job={j} {msg}', flush=True)
+    if current != previous:
+        save(path, current)
+
+
+def queue_snapshot():
+    # One squeue snapshot for learning and advisory placement. Each mutation
+    # still requires a fresh authenticated pending record under the handoff lock.
+    out = {}
+    pending = {}
+    rows = []
+    for line in call(
+        'squeue',
+        '--noconvert',
+        '-h',
+        '-t',
+        'R,ST,PD,S,CF,CG',
+        '-o',
+        '%i|%t|%N|%S|%m|%a|%C|%b|%r|%P|%U|%V|%Q|%l|%k|%j',
+    ):
+        vals = line.split('|', 15)
+        if len(vals) != 16:
+            continue
+        j, st, n, t, mem, acct, cpus, gres, reason, part, uid, submitted, priority, limit, tag, name = (
+            vals
+        )
+        if not j.isdigit():
+            continue
+        if st == "PD":
+            pending[j] = (reason, part, gres)
+            rows.append(
+                "|".join((j, uid, st, acct, submitted, part, gres, priority, limit, t, reason, tag))
+            )
+        match = re.search(r'(?:^|;)LAB_AUTO=([01]);LAB_KEY=([0-9a-f]{32});', tag)
+        m = re.search(r'(?:^|;)LAB_MPS=([01]);', tag)
+        if not match or not m:
+            continue
+        try:
+            start = int(datetime.datetime.fromisoformat(t).timestamp())
+        except ValueError:
+            start = 0
+        out[j] = dict(
+            st=st,
+            node=n,
+            start=start,
+            auto=match[1] == '1',
+            key=match[2],
+            perf=a.perf_key(acct, name, cpus, gres, match[2]),
+            mps=int(m[1]),
+            req=int(mem[:-1]) / 1024 if re.fullmatch(r'\d+M', mem) else 0,
+            acct=acct,
+        )
+    return out, pending, "\n".join(rows)
+
+
+def jobs():
+    return queue_snapshot()[:2]
+
+
+def finalize(r, seconds, success):
+    # At least 15 min and good coverage including the end of the job.
+    end = r['start'] + seconds
+    covered = (
+        success
+        and seconds >= 900
+        and r['first'] <= r['start'] + 90
+        and r['last'] >= end - 90
+        and r['samples'] * 20 >= seconds * 0.75
+        and not r.get('pressure')
+        and not r.get('invalid')
+    )
+    out = dict(
+        end=end,
+        key=r['key'],
+        req=r['req'],
+        peak=r['peak'],
+        pressure=r.get('pressure', False),
+        ram_ok=bool(
+            covered
+            and r['peak']
+            and r['ram_n'] >= 0.8 * r['samples']
+            and r.get('ram_ts', 0) >= end - 90
+        ),
+    )
+    import lab_cpu
+
+    result = lab_cpu.completed(r, seconds, end, success)
+    if result:
+        out['cpu_done'] = result
+    v = r['solo']
+    if covered and len(v) >= 25 and len(v) >= 0.70 * r['samples']:
+        out['solo'] = [a.quant([x[i] for x in v], q) for q in (0.9, 0.5) for i in range(3)]
+    if covered and r['groups']:
+        group, count = max(r['groups'].items(), key=lambda kv: kv[1])
+        if count >= 0.90 * r['samples']:
+            out.update(group=group.split(','), seconds=seconds)
+    if covered and r.get('perf_groups'):
+        group, count = max(r['perf_groups'].items(), key=lambda kv: kv[1])
+        if count >= 0.90 * r['samples']:
+            out.update(
+                perf=r['perf'],
+                perf_group=group.split(','),
+                seconds=seconds,
+                quiet=r.get('quiet_samples', 0),
+            )
+    if r.get('bw_n'):
+        out['dram_mean'] = round(r['bw_sum'] / r['bw_n'], 2)
+    return out
+
+
+def histories(past):
+    # Count concurrent repetitions of the same profile once. No retroactive relabeling.
+    pools = defaultdict(list)
+    for r in sorted(past, key=lambda x: x['end']):
+        for key, group in [('key', 'group'), ('perf', 'perf_group')]:
+            if group not in r:
+                continue
+            k = (r[key], tuple(r[group]))
+            if pools[k] and pools[k][-1]['end'] > r['end'] - r['seconds']:
+                continue
+            pools[k].append(r)
+    history = {}
+    for k, rows in pools.items():
+        if sum(1 if r.get('quiet') else 2 for r in rows) >= (6 if k[0].startswith('p2-') else 4):
+            history[k] = [r['seconds'] for r in rows]
+    return history
+
+
+def update(state, live, now, ram, gpu, alloc):
+    running = state.setdefault('active', {})
+    past = state.setdefault('past', {})
+    for j in list(running):
+        if running[j]['last'] < now - 86400 and j not in live:
+            del running[j]
+    pending_done = set(running) - set(live)
+    if pending_done:
+        ids = ','.join(sorted(pending_done)[:250])
+        for line in call('sacct', '-aXnP', '-j', ids, '-o', 'JobIDRaw,State,Start,ElapsedRaw,Account'):
+            j, st, start, dur, acct = line.split('|')
+            if (
+                j not in pending_done
+                or j not in running
+                or not dur.isdigit()
+                or st in ('RUNNING', 'COMPLETING', 'PENDING')
+            ):
+                continue
+            r = running[j]
+            if datetime.datetime.fromtimestamp(r['start']).isoformat() != start or r['acct'] != acct:
+                continue
+            if st.startswith('OUT_OF_MEMORY'):
+                r['pressure'] = True
+            past[j + '_' + str(r['start'])] = finalize(r, int(dur), st == 'COMPLETED')
+            del running[j]
+    state['past'] = {j: r for j, r in past.items() if r['end'] > now - 30 * 86400}
+    history = histories(state["past"].values())
+    bykey = defaultdict(list)
+    for r in state['past'].values():
+        bykey[r['key']].append(r)
+
+    for j, v in live.items():
+        if v['st'] in ('ST', 'S') and j in running:
+            running[j]['invalid'] = True
+        if v['st'] != 'R' or not v['start'] or v['node'] not in NODES:
+            continue
+        n = v['node']
+        key = a.record_key(v['key'], n, v['mps'])
+        if j not in running or running[j]['start'] != v['start']:
+            running[j] = dict(
+                start=v['start'],
+                acct=v['acct'],
+                req=v['req'],
+                first=now,
+                last=0,
+                ram_n=0,
+                samples=0,
+                key=key,
+                peak=0,
+                solo=[],
+                groups={},
+            )
+        r = running[j]
+        r.setdefault('perf', a.record_key(v['perf'], n, v['mps']))
+        snap = ram[n]
+        if -5 <= now - snap.get('ts', 0) <= 60:
+            item = snap.get('items', {}).get(j)
+            if item and item[1]:
+                r['peak'] = max(r['peak'], item[1] / G)
+                if item[2]:
+                    r['pressure'] = True
+                if snap['ts'] != r.get('ram_ts'):
+                    r['ram_ts'] = snap['ts']
+                    r['ram_n'] += 1
+        bykey[key].append(dict(peak=r['peak'], req=v['req'], pressure=r.get('pressure', False)))
+    offers = defaultdict(dict)
+    index = {k: a.summarize(rows) for k, rows in bykey.items()}
+    mode_counts = Counter()
+    for n, d in gpu.items():
+        t = int(min(d.get('timestamp', 0), d.get('data_timestamp', now)))
+        if not d.get('probe_ok') or not d.get('apps_query_ok') or not -5 <= now - t <= 45:
+            continue
+        for g in d.get('gpus', []):
+            procs = g['slurm_pids']
+            members = sorted({str(p['job_id']) for p in procs if p['job_id']})
+            expected = {
+                str(x['id']) for x in alloc.get((n, int(g['slurm_idx'])), {}).get('user_jobs', [])
+            }
+            valid = (
+                bool(members)
+                and set(members) == expected
+                and all(p['job_id'] for p in procs)
+                and not blocked(g, now)
+                and all(
+                    j in running and live.get(j, {}).get('st') == 'R' and live[j]['node'] == n
+                    for j in members
+                )
+            )
+            mode_counts['cards'] += 1
+            if not valid:
+                continue
+            modes = {int('M' in p['type']) for p in procs}
+            if len(modes) != 1 or any(live[j]['mps'] not in modes for j in members):
+                continue
+            mps = next(iter(modes))
+            group = sorted(running[j]['key'] for j in members)
+            perf = sorted(running[j]['perf'] for j in members)
+            mode_counts['tracked'] += 1
+            if g['legacy_pids']:
+                mode_counts['quiet_cards'] += 1
+            for j in members:
+                r = running[j]
+                if t <= r['last'] or t < r['start']:
+                    continue
+                r['last'] = t
+                r['samples'] += 1
+                if g['legacy_pids']:
+                    r['quiet_samples'] = r.get('quiet_samples', 0) + 1
+                if len(group) == 1 and t - r['start'] >= 120 and g.get('dram_bw_pct') is not None:
+                    r['bw_n'] = r.get('bw_n', 0) + 1
+                    r['bw_sum'] = r.get('bw_sum', 0) + g['dram_bw_pct']
+                if len(group) <= 4:
+                    pg = r.setdefault('perf_groups', {})
+                    pg[','.join(perf)] = pg.get(','.join(perf), 0) + 1
+                    tag = ','.join(group)
+                    r['groups'][tag] = r['groups'].get(tag, 0) + 1
+                if len(group) == 1 and t - r['start'] >= 120 and g.get('power_limit_w', 0) > 0:
+                    # Whole-device counters are attributable only on a solo GPU.
+                    mem = g.get('util_mem_pct')
+                    if mem is not None and g.get('power_w', 0) > 0:
+                        r['solo'].append([g['power_w'] / g['power_limit_w'], g['util_gpu'], mem])
+                        r['solo'] = r['solo'][-4096:]
+            if len(group) not in (1, 2, 3) or any(
+                now - running[j]['start'] < 120
+                or running[j].get('pressure')
+                or running[j].get('invalid')
+                for j in members
+            ):
+                continue
+            host = ram[n].get('items', {}).get('_elastic', {})
+            if not -5 <= now - host.get('ts', 0) < 60 or host.get('level') != 'ok':
+                continue
+            if g.get('util_mem_pct') is None or g.get('power_w', 0) <= 0:
+                continue
+            if g['power_limit_w'] <= 0:
+                continue
+            for j, v in live.items():
+                if v['st'] != 'PD' or not v['auto'] or v['mps'] != mps:
+                    continue
+                k = a.record_key(v['key'], n, mps)
+                pred = a.predict(history, group, k)
+                if not pred:
+                    pred = a.predict(history, perf, a.record_key(v['perf'], n, mps))
+                if not pred:
+                    continue
+                # These hints can never override the live load checks in select/cons_tres.
+                if len(group) in (1, 2) and not pred['allow']:
+                    offers[("avoid-" + j, n)][int(g['slurm_idx'])] = a.signature(members)
+                elif len(group) == 3 and pred['allow']:
+                    offers[(j, n)][int(g['slurm_idx'])] = a.signature(members)
+    return index, offers, dict(mode_counts)
+
+
+def main():
+    now = int(time.time())
+    live, pending, snapshot = queue_snapshot()
+    state = read(ROOT / 'history.json')
+    ram = {n: read(Path('/run/lab-private-ram') / (n + '.json')) for n in NODES}
+    gpu = {n: read(Path('/run/lab-gpu-state') / (n + '.json')) for n in NODES}
+    allocations = query_slurm_gres_allocations(timeout=3)
+    index, offers, counts = update(state, live, now, ram, gpu, allocations)
+    try:
+        import lab_cpu
+
+        index.update(lab_cpu.learn(state, live, ram, now))
+    except Exception:
+        logging.exception('CPU profile update skipped')
+    save(ROOT / 'history.json', state)
+    save(ROOT / 'advice.json', dict(ts=now, rows=index))
+    wanted = set()
+    for (j, n), vals in offers.items():
+        path = OFFERS / (j + '.' + n)
+        wanted.add(path)
+        save(
+            path,
+            f"{now} {live[j.split('-')[-1]]['key']} "
+            + ' '.join(str(vals.get(i, 0)) for i in range(4))
+            + '\n',
+            True,
+        )
+    for p in OFFERS.iterdir():
+        if p not in wanted and re.fullmatch(r'(?:avoid-)?\d+\.[a-z0-9]+', p.name):
+            p.unlink(missing_ok=True)
+    save(
+        ROOT / 'health.json',
+        dict(
+            ts=now,
+            profiles=len(index),
+            active=len(state['active']),
+            past=len(state['past']),
+            offers=sum(not j.startswith("avoid-") for j, n in offers),
+            avoid=sum(j.startswith("avoid-") for j, n in offers),
+            **counts,
+        ),
+    )
+    try:
+        queue_audit(pending)
+    except (OSError, ValueError, TypeError, AttributeError):
+        logging.exception('queue audit unavailable')
+    try:
+        import lab_pending
+
+        lab_pending.tick(now, 4, snapshot=snapshot)
+    except Exception:
+        logging.exception("pending plan tick skipped")
+    # Run advisory work last. A bad sample must not suppress the existing
+    # memory recommendations, performance offers, or next scheduler tick.
+    try:
+        import lab_observations as obs
+
+        current = obs.collect(now, live, gpu, ram, allocations, blocked)
+        history = obs.durations(now)
+        obs.write(
+            ROOT / 'observed.json', dict(ts=now, **current, duration_profiles=len(history['profiles']))
+        )
+    except Exception:
+        logging.exception("advisory observation skipped")
+
+
+if __name__ == '__main__':
+    main()

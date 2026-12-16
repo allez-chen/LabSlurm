@@ -1,0 +1,109 @@
+"""Only this scheduled process communicates with the external mail transport."""
+
+from pathlib import Path
+import json, http.client, ssl, time, hmac, os, hashlib, sys
+from contextlib import closing
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lab_email as web
+import subscriptions
+
+HEALTH = Path('/var/lib/lab-job-mail/health.json')
+
+
+def write_health(ok, err=''):
+    now = int(time.time())
+    tmp = HEALTH.with_suffix('.new')
+    tmp.write_text(json.dumps({'ok': bool(ok), 'ts': now, 'error': str(err)[:80]}))
+    tmp.replace(HEALTH)
+
+
+def read_health():
+    try:
+        d = json.loads(HEALTH.read_text())
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def post(data, timeout=18):
+    path = '/api/slurm/v1/storage'
+    raw = json.dumps(data, separators=(',', ':')).encode()
+    key = (Path(os.environ['CREDENTIALS_DIRECTORY']) / 'secret').read_bytes()
+    ts = str(int(time.time()))
+    sig = hmac.digest(key, (path + '\ndelivery\n' + ts + '\n').encode() + raw, 'sha256').hex()
+    with closing(
+        http.client.HTTPSConnection(
+            '@@MAIL_HOST@@', timeout=timeout, context=ssl.create_default_context()
+        )
+    ) as c:
+        c.request(
+            'POST',
+            path,
+            body=raw,
+            headers={
+                'Content-Type': 'application/json',
+                'X-Lab-Mode': 'delivery',
+                'X-Lab-Time': ts,
+                'X-Lab-Signature': sig,
+            },
+        )
+        r = c.getresponse()
+        if r.status != 200:
+            raise OSError('mail transport returned ' + str(r.status))
+        return json.loads(r.read(1024))['result']
+
+
+def probe(timeout=5):
+    try:
+        ok = post({'op': 'check'}, timeout=timeout) == 'verified'
+        write_health(ok, '' if ok else 'BadVerifyReply')
+        return ok
+    except Exception as exc:
+        write_health(False, type(exc).__name__)
+        return False
+
+
+def send(ticket, addr, kind, created, data):
+    try:
+        result = post(
+            dict(
+                ticket=hashlib.sha256(ticket.encode()).hexdigest(),
+                address=addr,
+                kind=kind,
+                created=created,
+                data=data,
+            )
+        )
+        if result not in ('accepted', 'duplicate'):
+            raise OSError('retry mail')
+    except Exception as exc:
+        write_health(False, type(exc).__name__)
+        raise
+    write_health(True)
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['check']:
+        assert post({'op': 'check'}, timeout=10) == 'verified'
+        write_health(True)
+        print('HTTPS delivery authentication OK')
+    elif sys.argv[1:] == ['probe']:
+        probe(timeout=5)
+    elif web.active():
+        try:
+            web.poll()
+        finally:
+            with closing(web.connect()) as db:
+                try:
+                    import lab_idle
+
+                    lab_idle.notify(web, db)
+                except Exception as exc:
+                    print('idle notice check failed', type(exc).__name__)
+                    with db:
+                        db.execute("DELETE FROM notices WHERE kind='idle' AND sent IS NULL")
+                subscriptions.deliver(db, send)
+            h = read_health()
+            if (not h) or (not h.get('ok')) or (time.time() - float(h.get('ts', 0)) >= 60):
+                probe(timeout=6)

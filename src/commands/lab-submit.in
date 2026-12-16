@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""Declare resource demand and compatible Slurm partitions. The controller selects GPUs at dispatch."""
+import argparse, json, math, os, pwd, re, socket, subprocess, sys, time
+from pathlib import Path
+
+sys.path.insert(0, '/opt/lab-slurm/bin')
+import lab_billing_identity as billing_id
+import lab_auto
+
+sys.path.insert(0, '/usr/libexec')
+import lab_route as route
+
+STATE_DIRS = [Path("/run/lab-gpu-state"), Path("/shared/logs/gpu_state")]
+BINDINGS_PATH = Path("/etc/slurm/user_bindings.json")
+BROKER_BIN = "/usr/libexec/lab-submit-broker"
+SLURM_BIN = "/opt/lab-slurm/25.11.9/bin"
+HOST_TO_NODE = @@HOST_ALIASES@@
+NODE_META = @@NODE_META@@
+COMPUTE_REQ_UNITS = {
+    "light": 5.5,  # ~40-55W class: eval, small-batch sweep, CPU-bound rollout
+    "normal": 11.5,  # ~75-115W class (default): standard single-GPU RL / medium training
+    "heavy": 38.0,  # ~250-350W class: high-SM/high-TDP dense GEMM or massive-env simulation
+}
+
+
+def sync_live_shards_from_slurm_conf():
+    p_conf = Path("/etc/slurm/slurm.conf")
+    if not p_conf.exists():
+        return
+    try:
+        for line in p_conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("NodeName="):
+                m_n = re.match(r"NodeName=(\S+)", line)
+                if not m_n or m_n.group(1) not in NODE_META:
+                    continue
+                n = m_n.group(1)
+                m_g = re.search(r"Gres=[^\s]*gpu:[^:,\s]+:(\d+)", line)
+                m_s = re.search(r"shard(?::[^:,\s]+)?:(\d+)", line)
+                if m_g and m_s:
+                    g_cnt = max(1, int(m_g.group(1)))
+                    s_cnt = int(m_s.group(1))
+                    spg = max(1, s_cnt // g_cnt)
+                    NODE_META[n]["shards_per_gpu"] = spg
+                    NODE_META[n]["shard_bill"] = round(NODE_META[n]["gpu_bill"] / spg, 4)
+            elif line.startswith("PartitionName="):
+                m_p = re.match(r"PartitionName=(\S+)", line)
+                m_nodes = re.search(r"\bNodes=(\S+)", line)
+                m_gw = re.search(r"GRES/gpu=([0-9.]+)", line)
+                m_sw = re.search(r"GRES/shard=([0-9.]+)", line)
+                m_cw = re.search(r"CPU=([0-9.]+)", line)
+                m_mw = re.search(r"Mem=([0-9.]+)G", line)
+                if m_p and m_nodes:
+                    pname = m_p.group(1)
+                    nlist = [x.strip() for x in m_nodes.group(1).split(",") if x.strip()]
+                    if pname != "gpu-all" and len(nlist) == 1 and nlist[0] in NODE_META:
+                        NODE_META[nlist[0]]["partition"] = pname
+                        if m_gw:
+                            NODE_META[nlist[0]]["gpu_bill"] = float(m_gw.group(1))
+                        if m_sw:
+                            NODE_META[nlist[0]]["shard_bill"] = float(m_sw.group(1))
+                        if m_cw:
+                            NODE_META[nlist[0]]["cpu_bill"] = float(m_cw.group(1))
+                        if m_mw:
+                            NODE_META[nlist[0]]["mem_bill"] = float(m_mw.group(1))
+    except Exception:
+        pass
+
+
+sync_live_shards_from_slurm_conf()
+
+
+def local_node_name():
+    h = socket.gethostname().split(".")[0]
+    return HOST_TO_NODE.get(h, h)
+
+
+def parse_mem_gb(mem_s):
+    s = str(mem_s or "12G").strip().upper()
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([KMGTP]?)", s)
+    if not m:
+        return 24.0
+    val = float(m.group(1))
+    unit = m.group(2) or "M"
+    if unit == "K":
+        return val / (1024.0 * 1024.0)
+    if unit == "M":
+        return val / 1024.0
+    if unit == "G":
+        return val
+    if unit == "T":
+        return val * 1024.0
+    return val
+
+
+def load_states():
+    out = {}
+    for n in NODE_META:
+        for d in STATE_DIRS:
+            p = d / f"{n}.json"
+            if p.exists():
+                try:
+                    out[n] = json.loads(p.read_text())
+                    break
+                except Exception:
+                    pass
+    return out
+
+
+def compute_allocation_for_node(meta, vram_gb, exclusive_gpu, req_compute, compute_tier="normal"):
+    per_shard_gb = meta["card_vram_gb"] / meta["shards_per_gpu"]
+    if exclusive_gpu:
+        return (
+            "gpu:1",
+            False,
+            meta["gpu_bill"],
+            float(meta["card_vram_gb"]),
+            meta["shards_per_gpu"],
+            "exclusive",
+        )
+    vram_shards = max(1, math.ceil(vram_gb / per_shard_gb))
+    if compute_tier == "heavy":
+        comp_shards = max(1, math.ceil((req_compute / meta["eff_compute"]) * meta["shards_per_gpu"]))
+        shards = min(meta["shards_per_gpu"], max(vram_shards, comp_shards))
+        dom = (
+            "compute"
+            if comp_shards > vram_shards
+            else ("vram" if vram_shards > comp_shards else "balanced")
+        )
+    else:
+        shards = min(meta["shards_per_gpu"], vram_shards)
+        dom = "vram"
+    vram_locked_for_waste = vram_shards * per_shard_gb
+    if shards >= meta["shards_per_gpu"]:
+        return "gpu:1", False, meta["gpu_bill"], vram_locked_for_waste, meta["shards_per_gpu"], dom
+    return f"shard:{shards}", True, shards * meta["shard_bill"], vram_locked_for_waste, shards, dom
+
+
+def access_environment(args):
+    mps_env = []
+    if args.output:
+        out_dir = os.path.dirname(os.path.abspath(args.output))
+        if out_dir:
+            mps_env.append(f"LAB_MPS_OUT_DIR={out_dir}")
+    raw_extra = ":".join(x for x in [args.extra_dirs, os.environ.get("LAB_MPS_EXTRA_DIRS", "")] if x)
+    extra_list = []
+    for item in raw_extra.split(":"):
+        item = item.strip()
+        if not item:
+            continue
+        resolved_item = os.path.abspath(item) if not os.path.isabs(item) else item
+        if resolved_item not in extra_list:
+            extra_list.append(resolved_item)
+    shared_inputs = [
+        x
+        for x in extra_list
+        if x.startswith(
+            (
+                '/shared/users/',
+                '/shared_pools/',
+                '/data/slurm_shared/users/',
+                '/data/slurm_shared_pool/users/',
+                '@@WORKER_MOUNT@@/slurm_shared_pool/users/',
+            )
+        )
+    ]
+    if shared_inputs:
+        mps_env.append("LAB_MPS_SHARED_READ=" + ":".join(shared_inputs))
+    local_inputs = [x for x in extra_list if x not in shared_inputs]
+    if local_inputs:
+        mps_env.append("LAB_MPS_EXTRA_DIRS=" + ":".join(local_inputs))
+
+    return mps_env
+
+
+def prepare_access(cmd, mps_env, out_dirs_abs):
+    environment = os.environ.copy()
+    for k in ('LAB_MPS_EXTRA_DIRS', 'LAB_MPS_OUT_DIR', 'LAB_MPS_SHARED_READ'):
+        environment.pop(k, None)
+    environment.update(x.split('=', 1) for x in mps_env)
+    environment["LAB_ACL_LAYOUT"] = "2"
+    environment["LAB_DECLARED_OUTPUTS"] = json.dumps(out_dirs_abs)
+    environment['LAB_ACL_PREPARE_ONLY'] = '1'
+    print(
+        '[lab-submit] Preparing shared access before queueing. Node-local and new output paths are rechecked at launch.',
+        flush=True,
+    )
+    result = subprocess.run(
+        [
+            '/usr/bin/python3',
+            '-ISB',
+            '/usr/libexec/lab-storage-client.py',
+            '--lab-preflight-v2',
+            *cmd,
+        ],
+        env=environment,
+    )
+    if result.returncode:
+        sys.exit('[lab-submit] Shared access preparation failed. No job submitted.')
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Queue-first Slurm GPU submitter with cross-user shared MPS"
+    )
+    p.add_argument(
+        "--vram",
+        type=int,
+        default=12,
+        help="VRAM budget in GiB including user margin (default 12). 4 GiB slices, nominal 32/48/96 GiB cards.",
+    )
+    p.add_argument(
+        "--compute",
+        choices=["auto", "light", "normal", "heavy"],
+        default="auto",
+        help="auto (default) requests VRAM shards and uses predicted co-location impact. Manual light and normal size shards by VRAM. heavy uses max(VRAM shards, compute shards) and may take a whole GPU.",
+    )
+    p.add_argument(
+        "--cpus",
+        default="auto",
+        help="auto: learn CPU demand, borrow/return CPUs; an integer fixes the requested base",
+    )
+    p.add_argument(
+        "--mem",
+        default="auto",
+        help="Host RAM reservation (auto, cold start: 4G). Explicit sizes override learning.",
+    )
+    p.add_argument(
+        "--type",
+        choices=["C", "CG"],
+        default="C",
+        help="C (default): CUDA or non-rendering IsaacLab, even if nvidia-smi shows C+G. Use --dry-run to verify shared_MPS=ON. CG: active camera, video, GUI or RTX rendering only (no MPS). Check config even with --headless.",
+    )
+    p.add_argument("--qos", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--time", default="7-00:00:00", help="Time limit (default: 7 days, 7-00:00:00)")
+    p.add_argument("-J", "--name", default="lab-job", help="Job name")
+    p.add_argument("-o", "--output", default="", help="Log file path")
+    p.add_argument("-w", "--nodelist", default="", help="Optional: force specific node")
+    p.add_argument(
+        "--exclusive-gpu", action="store_true", help="Force exclusive whole GPU (--gres=gpu:1)"
+    )
+    p.add_argument("--no-mps", action="store_true", help="Disable shared MPS wrapper even for type C")
+    p.add_argument(
+        "--input-file",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Check a required regular file on each candidate (repeatable, no ACL grants from this flag)",
+    )
+    p.add_argument(
+        "--extra-dirs",
+        default="",
+        help="Colon-separated external directories (outside cwd) to auto-grant _labmps read/traverse ACLs",
+    )
+    p.add_argument(
+        "--out-dir",
+        action="append",
+        default=[],
+        help="Output directory path(s) under /shared/users/... for train-local-first HDD pool placement",
+    )
+    p.add_argument(
+        "--preflight-only",
+        action="store_true",
+        help="Verify candidate access and prepare shared MPS permissions without submitting. Unlike --dry-run this may update ACLs.",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Check candidate access and print the plan without changing ACLs or submitting",
+    )
+    p.add_argument("cmd", nargs=argparse.REMAINDER, help="Command (after --) or script path")
+    p.add_argument("--strict-mem", action="store_true", help="Keep the requested RAM as hard limit")
+    p.add_argument(
+        "--no-local-output",
+        action="store_true",
+        help="Keep original output handling; disable automatic job log and directory routing",
+    )
+    import lab_plan
+
+    p.add_argument(
+        '--prefer', choices=sorted(NODE_META), help='Prefer this server, then widen if still pending'
+    )
+    p.add_argument(
+        '--prefer-wait', type=lab_plan.parse_wait, help='Soft preference interval: 5m by default'
+    )
+    p.add_argument(
+        '--strict', dest='strict_node', choices=sorted(NODE_META), help='Strict node, same as -w'
+    )
+    args = p.parse_args()
+    if sum(bool(v) for v in (args.prefer, args.nodelist, args.strict_node)) > 1:
+        p.error('Choose one of --prefer, -w, --strict')
+    if args.prefer_wait is not None and not args.prefer:
+        p.error('--prefer-wait requires --prefer')
+    args.nodelist = args.nodelist or args.strict_node or ''
+    if args.time == 'auto':
+        print('[lab-submit] Estimate only; the hard limit stays at 7 days.')
+        args.time = '7-00:00:00'
+
+    if args.vram > 96:
+        p.error("Maximum nominal VRAM budget is 96 GiB")
+    cpu_auto = args.cpus.lower() == "auto"
+    if not cpu_auto and not re.fullmatch('[1-9][0-9]?', args.cpus):
+        p.error("--cpus expects auto or a positive integer")
+    args.cpus = 2 if cpu_auto else int(args.cpus)
+    if args.vram < 1 or args.cpus < 1:
+        p.error("VRAM and CPUs must be positive")
+    cmd = args.cmd
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    if not cmd:
+        p.error("Please provide a command after -- (e.g. lab-submit --vram 12 -- python train.py)")
+
+    if args.qos is not None and args.qos != "normal":
+        print(
+            f"[lab-submit] Notice: cluster uses account-specific QoS "
+            f"(24h half-life + automatic idle discount); '--qos {args.qos}' ignored, using account default.",
+            file=sys.stderr,
+        )
+
+    freeze_p = Path("/run/lab-upgrade-freeze")
+    if freeze_p.exists():
+        for _ in range(30):
+            if not freeze_p.exists():
+                break
+            time.sleep(0.5)
+
+        if freeze_p.exists():
+            p.error("Cluster configuration is being updated. Retry after the freeze.")
+    caller_uid = os.getuid()
+    caller_user = pwd.getpwuid(caller_uid).pw_name
+    local_node = local_node_name()
+    if not args.dry_run and not args.preflight_only:
+        import lab_drain
+
+        try:
+            lab_drain.require_submit(local_node)
+        except lab_drain.SubmissionDenied as exc:
+            p.error(str(exc))
+    import lab_cpu
+
+    index = lab_auto.load_index()
+    auto_compute = args.compute == "auto"
+    auto_ram = args.mem.lower() == "auto"
+    if auto_ram:
+        args.mem = "12G" if args.strict_mem else f"{lab_auto.COLD_GIB}G"
+    req_mem_gb = parse_mem_gb(args.mem)
+    states = load_states()
+    try:
+        primary_user, bound_map = route.resolve(local_node, caller_user, caller_uid, BINDINGS_PATH)
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        p.error(f"Cannot verify job owner: {exc}")
+
+    cpu_key = lab_auto.fingerprint(primary_user, cmd, os.getcwd(), args.vram, 0, args.type, args.no_mps)
+    if cpu_auto:
+        args.cpus, hist = lab_cpu.suggestion(index, cpu_key)
+        if args.nodelist:
+            args.cpus = min(args.cpus, NODE_META[args.nodelist]["max_cpus"])
+        print(
+            f"[lab-submit] CPU Auto: {args.cpus} logical CPUs requested, {hist} historical runs. Borrow/return 1 at a time; measured excess enters MAX_TRES. Use --cpus N for fixed placement.",
+            flush=True,
+        )
+    else:
+        print(f"[lab-submit] CPU fixed: {args.cpus} requested; no elastic changes.", flush=True)
+    eligible_nodes = []
+    for n, meta in NODE_META.items():
+        if args.nodelist and n != args.nodelist:
+            continue
+        if (
+            args.vram > meta["card_vram_gb"]
+            or args.cpus > meta["max_cpus"]
+            or req_mem_gb > meta["max_mem_gb"]
+        ):
+            continue
+        st = states.get(n, {})
+        # lab-storage-guard v1
+        storage = st.get("storage") or {}
+        if time.time() - storage.get("timestamp", 0) < 120:
+            blocked = [k for k, v in storage.get("disks", {}).items() if v.get("level") == "block"]
+            if blocked:
+                print(
+                    "[lab-submit] Skipping %s due to low disk space (%s)" % (n, ",".join(blocked)),
+                    file=sys.stderr,
+                )
+                continue
+        if n not in bound_map:
+            continue
+        eligible_nodes.append(n)
+
+    if not eligible_nodes:
+        print(
+            f"[lab-submit] No eligible node satisfies vram={args.vram}G, cpus={args.cpus}, mem={args.mem} "
+            f"for user {primary_user} ({caller_user} uid={caller_uid}).",
+            file=sys.stderr,
+        )
+        print(
+            "[lab-submit] Tip: Verify your server bindings at http://@@VIP@@/bind",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    out_dirs_abs = []
+    for item in args.out_dir or []:
+        for seg in str(item).split(":"):
+            seg = seg.strip()
+            if seg:
+                ap = os.path.normpath(os.path.abspath(seg))
+                if ap not in out_dirs_abs:
+                    out_dirs_abs.append(ap)
+
+    req_compute = 0 if auto_compute else COMPUTE_REQ_UNITS[args.compute]
+    allocations = {
+        n: compute_allocation_for_node(
+            NODE_META[n], args.vram, args.exclusive_gpu, req_compute, args.compute
+        )
+        for n in eligible_nodes
+    }
+    import lab_candidate
+    import lab_input_check
+    import lab_output_check
+
+    want_mps = args.type == "C" and not args.no_mps and not args.exclusive_gpu
+    mps_nodes = [n for n in eligible_nodes if want_mps and allocations[n][1]]
+    if args.dry_run and args.preflight_only:
+        p.error("Choose --dry-run or --preflight-only")
+    try:
+        args.required_files, args.file_labels = lab_input_check.collect(
+            args.input_file, cmd, bool(mps_nodes)
+        )
+    except ValueError as exc:
+        p.error(str(exc))
+    if args.required_files:
+        print('[lab-submit] Checking required input files: ' + ', '.join(args.file_labels), flush=True)
+    elif mps_nodes and (args.dry_run or args.preflight_only):
+        print(
+            '[lab-submit] No file inputs identified. Declare data and checkpoints hidden in scripts or configs with --input-file PATH before --.',
+            flush=True,
+        )
+    access_env = access_environment(args) if mps_nodes else []
+    if mps_nodes:
+        hints = lab_output_check.hints(cmd, lab_candidate.entry(cmd), out_dirs_abs)
+        if hints:
+            print(
+                '[lab-submit] Possible output locations: '
+                + ', '.join(hints)
+                + '. If written by the script, declare the dedicated parent with --out-dir before --. No automatic grants for hints.',
+                file=sys.stderr,
+                flush=True,
+            )
+    if mps_nodes and not args.dry_run:
+        # Prepare only after validating account-side access. Never execute job code.
+        eligible_nodes = lab_candidate.eligible(BROKER_BIN, eligible_nodes, args, out_dirs_abs, cmd)
+        mps_nodes = [n for n in mps_nodes if n in eligible_nodes]
+        if mps_nodes:
+            prepare_access(cmd, access_env, out_dirs_abs)
+            approved = lab_candidate.eligible(BROKER_BIN, mps_nodes, args, out_dirs_abs, cmd, mps_nodes)
+            eligible_nodes = [n for n in eligible_nodes if n not in mps_nodes or n in approved]
+    else:
+        eligible_nodes = lab_candidate.eligible(
+            BROKER_BIN, eligible_nodes, args, out_dirs_abs, cmd, mps_nodes
+        )
+    if not eligible_nodes:
+        p.error("No accessible target. Check the reported paths and bindings. No job submitted.")
+    key = lab_auto.fingerprint(
+        primary_user, cmd, os.getcwd(), args.vram, args.cpus, args.type, args.no_mps
+    )
+    # Reserve RAM against the union, including alternate GRES classes.
+    target_nodes = eligible_nodes[:]
+    _, ram, coverage = lab_auto.recommend(
+        index, key, [(n, want_mps and allocations[n][1]) for n in target_nodes], args.strict_mem
+    )
+    if auto_ram:
+        args.mem = f"{ram}G"
+        req_mem_gb = ram
+        target_nodes = [n for n in target_nodes if NODE_META[n]["max_mem_gb"] >= ram]
+        if not target_nodes:
+            p.error("Learned RAM reservation exceeds compatible nodes.")
+    preferred = args.prefer or ''
+    if preferred and preferred not in target_nodes:
+        print(
+            f'[lab-submit] {preferred} is incompatible or unavailable; proceeding in Auto.',
+            file=sys.stderr,
+        )
+        preferred = ''
+    widths = {n: allocations[n][4] for n in target_nodes}
+    full_nodes = [n for n in target_nodes if not allocations[n][1]]
+    whole = len(full_nodes) == len(target_nodes)
+    use_mps = want_mps and not whole
+    lead = preferred or min(target_nodes, key=lambda n: (not allocations[n][1], widths[n]))
+    count = widths[lead]
+    gres = 'gpu:1' if whole else f'shard:{count}'
+    plan = dict(
+        unit=4,
+        prefer=preferred,
+        wait=(300 if args.prefer_wait is None else args.prefer_wait) if preferred else 0,
+        widths=widths,
+        exclusive=bool(args.exclusive_gpu),
+    )
+    print(
+        '[lab-submit] Placement:',
+        (
+            'Strict ' + args.nodelist
+            if args.nodelist
+            else f'Prefer {preferred} {plan["wait"]}s' if preferred else 'Auto'
+        ),
+        '| candidates:',
+        ', '.join(n + '=' + ('whole' if n in full_nodes else f'{w} shards') for n, w in widths.items()),
+    )
+    mps_label = ("ON (shared only)" if full_nodes else "ON") if use_mps else "OFF"
+    if full_nodes:
+        print(
+            "[lab-submit] Full GPU, MPS OFF on: "
+            + ",".join(full_nodes)
+            + " (nominal capacity includes device overhead)"
+        )
+    if auto_compute or auto_ram:
+        mode = (
+            "auto (VRAM shards, throughput-based placement)"
+            if auto_compute
+            else "manual:" + args.compute
+        )
+        memory = ("auto->" if auto_ram else "manual:") + args.mem
+        print(
+            f"[lab-submit] compute={mode} memory={memory} | RAM history on {coverage} candidate(s) | profile={key[:10]}",
+            flush=True,
+        )
+    stepped = auto_ram and not args.strict_mem
+    ram_tag = "" if args.strict_mem else ("LAB_RAM=E2;" if stepped else "LAB_RAM=E1;")
+    if stepped:
+        print(
+            f"[lab-submit] Auto RAM {args.mem} reserved. At 80% request growth in 1 GiB steps, only the request is reserved. Excess use is billed. Below max(5%,3 GiB) available RAM, the largest overage is killed (policy OOM). Kernel OOM remains possible.",
+            file=sys.stderr,
+            flush=True,
+        )
+    elif ram_tag:
+        print(
+            f"[lab-submit] RAM {args.mem} | 新提交默认弹性内存，--mem 为预留量。按需每档增加 1 GiB，最多超出申请量 20%，末档按上限截断。仅申请量参与调度预留，触及硬上限仍可能 OOM。按预留与采样工作集较大值参与 GPU、CPU、内存三者取最大值计费。节点可用内存低于 10% 或 6 GiB 时停派，可用内存低于 max(5%,3 GiB) 时立即终止超额最多的弹性作业（策略 OOM）。--strict-mem 保持原硬限制。",
+            file=sys.stderr,
+            flush=True,
+        )
+    else:
+        print(f"[lab-submit] RAM {args.mem} | 严格硬限制", file=sys.stderr, flush=True)
+    dom = allocations[lead][5]
+    est_bill = min(
+        max(
+            NODE_META[n]["gpu_bill"] if n in full_nodes else widths[n] * NODE_META[n]["shard_bill"],
+            args.cpus * NODE_META[n]["cpu_bill"],
+            req_mem_gb * NODE_META[n]["mem_bill"],
+        )
+        for n in target_nodes
+    )
+    reason = "dispatch-time placement; eligible nodes: " + ",".join(target_nodes)
+    tier = None if auto_compute else {"light": 0, "normal": 1, "heavy": 2}[args.compute]
+
+    sched_mode = "pin" if bool(args.nodelist) else "auto"
+
+    target_parts = []
+    for n in target_nodes:
+        pt = NODE_META[n]["partition"]
+        if pt not in target_parts:
+            target_parts.append(pt)
+    part_arg = ",".join(target_parts) if target_parts else "@@PARTITIONS@@"
+
+    acct = f"u_{primary_user.lower()}" if re.fullmatch(r"[a-z0-9._-]+", primary_user.lower()) else "lab"
+
+    acct = billing_id.canonical(acct)
+    mps_env = []
+    if use_mps:
+        # One lab shard is 4 GiB on all candidate GPUs. Heavy mode may
+        # allocate more shards than the minimum implied by --vram.
+        cap_gib = 4 * count
+        mps_env.append(f"LAB_MPS_MEM_LIMIT={cap_gib}G")
+        print(
+            '[lab-submit] MPS limits by node: '
+            + ', '.join(
+                n + '=' + ('off' if n in full_nodes else str(w * plan['unit']) + ' GiB')
+                for n, w in widths.items()
+            )
+        )
+        mps_env.extend(access_env)
+        if args.required_files:
+            mps_env.append(
+                lab_input_check.MARKER + '=' + json.dumps(args.required_files, separators=(',', ':'))
+            )
+        if out_dirs_abs:
+            mps_env.append("LAB_OUTPUT_PARENTS_V1=" + json.dumps(out_dirs_abs, separators=(',', ':')))
+    if use_mps and len(set(widths.values())) > 1:
+        mps_env.append(lab_plan.marker(widths))
+    elif use_mps and full_nodes:
+        mps_env.append(f"LAB_MPS_SHARD_COUNT={count}")
+    if use_mps:
+        mps_env.append("LAB_ACL_LAYOUT=2")
+    pool_prefix = []
+    if out_dirs_abs or not args.no_local_output:
+        pool_prefix = ["/opt/lab-slurm/bin/lab-pool-exec"]
+        if not args.no_local_output:
+            pool_prefix.append("--local-first")
+        for od in out_dirs_abs:
+            pool_prefix += ["--out-dir", od]
+        pool_prefix.append("--")
+
+    out_pool_tag = (
+        " | out_pool=local-first (existing paths retained)"
+        if not args.no_local_output
+        else " | out_pool=explicit-only" if out_dirs_abs else " | out_pool=disabled"
+    )
+
+    if args.dry_run:
+        print("[lab-submit] 费率预估 · 每运行 1 小时的基础标准卡时（共享及分池优惠另计）")
+        for node in target_nodes:
+            x = NODE_META[node]
+            gpu = x["gpu_bill"] if node in full_nodes else x["shard_bill"] * widths[node]
+            cpu = args.cpus * x["cpu_bill"]
+            ram = req_mem_gb * x["mem_bill"]
+            print(
+                f"  {node}  GPU {gpu:.2f} / CPU {cpu:.2f} / RAM {ram:.2f}  →  {max(gpu,cpu,ram)/100:.3f} 卡时/h"
+            )
+        print("[lab-submit] 以最终落卡和 Slurm 分配为准")
+    inner_cmd = (["env"] + mps_env + ["/opt/lab-slurm/bin/lab-shared-mps"] + cmd) if use_mps else cmd
+    exec_cmd = pool_prefix + inner_cmd
+    broker_req = {
+        "placement": plan,
+        "nodes": target_nodes,
+        "node": target_nodes[0],
+        "partition": part_arg,
+        "job_name": args.name,
+        "gres": gres,
+        "cpus": args.cpus,
+        "cpu_auto": cpu_auto,
+        "cpu_key": cpu_key,
+        "mem": args.mem,
+        "qos": ("q_" + acct[2:] if acct.startswith("u_") else "normal"),
+        "time_limit": args.time,
+        "output": args.output,
+        "cwd": os.getcwd(),
+        "cmd": exec_cmd,
+        "sched_mode": sched_mode,
+        "use_mps": bool(use_mps),
+        "profile_key": key,
+        "auto_compute": auto_compute,
+        "stepped_ram": stepped,
+        "elastic_ram": bool(ram_tag),
+        "vram_gib": args.vram,
+        **({} if auto_compute else {"compute_tier": tier}),
+    }
+    t_desc = ",".join(
+        (
+            f"{n}->{bound_map[n]['user']}({bound_map[n]['uid']})"
+            if n in bound_map
+            else f"{n}->{caller_user}({caller_uid})"
+        )
+        for n in target_nodes
+    )
+    print(
+        f"[lab-submit] Origin={local_node} | Owner={primary_user} (acct={acct}) | Partition={part_arg} | Targets={t_desc} "
+        f"| gres={gres} | compute={args.compute}({dom}) | min_weight={est_bill:.1f}/s | shared_MPS={mps_label}{out_pool_tag}"
+    )
+    print(f"[lab-submit] Reason: {reason}")
+    if args.dry_run:
+        print("[lab-submit] Export names:", ",".join(sorted(route.environment(os.environ))))
+        print("[lab-submit] DRY-RUN (broker):", json.dumps(broker_req, ensure_ascii=False))
+        return
+    if args.preflight_only:
+        print(
+            '[lab-submit] No job submitted.'
+            if use_mps
+            else '[lab-submit] Node checks complete. MPS off. No job submitted.'
+        )
+        return
+    broker_req["environment"] = route.environment(os.environ)
+    res = subprocess.run([BROKER_BIN], input=json.dumps(broker_req), text=True)
+    sys.exit(res.returncode if res.returncode >= 0 else 128 - res.returncode)
+
+
+if __name__ == "__main__":
+    main()

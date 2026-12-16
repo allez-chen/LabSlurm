@@ -1,0 +1,347 @@
+#!/usr/bin/python3
+"""Local snapshot for the Slurm select plugin. No network or RPC on its scheduling path."""
+import json, math, os, sys, tempfile, time, subprocess
+from pathlib import Path
+
+sys.path.insert(0, '/opt/lab-slurm/bin')
+from lab_auto import signature
+from lab_gpu_admit import blocked as legacy_blocked
+from lab_slurm_gres import query_slurm_gres_allocations
+
+NODES = @@NODE_NAMES@@
+BASE = Path('/run/lab-dispatch')
+
+
+def publish(name, body):
+    with tempfile.NamedTemporaryFile(dir=BASE, mode='w', delete=False) as f:
+        f.write(body)
+    os.chmod(f.name, 0o644)
+    os.replace(f.name, BASE / name)
+
+
+def card(g, slot, blocked):
+    idx = int(g['slurm_idx'])
+    used = int(slot.get('used_shards', 0))
+    jobs = {str(j['id']) for j in slot.get('user_jobs', [])}
+    live = [p for p in g['slurm_pids'] if int(p['pid']) > 0]
+    pids = {str(p['job_id']) for p in live}
+    leg = legacy_blocked(g)
+    # Mode 3 requires distinct, fully observed jobs. A single job with
+    # conflicting process modes remains unknown rather than a mixed group.
+    seen = {}
+    for p in live:
+        typ = p.get("type")
+        mode = 1 if typ in ("M", "M+C", "M+C+G", "C+M") else 2 if typ in ("C", "C+G") else -1
+        jid = str(p['job_id'])
+        if seen.setdefault(jid, mode) != mode:
+            seen[jid] = -1
+    modes = set(seen.values())
+    if blocked or leg or slot.get('exclusive') or slot.get('hold_jids'):
+        kind = -1
+    elif jobs != pids or -1 in modes or bool(jobs) != bool(used):
+        kind = -1
+    else:
+        kind = 3 if modes == {1, 2} else next(iter(modes), 0)
+    free = math.floor(g['mem_total_mib'] - g['mem_used_mib'])
+    return (
+        idx,
+        used,
+        len(jobs),
+        kind,
+        free,
+        math.ceil(g['power_w']),
+        int(g['power_limit_w']),
+        int(g['util_gpu']),
+        signature(jobs),
+    )
+
+
+def rolling(n, gpus, rows, ts):
+    # One entry per distinct GPU sample. Do not average over a changed job set.
+    path = BASE / (n + ".window")
+    try:
+        prev = json.loads(path.read_text())
+    except (ValueError, OSError):
+        prev = {}
+    if not isinstance(prev, dict):
+        prev = {}
+    uuids = {int(g['slurm_idx']): g['uuid'] for g in gpus}
+    output = []
+    data = {}
+    for row in rows:
+        key = uuids[row[0]] + '.' + str(row[8]) + '.' + str(row[3])
+        series = prev.get(key, [])
+        try:
+            series = [
+                r
+                for r in series
+                if len(r) == 3 and all(type(v) is int for v in r) and ts - 60 < r[0] < ts
+            ]
+        except TypeError:
+            series = []
+        if series and ts - series[-1][0] > 35:
+            series = []
+        series.append([ts, row[5], row[7]])
+        data[key] = series[-8:]
+        output.append((*row, *(round(sum(r[k] for r in series) / len(series)) for k in (1, 2))))
+    publish(path.name, json.dumps(data, separators=(',', ':')))
+    return output
+
+
+# The two utilization signals are time-weighted. Both memory signals are
+# maxima over the entire rolling window, including Slurm reservations.
+WINDOW = 300
+WARMUP = 120
+MAX_AGE = 25
+
+
+def commitments():
+    import re
+    from lab_job_events import gpu_retries
+
+    result = {}
+    try:
+        raw = subprocess.check_output(
+            ['/opt/lab-slurm/25.11.9/bin/scontrol', 'show', 'node', '-o'],
+            text=True,
+            timeout=2,
+            stderr=subprocess.DEVNULL,
+        )
+        holds = gpu_retries(time.time())
+        for line in raw.splitlines():
+            fields = dict(re.findall(r'(?:^| )(NodeName|RealMemory|AllocMem|Gres)=([^ ]+)', line))
+            node = fields.get('NodeName')
+            if node not in NODES:
+                continue
+            cap = int(fields['RealMemory'])
+            allocated = int(fields['AllocMem'])
+            total = int(
+                re.search(r'(?:^|,)shard:(?:[a-zA-Z0-9_]+:)?(\d+)(?:\(|,|$)', fields['Gres'])[1]
+            )
+            if cap <= 0 or not 0 <= allocated <= cap or total <= 0:
+                continue
+            result[node] = [allocated, total, {}]
+        for hold in holds.values():
+            if hold['node'] not in result:
+                continue
+            _, total, indices = result[hold['node']]
+            idx = hold['index']
+            indices[idx] = indices.get(idx, 0) + (hold['shards'] or total)
+    except (
+        KeyError,
+        TypeError,
+        IndexError,
+        ValueError,
+        OverflowError,
+        OSError,
+        subprocess.SubprocessError,
+    ):
+        return {}
+    return result
+
+
+def reading(d, g, row, ts, committed):
+    m = d['host_metrics']
+    cpu = m['cpu_pct']
+    gpu = g['util_gpu']
+    used = g['mem_used_mib']
+    cap = g['mem_total_mib']
+    avail = d['mem_avail_gib']
+    ram = d['mem_total_gib']
+    reserved_mib, total, held = committed
+    reserved = 100 * reserved_mib / round(1024 * ram) if round(1024 * ram) > 0 else 0
+    count = len(d['gpus'])
+    if not all(
+        type(x) in (float, int) and math.isfinite(x)
+        for x in (cpu, gpu, used, cap, avail, ram, m['sampled_at'], m['interval_s'], reserved)
+    ):
+        return None
+    if not (
+        abs(m['sampled_at'] - ts) <= 5
+        and 0 < m['interval_s'] <= MAX_AGE
+        and row[2] > 0
+        and row[3] in (1, 2, 3)
+        and row[5] > 0
+        and 0 <= cpu <= 100
+        and 0 <= gpu <= 100
+        and 0 <= used <= cap
+        and cap > 0
+        and 0 < ram
+        and 0 <= avail <= ram
+        and 0 <= reserved <= 100
+        and count
+        and total > 0
+        and total % count == 0
+        and row[1] > 0
+    ):
+        return None
+    slices = total // count
+    vram = max(100 * used / cap, 100 * (row[1] + held.get(row[0], 0)) / slices)
+    memory = max(100 * (ram - avail) / ram, reserved)
+    return [ts, cpu, gpu, vram, memory]
+
+
+def summarize(series, window=WINDOW):
+    if len(series) < 2 or series[-1][0] - series[0][0] < window:
+        return None
+    begin = series[-1][0] - window
+    cpu = gpu = 0.0
+    for prev, cur in zip(series, series[1:]):
+        delta = cur[0] - prev[0]
+        if not 0 < delta <= MAX_AGE:
+            return None
+        dt = cur[0] - max(begin, prev[0])
+        # CPU covers the preceding interval. Integrate point GPU readings
+        # by linear interpolation, clipping the first interval at the cutoff.
+        cpu += cur[1] * dt
+        gpu += (cur[2] + (prev[2] - cur[2]) * dt / (2 * delta)) * dt
+    samples = [v for v in series if v[0] >= begin]
+    return [cpu / window, gpu / window, max(v[3] for v in samples), max(v[4] for v in samples)]
+
+
+def admission(series):
+    """Field 19: unknown, ready, warming, CPU busy, GPU busy. RAM is checked per job."""
+    seconds = min(WINDOW, series[-1][0] - series[0][0])
+    if seconds < WARMUP:
+        return 2, None
+    values = summarize(series, seconds)
+    if not values or not all(math.isfinite(x) and x >= 0 for x in values):
+        return 0, None
+    cpu, gpu, _, ram = values
+    reason = 3 if cpu >= 80 else 4 if gpu >= 80 else 1
+    return reason, values
+
+
+def qualify(d, rows, ts, now, old, committed):
+    cards = {int(g['slurm_idx']): g for g in d['gpus']}
+    updated = {}
+    output = []
+    for r in rows:
+        g = cards[r[0]]
+        key = f"{g['uuid']}:{r[8]}:{r[1]}:{r[2]}:{r[3]}"
+        low = 0
+        try:
+            v = reading(d, g, r, ts, committed)
+            if v and 0 <= now - ts <= MAX_AGE:
+                history = old.get(key, {}).get('samples', [])
+                if history and not 0 <= ts - history[-1][0] <= MAX_AGE:
+                    history = []
+                if history and history[-1][0] == ts:
+                    history[-1][3:] = [max(a, b) for a, b in zip(history[-1][3:], v[3:])]
+                else:
+                    history.append(v)
+                while len(history) > 1 and history[1][0] <= ts - WINDOW:
+                    history.pop(0)
+                status, values = admission(history)
+                # Keep the existing low flag strictly five-minute, including during rollout.
+                stats = values if ts - history[0][0] >= WINDOW else None
+                low = int(stats is not None and status == 1)
+                # Round available memory down. No job-specific allowance is reserved here.
+                total_mib = round(d['mem_total_gib'] * 1024)
+                left_mib = math.floor(total_mib * (100 - values[3]) / 100 + 1e-7) if values else 0
+                updated[key] = dict(
+                    samples=history,
+                    stats=stats,
+                    low=low,
+                    status=status,
+                    ram=[total_mib, left_mib, committed[0]],
+                )
+        except (
+            AttributeError,
+            KeyError,
+            TypeError,
+            IndexError,
+            ValueError,
+            OverflowError,
+            ZeroDivisionError,
+        ):
+            pass
+        output.append((*r, low))
+    return output, updated
+
+
+def low_window(n, d, rows, ts, now, committed):
+    path = BASE / (n + '.low')
+    try:
+        old = json.loads(path.read_text())
+    except (ValueError, OSError):
+        old = {}
+    output, data = qualify(d, rows, ts, now, old, committed)
+    publish(path.name, json.dumps(data, separators=(',', ':')))
+    return output, {k.split(':', 1)[0]: (v['status'], *v['ram']) for k, v in data.items()}
+
+
+def pct(x):
+    return round(x) if isinstance(x, (int, float)) and 0 <= x <= 100 else -1
+
+
+def extra(row, g, slot, d, storage):
+    src = 1 if pct(g.get('dram_bw_mean')) >= 0 else 2
+    bw = pct(g.get('dram_bw_mean' if src == 1 else 'util_mem_pct'))
+    reason = 0
+    if row[3] < 0:
+        reason = (
+            1
+            if storage
+            else 2 if legacy_blocked(g) else 3 if slot.get('exclusive') or slot.get('hold_jids') else 4
+        )
+    return (
+        *row,
+        bw,
+        pct((d.get('host_metrics') or {}).get('cpu_pct')),
+        int(g['mem_total_mib']),
+        reason,
+        int(g['index']),
+        src if bw >= 0 else 0,
+    )
+
+
+def main():
+    alloc = query_slurm_gres_allocations(timeout=3)
+    if not alloc:
+        # Distinguish an empty cluster from a broken accounting RPC.
+        if subprocess.check_output(
+            ['/opt/lab-slurm/25.11.9/bin/squeue', '-h', '-t', 'R,ST,S,CG,CF', '-o', '%b'],
+            text=True,
+            timeout=3,
+        ).strip():
+            raise RuntimeError('allocation map missing')
+    commits = commitments()
+    now = int(time.time())
+    for n in NODES:
+        try:
+            d = json.loads((Path('/run/lab-gpu-state') / (n + '.json')).read_text())
+            ts = int(min(d['timestamp'], d.get('data_timestamp', d['timestamp'])))
+            if (
+                d['node'] != n
+                or not d.get('probe_ok')
+                or not d.get('apps_query_ok')
+                or not -5 <= now - ts <= 60
+            ):
+                raise ValueError('stale/invalid GPU samples')
+            storage = d.get('storage', {})
+            blocked = any(x.get('level') == 'block' for x in storage.get('disks', {}).values())
+            rows = sorted(card(g, alloc.get((n, int(g['slurm_idx'])), {}), blocked) for g in d['gpus'])
+            if not rows or [r[0] for r in rows] != list(range(len(rows))):
+                raise ValueError('bad GPU indices')
+            rows = rolling(n, d['gpus'], rows, ts)
+            rows, status = low_window(n, d, rows, ts, now, commits.get(n))
+            byidx = {int(g['slurm_idx']): g for g in d['gpus']}
+            rows = [
+                (
+                    *extra(r, byidx[r[0]], alloc.get((n, r[0]), {}), d, blocked),
+                    *status.get(byidx[r[0]]['uuid'], (0, 0, 0, 0)),
+                    int(byidx[r[0]].get('compute_default') is True),
+                )
+                for r in rows
+            ]
+            body = f'v1 {now} {ts} {len(rows)}\n' + ''.join(' '.join(map(str, r)) + '\n' for r in rows)
+        except (KeyError, TypeError, ValueError, OSError, OverflowError) as e:
+            publish(n + '.low', '{}')
+            body = 'unavailable\n'
+            print(n, type(e).__name__, flush=True)
+        publish(n + '.slots', body)
+
+
+if __name__ == '__main__':
+    main()

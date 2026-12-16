@@ -1,0 +1,7 @@
+[Unit]
+Description=Health Check and Per-GPU Self-Heal for Shared _labmps NVIDIA MPS Daemons
+After=lab-shared-mps-daemons.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -c 'if systemctl is-active --quiet lab-shared-mps-daemons.service; then exec systemctl reload lab-shared-mps-daemons.service; else exec systemctl start lab-shared-mps-daemons.service; fi'

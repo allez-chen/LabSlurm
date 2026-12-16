@@ -1,0 +1,172 @@
+"""Pure V0.2 identity checks shared by dispatch, dashboard and notifications.
+
+A caller can index a fresh binding snapshot once per request. No process-wide
+cache survives a change of membership, and billing aliases confer no access.
+"""
+
+from hashlib import sha256
+import re
+from types import MappingProxyType
+from typing import Mapping, NamedTuple, Tuple
+
+NODES = frozenset(@@NODE_NAMES@@)
+FIRST_UID, UID_LIMIT = @@FIRST_UID@@, @@UID_LIMIT@@
+# These are pre-existing host-local logins, not a single cluster identity.
+# This exception grants no administrator role. SSH still verifies that role.
+LOCAL_OPERATORS = MappingProxyType(@@OPS_MAP@@)
+LOGIN = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}")
+UNASSIGNED = frozenset(("", "None assigned", "None", "(null)"))
+
+
+class _Index(NamedTuple):
+    owners: Mapping[int, str]
+    logins: Mapping[Tuple[str, str], str]
+    members: Mapping[str, Mapping[str, str]]
+
+
+def _name(value):
+    return isinstance(value, str) and LOGIN.fullmatch(value) is not None
+
+
+def index(bindings):
+    """Validate the entire users map, including conflicts on a different host."""
+    if isinstance(bindings, _Index):
+        return bindings
+    if not isinstance(bindings, dict) or not bindings:
+        return None
+    owners, logins, names, directory = {}, {}, {}, {}
+    for primary, rows in bindings.items():
+        if not _name(primary) or not isinstance(rows, dict) or not rows:
+            return None
+        if names.setdefault(primary.lower(), primary) != primary:
+            return None
+        members = {}
+        for node, row in rows.items():
+            if node not in NODES or not isinstance(row, dict):
+                return None
+            uid, gid, login = row.get("uid"), row.get("gid"), row.get("user")
+            if type(uid) is not int or type(gid) is not int or uid != gid:
+                return None
+            if not FIRST_UID <= uid < UID_LIMIT or not _name(login):
+                return None
+            if owners.setdefault(uid, primary) != primary or (node, login) in logins:
+                return None
+            if names.setdefault(login.lower(), primary) != primary:
+                return None
+            logins[node, login] = primary
+            members[node] = login
+        directory[primary] = MappingProxyType(members)
+    if len(owners) != len(bindings):
+        return None
+    for host, operator in LOCAL_OPERATORS.items():
+        if operator in names:
+            return None
+        logins[host, operator] = operator
+        directory[operator] = MappingProxyType({host: operator})
+    return _Index(MappingProxyType(owners), MappingProxyType(logins), MappingProxyType(directory))
+
+
+def resolve(bindings, node, login, uid, gid):
+    """A node login, UID and private primary GID must agree on one person."""
+    if type(uid) is not int or type(gid) is not int or uid != gid:
+        return None
+    if not _name(login) or not isinstance(node, str):
+        return None
+    table = index(bindings)
+    if not table:
+        return None
+    if uid == 1000:
+        return login if LOCAL_OPERATORS.get(node) == login else None
+    owner = table.owners.get(uid)
+    return owner if owner is not None and table.logins.get((node, login)) == owner else None
+
+
+def session_valid(sess, bindings):
+    if not isinstance(sess, dict) or type(sess.get("uid")) is not int:
+        return False
+    if sess.get("is_personal") is not True:
+        return (
+            sess.get("is_root") is True
+            and sess["uid"] == 0
+            and sess.get("login_user") == "root"
+            and _name(sess.get("login_node"))
+            and sess["login_node"] in NODES
+        )
+    owner = resolve(
+        bindings, sess.get("login_node"), sess.get("login_user"), sess["uid"], sess.get("gid")
+    )
+    return owner is not None and owner == sess.get("primary_user")
+
+
+def owns_job(primary, bindings, history, billing, *, job, user, uid, account, node, start, submit=""):
+    """Authorize one accounting row. Never use account totals to infer ownership."""
+    table = index(bindings)
+    if not table or not _name(primary) or not _name(user) or not isinstance(node, str):
+        return False
+    if primary not in table.members or account not in (
+        "u_" + primary.lower(),
+        "u_" + billing.owner(primary),
+    ):
+        return False
+    if isinstance(uid, str) and re.fullmatch(r"[0-9]{1,5}", uid):
+        uid = int(uid)
+    if type(uid) is not int or not re.fullmatch(r"[1-9][0-9]{0,8}", str(job)):
+        return False
+    if uid == @@DISPATCH_UID@@:
+        # Only the final broker-generated label establishes ownership, even
+        # for holds. A queued cancellation has no assigned node to verify.
+        if user != "_labdispatch" or not isinstance(submit, str):
+            return False
+        if billing.dispatch_owner(submit) != primary:
+            return False
+        tag = submit.rsplit("--comment=", 1)[-1].strip()
+        members = table.members[primary]
+        if tag.endswith(";LEGACY_HOLD=1;"):
+            return node in members
+        match = re.match(r"LAB_OWNER=[^;]+;LAB_TARGET=([^;]+);", tag)
+        if not match or (node not in NODES and node not in UNASSIGNED):
+            return False
+        target = match[1]
+        if node in UNASSIGNED:
+            return target == "auto" or target in members.values()
+        return node in members and target in ("auto", members[node])
+    if node not in NODES or table.logins.get((node, user)) != primary:
+        return False
+    if uid == 1000 or FIRST_UID <= uid < UID_LIMIT:
+        return resolve(table, node, user, uid, uid) == primary
+    # The root-owned migration record pins the old local UID to a specific
+    # job, login, host and start. It can only authorize historical display.
+    return (
+        1000 <= uid < 60000
+        and isinstance(history, dict)
+        and isinstance(start, str)
+        and start not in ("", "Unknown", "None")
+        and history.get(str(job)) == [user, uid, node, start]
+    )
+
+
+def mail_key(bindings, uids, anchors, node, login, uid):
+    """Use the prior subscription key only for its verified migrated owner."""
+    owner = resolve(bindings, node, login, uid, uid)
+    if owner is None or not isinstance(uids, dict):
+        return None
+    live = uids.get(node)
+    if not isinstance(live, dict) or live.get(login) != uid or list(live.values()).count(uid) != 1:
+        return None
+    if uid == 1000:
+        return sha256(f"{node}:{uid}:{login}".encode()).hexdigest()
+    row = anchors.get(owner) if isinstance(anchors, dict) else None
+    if row:
+        local = row.get('nodes', {}).get(node, {})
+        key = row.get('key')
+        if (
+            local.get('user') == login
+            and local.get('uid') == uid
+            and isinstance(key, str)
+            and re.fullmatch('[0-9a-f]{64}', key)
+        ):
+            return key
+        return None
+    if FIRST_UID <= uid < UID_LIMIT:
+        return sha256(f"cluster:{uid}:{owner}".encode()).hexdigest()
+    return None

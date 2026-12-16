@@ -1,0 +1,495 @@
+"""Web-session-bound email preferences and Slurm accounting poller."""
+
+import datetime, hashlib, hmac, html, json, re, secrets, sqlite3, subprocess, time
+from pathlib import Path
+from contextlib import closing
+import lab_billing_identity as billing_id
+import subscriptions
+
+DB = Path('/var/lib/lab-job-mail/subscriptions.sqlite3')
+HEALTH = Path('/var/lib/lab-job-mail/health.json')
+ROUTE = '/account/email'
+OPTIONS = {
+    'idle': (
+        '作业活动异常',
+        '连续 15 分钟在网页提示，满 30 分钟按通知订阅发信。同一次异常只提醒一次，不会自动停作业。',
+    ),
+    'start': ('作业开始运行', '结束排队，已分配 GPU 开始执行'),
+    'done': ('作业正常完成', '任务正常退出（COMPLETED）'),
+    'error': ('作业运行失败', '程序报错退出或节点异常（FAILED）'),
+    'timeout': ('作业到达时限', '运行达到设定时长上限（TIMEOUT）'),
+    'oom': ('内存超限终止', '内核 OOM 或整机内存紧急保护（策略 OOM）'),
+    'cancel': ('作业已被取消', '手动取消或系统取消（CANCELLED）'),
+}
+NODES = @@NODE_NAMES@@
+
+
+def active():
+    return b' @@VIP@@/' in subprocess.check_output(
+        ['/usr/sbin/ip', '-o', '-4', 'addr', 'show'], timeout=3
+    )
+
+
+def _read_health():
+    try:
+        d = json.loads(HEALTH.read_text())
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def check_transport(live=False):
+    """Check backend mail transport connectivity via isolated systemd unit."""
+    try:
+        if not active():
+            return True
+    except Exception:
+        return False
+    now = int(time.time())
+    d = _read_health()
+    ts = int(d.get('ts', 0) or 0)
+    ok = bool(d.get('ok') is True)
+    need_probe = (ts <= 0) or (now - ts > (5 if live else 120)) or (live and not ok and now - ts > 3)
+    if need_probe:
+        t0 = int(time.time()) - 1
+        try:
+            r = subprocess.run(
+                ['/bin/systemctl', 'start', 'lab-job-mail-check.service'],
+                timeout=8,
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if r.returncode != 0:
+                return False
+        except Exception:
+            return False
+        d2 = _read_health()
+        return bool(d2.get('ok') is True and int(d2.get('ts', 0) or 0) >= t0)
+    return bool(ok and (now - ts) <= 150)
+
+
+def trigger_delivery_async():
+    try:
+        subprocess.Popen(
+            ['/bin/systemctl', 'start', '--no-block', 'lab-job-mail.service'],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def connect():
+    return sqlite3.connect(DB, timeout=4)
+
+
+def rpc(op, **data):
+    if op == 'event' and int(data['when']) < mail_keys().get('restore_after', {}).get(data['owner'], 0):
+        return {'ok': True}
+    data.update(op=op, nonce=secrets.token_hex(16))
+    with closing(connect()) as db:
+        return subscriptions.api(db, data, int(time.time()))
+
+
+def identities():
+    b = json.loads(Path('/etc/slurm/user_bindings.json').read_text())['users']
+    u = {}
+    for n in NODES:
+        try:
+            u[n] = json.loads(Path('/run/lab-gpu-state', n + '.json').read_text())['user_uids']
+        except (KeyError, OSError, ValueError):
+            u[n] = {}
+    return b, u
+
+
+# Stable mail keys are valid only after matching the current node, login and
+# UID against a verified cluster member. Never map through the billing alias.
+KEYS = Path('/etc/slurm/lab-notice-identities.json')
+
+
+def mail_keys():
+    try:
+        return json.loads(KEYS.read_bytes())
+    except (OSError, ValueError):
+        return {}
+
+
+def identity(n, uid, name, b, u):
+    users = u.get(n, {})
+    if (
+        not name
+        or type(uid) != int
+        or users.get(name) != uid
+        or uid < 1000
+        or list(users.values()).count(uid) != 1
+    ):
+        return None
+    match = [
+        (p, m)
+        for p, m in b.items()
+        if (m.get(n, {}).get('user') == name or m.get(n, {}).get('uid') == uid)
+    ]
+    if len(match) > 1:
+        return None
+    if match:
+        primary, aliases = match[0]
+        if aliases[n].get('user') != name or aliases[n].get('uid') != uid:
+            return None
+        key = mail_keys().get('anchors', {}).get(primary)
+        if key:
+            old = key['nodes'].get(n, {})
+            if old.get('user') == name and old.get('uid') == uid:
+                return key['key']
+            return None
+        if (
+            len({v.get('uid') for v in aliases.values()}) == 1
+            and @@FIRST_UID@@ <= uid < @@UID_LIMIT@@
+        ):
+            return hashlib.sha256(f'cluster:{uid}:{primary}'.encode()).hexdigest()
+        main = aliases.get('@@HEAD@@')
+        if main:
+            if (
+                main.get('user') != primary
+                or u.get('@@HEAD@@', {}).get(primary) != main['uid']
+            ):
+                return None
+            n, uid, name = '@@HEAD@@', main['uid'], primary
+    return hashlib.sha256(f'{n}:{uid}:{name}'.encode()).hexdigest()
+
+
+def owner_for_job(uid, acct, node, b, u):
+    if uid == @@DISPATCH_UID@@ and acct.startswith('u_'):
+        matches = [name for name in u['@@HEAD@@'] if name.lower() == acct[2:]]
+        if len(matches) != 1:
+            return None
+        name = matches[0]
+        return identity('@@HEAD@@', u['@@HEAD@@'][name], name, b, u)
+    matches = [name for name, id_ in u.get(node, {}).items() if id_ == uid]
+    if len(matches) != 1:
+        return None
+    return identity(node, uid, matches[0], b, u)
+
+
+JOB_ROUTES = Path('/etc/slurm/lab-job-mail-routes.json')
+
+
+def job_routes():
+    """Site-approved job notifications only. A billing link alone grants no delivery."""
+    try:
+        raw = json.loads(JOB_ROUTES.read_bytes())
+    except FileNotFoundError:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError('invalid job mail routing configuration')
+    return raw
+
+
+def job_recipient(name, source_key, node, acct, bindings, users, routes):
+    """Return the verified subscription key and its earliest eligible event."""
+    if not source_key:
+        return None, 0
+    if name not in routes:
+        return source_key, 0
+    rule = routes[name]
+    target = rule['to']
+    since = rule['since']
+    source_uid = rule['source_uids'].get(node)
+    if (type(since) is not int or since <= 0 or type(source_uid) is not int
+            or billing_id.ALIASES.get(name) != target
+            or acct not in ('u_' + name, 'u_' + target)
+            or identity(node, source_uid, name, bindings, users) != source_key):
+        return None, 0
+    # Pin the recipient to its bound primary login, even on a different execution node.
+    primary = bindings.get(target, {}).get('@@HEAD@@', {})
+    if primary.get('user') != target or primary.get('uid') != rule['target_uid']:
+        return None, 0
+    key = identity('@@HEAD@@', primary['uid'], target, bindings, users)
+    return key, since
+
+
+def poll():
+    watch = rpc('watch')['watch']
+    if not watch:
+        return
+    for key, began in mail_keys().get('restore_after', {}).items():
+        if key in watch:
+            watch[key] = max(int(watch[key]), int(began))
+    b, u = identities()
+    routes = job_routes()
+    lines = subprocess.check_output(
+        [
+            '/opt/lab-slurm/25.11.9/bin/sacct',
+            '-X',
+            '-n',
+            '-P',
+            '-a',
+            '-S',
+            'now-2days',
+            '-o',
+            'JobIDRaw,UID,Account,NodeList,State,Start,End,SubmitLine',
+        ],
+        timeout=20,
+        text=True,
+    )
+    now = int(time.time())
+    seenfile = Path('seen.json')
+    seen = json.loads(seenfile.read_text()) if seenfile.exists() else {}
+    seen = {k: v for k, v in seen.items() if v > now - 3 * 86400}
+    for row in lines.splitlines():
+        cols = row.split('|', 7)
+        if len(cols) != 8:
+            continue
+        jid, uid, acct, node, state, start, end, submit = cols
+        if node not in NODES or not uid.isdigit() or not re.fullmatch('[0-9_+]{1,40}', jid):
+            continue
+        if int(uid) == @@DISPATCH_UID@@:
+            real = billing_id.dispatch_owner(submit)
+            if not real or acct not in billing_id.accounts('u_' + real.lower()):
+                continue
+            tag = submit.rsplit('--comment=', 1)[-1]
+            mt = re.match(r'^LAB_OWNER=[A-Za-z0-9_.-]+;LAB_TARGET=([A-Za-z0-9_.-]+);', tag)
+            if not mt:
+                continue
+            ent = b.get(real, {}).get(node)
+            if ent and mt[1] in ('auto', ent.get('user')):
+                owner = identity(node, ent.get('uid'), ent.get('user'), b, u)
+            elif real not in b and mt[1] in ('auto', real):
+                owner = identity(node, u.get(node, {}).get(real, -1), real, b, u)
+            else:
+                continue
+        else:
+            owner = owner_for_job(int(uid), acct, node, b, u)
+            real = next((name for name, n in u.get(node, {}).items() if n == int(uid)), None)
+        owner, route_since = job_recipient(real, owner, node, acct, b, u, routes)
+        if owner not in watch:
+            continue
+        kind = {
+            'COMPLETED': 'done',
+            'FAILED': 'error',
+            'NODE_FAIL': 'error',
+            'PREEMPTED': 'error',
+            'BOOT_FAIL': 'error',
+            'DEADLINE': 'timeout',
+            'TIMEOUT': 'timeout',
+            'OUT_OF_MEMORY': 'oom',
+            'CANCELLED': 'cancel',
+        }.get(state.split(' ')[0])
+        if kind in ('error', 'cancel'):
+            finished = 0
+            try:
+                began = int(datetime.datetime.fromisoformat(start).timestamp())
+                finished = int(datetime.datetime.fromisoformat(end).timestamp())
+                notices = json.loads((Path('/run/lab-policy-oom') / node).read_text())
+                if any(j == jid and s == began and s <= t <= finished + 3 for j, s, t in notices):
+                    kind = 'oom'
+                elif now - finished < 45:
+                    kind = None
+            except (OSError, ValueError, TypeError):
+                pass
+            if any(f'{owner}:{jid}:{event}:{finished}' in seen for event in ('error', 'cancel', 'oom')):
+                kind = None
+        for ev, iso in [('start', start), (kind, end)]:
+            if not ev:
+                continue
+            try:
+                ts = int(datetime.datetime.fromisoformat(iso).timestamp())
+            except ValueError:
+                continue
+            token = f'{owner}:{jid}:{ev}:{ts}'
+            if ts < max(watch[owner], route_since) or ts <= now - 172700 or token in seen or ts > now:
+                continue
+            rpc('event', owner=owner, event=ev, job=jid, when=ts, node=node)
+            seen[token] = ts
+    tmp = seenfile.with_suffix('.new')
+    tmp.write_text(json.dumps(seen))
+    tmp.replace(seenfile)
+
+
+def render(s, form, css, js, nav):
+    esc = html.escape
+    csrf = s.setdefault('email_csrf', secrets.token_urlsafe(32))
+    hidden = f'<input type="hidden" name="csrf" value="{csrf}">'
+    header = (
+        f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f'<title>邮箱提醒 · lab-gpu</title><style>{css}</style>{js}</head>'
+        f'<body><div class="wrap">{nav("email")}<main class="main-wrap">'
+        f'<div class="page-head"><div><h1 class="page-title">邮箱提醒</h1>'
+        f'<p class="page-sub">当前账号 <span class="mono">{esc(s["login_user"])}@{esc(s["login_node"])}</span> · 作业状态变更推送（5 分钟内连续多条状态自动合并发送，验证码即时发送）</p></div>'
+        f'<div class="toolbar"><a class="btn btn-secondary" href="/login">返回账户设置</a></div></div>'
+        f'<div class="mailwrap">'
+    )
+    tail = '</div></main></div></body></html>'
+    op = (form or {}).get('action', 'get')
+    is_active = False
+    try:
+        is_active = active()
+        if form and not is_active:
+            return (
+                header
+                + '<div class="alert-err">当前为备控节点，请从 <a style="color:#fff;text-decoration:underline" href="http://@@VIP@@/account/email">集群主入口</a> 修改邮箱设置。</div>'
+                + tail
+            )
+        uid = identity(s['login_node'], s['uid'], s['login_user'], *identities())
+        if not uid:
+            raise OSError()
+        if form is not None and (
+            not hmac.compare_digest(form.get('csrf', '').encode(), csrf.encode())
+            or op not in ('request', 'verify', 'cancel_code', 'save', 'unbind', 'get')
+        ):
+            raise ValueError()
+        args = {'owner': uid}
+        if op in ('request', 'verify', 'save'):
+            args['modes'] = [opt for opt in OPTIONS if (form or {}).get(opt) == 'on']
+        if op == 'request':
+            addr_in = form.get('email', '').strip()
+            if not subscriptions.valid(addr_in):
+                d = rpc('get', owner=uid)
+                d['msg'] = '邮箱地址格式不正确，请重新检查。'
+                transport_ok = check_transport(live=False)
+            else:
+                transport_ok = check_transport(live=True)
+                if not transport_ok:
+                    d = rpc('get', owner=uid)
+                    d['msg'] = '邮件服务暂时不可用（无法连接邮件服务器），请稍后再试。'
+                else:
+                    args['address'] = addr_in
+                    d = rpc('request', **args)
+                    if '已发送' in d.get('msg', ''):
+                        trigger_delivery_async()
+        else:
+            if op == 'verify':
+                args['code'] = form.get('code', '').strip()
+            d = rpc(op, **args)
+            transport_ok = check_transport(live=False)
+    except Exception as e:
+        msg = (
+            '请检查邮箱地址或刷新页面后重试。'
+            if isinstance(e, ValueError)
+            else '暂时无法读取本地邮箱设置，请稍后重试。'
+        )
+        return (
+            header
+            + f'<div class="alert-err">{msg} <a href="{ROUTE}" style="color:#fff;text-decoration:underline">返回设置</a></div>'
+            + tail
+        )
+
+    addr, pending = esc(d['address']), esc(d['pending'])
+    modes = d['pending_modes'] if pending else d['modes']
+
+    def start_form():
+        return f'<form action="{ROUTE}" method="post">{hidden}'
+
+    def render_choices(action, submit_label, disabled=''):
+        items = []
+        for k, (title, note) in OPTIONS.items():
+            chk = ' checked' if k in modes else ''
+            default = ' data-mail-default' if k in subscriptions.DEFAULT_MODES else ''
+            items.append(
+                f'<label class="choice-item">'
+                f'<input type="checkbox" name="{k}"{chk}{default}>'
+                f'<span class="choice-text">'
+                f'<span class="choice-title">{esc(title)}</span>\n'
+                f'<span class="choice-desc">{esc(note)}</span>'
+                f'</span></label>'
+            )
+        choices = '<div class="choices">\n' + '\n'.join(items) + '\n</div>'
+        return choices + (
+            '<div class="form-row">'
+            f'<button class="btn btn-primary" name="action" value="{action}" type="submit"{disabled}>{esc(submit_label)}</button>'
+            '<button class="btn btn-secondary" type="button" data-mail-reset>恢复默认</button>'
+            '<span class="mail-hint" style="margin:0" role="status" data-mail-feedback></span>'
+            '</div>'
+        )
+
+    content = ''
+    if not is_active:
+        content += '<div class="notice err">当前为备控节点，请从 <a href="http://@@VIP@@/account/email">集群主入口</a> 修改邮箱提醒设置。</div>'
+    elif not transport_ok and '不可用' not in d.get('msg', ''):
+        content += '<div class="notice err">服务暂时不可用：当前无法连接后端邮件服务器，暂时无法发送验证码或邮件提醒，请稍后再试。</div>'
+
+    if d.get('msg'):
+        err = any(
+            x in d['msg']
+            for x in ('错误', '上限', '不正确', '失效', '间隔', '用尽', '不可用', '失败', '异常')
+        )
+        content += f'<div class="notice {"err" if err else "ok"}">{esc(d["msg"])}</div>'
+
+    req_disabled = ' disabled' if (not is_active or not transport_ok) else ''
+    req_label_first = '服务暂时不可用' if (is_active and not transport_ok) else '发送 6 位验证码'
+    req_label_change = '服务暂时不可用' if (is_active and not transport_ok) else '发送验证码'
+
+    if pending:
+        content += start_form()
+        content += (
+            '<div class="panel"><div class="panel-head"><h3 class="panel-title">1. 接收邮箱 · 验证码校验</h3><span class="chip warn"><span class="dot warn"></span>待验证</span></div><div class="panel-body">'
+            f'<p class="mail-hint">已向 <strong>{pending}</strong> 发送 6 位数字验证码（有效期 10 分钟），输入后点击验证即可生效。</p>'
+            '<div class="form-row">'
+            '<input class="uinput" inputmode="numeric" aria-label="6位验证码" name="code" '
+            'placeholder="输入 6 位数字验证码" maxlength="6" autocomplete="one-time-code" '
+            'pattern="[0-9]{6}" style="max-width:220px" required>'
+            '<button class="btn btn-primary" name="action" value="verify" type="submit">验证并保存设置</button>'
+            '<button class="btn btn-secondary" name="action" value="cancel_code" type="submit" formnovalidate>取消并重填邮箱</button>'
+            '</div>'
+            '<p class="mail-hint" style="margin:10px 0 0;color:var(--warn-fg)">若 1 分钟内收件箱未收到验证码，请检查邮箱的「垃圾邮件 / 广告邮件」文件夹，并标记为非垃圾邮件。</p>'
+            '</div></div>'
+        )
+        content += (
+            '<div class="panel"><div class="panel-head"><h3 class="panel-title">2. 作业状态提醒</h3></div><div class="panel-body">'
+            '<p class="mail-hint">勾选希望接收邮件通知的 Slurm 作业事件（全部取消勾选即可暂停提醒）：</p>'
+            + render_choices('verify', '验证并保存设置')
+            + '</div></div></form>'
+        )
+    elif not addr:
+        content += start_form()
+        content += (
+            '<div class="panel"><div class="panel-head"><h3 class="panel-title">1. 绑定接收邮箱</h3></div><div class="panel-body">'
+            '<p class="mail-hint">输入接收通知的邮箱地址，系统将发送 6 位数字验证码进行校验，验证通过后生效。</p>'
+            '<input class="uinput" type="email" name="email" aria-label="接收邮箱" '
+            'style="width:100%;max-width:420px" placeholder="name@example.com" autocomplete="email" required>'
+            '</div></div>'
+        )
+        content += (
+            '<div class="panel"><div class="panel-head"><h3 class="panel-title">2. 勾选作业提醒项</h3></div><div class="panel-body">'
+            '<p class="mail-hint">勾选希望接收邮件通知的 Slurm 作业事件（全部取消勾选即可暂停提醒）：</p>'
+            + render_choices('request', req_label_first, req_disabled)
+            + '</div></div></form>'
+        )
+    else:
+        status_txt = f'已开启 {len(d["modes"])} 项提醒' if d['modes'] else '已暂停全部提醒'
+        mode_hidden = ''.join(f'<input type="hidden" name="{k}" value="on">' for k in modes)
+        content += (
+            '<div class="panel"><div class="panel-head"><h3 class="panel-title">接收邮箱</h3><span class="chip ok"><span class="dot ok"></span>已验证</span></div><div class="panel-body">'
+            f'<div style="display:flex;align-items:center;flex-wrap:wrap;gap:10px">'
+            f'<code class="mono">{addr}</code>'
+            f'<span style="color:var(--text-muted);font-size:12.5px">{status_txt}</span>'
+            f'</div>'
+            '<details style="margin-top:14px">'
+            '<summary style="cursor:pointer;color:var(--info-fg);font-size:12.5px;font-weight:500">更换或解绑邮箱</summary>'
+            + start_form()
+            + '<p class="mail-hint" style="margin-top:10px">更换邮箱需向新地址发送 6 位数字验证码校验；新邮箱验证通过前，原邮箱保持有效。</p>'
+            + '<div class="form-row">'
+            + '<input class="uinput" type="email" name="email" placeholder="输入新邮箱地址" style="max-width:320px" required>'
+            + mode_hidden
+            + f'<button class="btn btn-primary" name="action" value="request" type="submit"{req_disabled}>{req_label_change}</button>'
+            + '</div></form>'
+            + start_form()
+            + '<div style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle);'
+            'display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px">'
+            + '<span style="color:var(--text-muted);font-size:12px">解除绑定后将停止所有邮件通知并移除已存邮箱</span>'
+            + '<button class="btn btn-danger" name="action" value="unbind" type="submit">解除邮箱绑定</button>'
+            + '</div></form></details></div></div>'
+        )
+        content += (
+            start_form()
+            + '<div class="panel"><div class="panel-head"><h3 class="panel-title">作业状态提醒</h3><span class="panel-meta">全部取消勾选并保存即可暂停</span></div><div class="panel-body">'
+            + render_choices('save', '保存提醒设置')
+            + '</div></div></form>'
+        )
+
+    return header + content + tail
+
+
+if __name__ == '__main__':
+    poll()

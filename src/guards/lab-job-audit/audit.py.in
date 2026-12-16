@@ -1,0 +1,307 @@
+"""Project selected metadata from trusted journald fields, retaining CLI and controller evidence separately."""
+
+import datetime as dt, sys, sqlite3, socket, signal, json, subprocess, re, time, argparse, hashlib
+
+HOSTS = @@IP_NODES@@
+NODE = @@HOST_ALIASES@@.get(socket.gethostname(), socket.gethostname())
+DB = '/var/lib/lab-job-audit/events.sqlite'
+TZ = dt.timezone(dt.timedelta(hours=8))
+KEEP = r'REQUEST_(?:SUSPEND|KILL_JOB\w*|CANCEL_JOB\w*|SIGNAL\w*|JOB_REQUEUE\w*|REQUEUE\w*|UPDATE_JOB\w*|SUBMIT_BATCH_JOB\w*|JOB_NOTIFY\w*|UPDATE_NODE)\b'
+
+
+def iso(t):
+    return dt.datetime.fromtimestamp(t, TZ).isoformat(timespec='milliseconds')
+
+
+def signum(x):
+    try:
+        return signal.Signals(int(x)).name
+    except ValueError:
+        return x
+
+
+def parse(rows):
+    calls = []
+    for row in rows:
+        m = row.get('MESSAGE', '')
+        if not isinstance(m, str):
+            continue
+        t = int(row['__REALTIME_TIMESTAMP']) / 1e6
+        base = dict(
+            time=iso(t),
+            source=None,
+            uid=None,
+            job=None,
+            operation=None,
+            signal=None,
+            result='unknown',
+            observer=NODE,
+        )
+        if row.get('SYSLOG_IDENTIFIER') == 'lab-dispatch-status':
+            a = re.fullmatch(
+                r'job=([0-9]+) stage=(binding|identity|cwd|output|command) class=(access|env)', m
+            )
+            cg = row.get('_SYSTEMD_CGROUP', '')
+            if a and re.search(r'/job_' + a[1] + r'(?:/|$)', cg):
+                yield row, 0, dict(
+                    base,
+                    job=a[1],
+                    layer='step',
+                    operation='launch',
+                    launch_class=a[3],
+                    stage=a[2],
+                    result='error',
+                )
+            continue
+        if row.get('_COMM') in ('slurmstepd', 'slurmd') and str(row.get('_UID')) in (
+            '0',
+            '@@SLURM_UID@@',
+        ):
+            job = re.search(r'(?:\[|\b(?:JobId|StepId|jobid|job)[ =]+)(\d{1,9})(?:\.|\]|\b)', m, re.I)
+            cause = None
+            if re.search(r'oom[_ -]?kill|out of memory|exceeded.*memory limit', m, re.I):
+                cause = 'oom'
+            elif re.search(r'permission denied|access denied|EACCES', m, re.I):
+                cause = 'access'
+            elif re.search(
+                r'no such file or directory|exec format error|invalid working directory', m, re.I
+            ):
+                cause = 'env'
+            if job and cause:
+                yield row, 0, dict(
+                    base,
+                    job=job[1],
+                    layer='step',
+                    operation='launch',
+                    launch_class=cause,
+                    result='error',
+                )
+            continue
+        if row.get('SYSLOG_IDENTIFIER') == 'lab-broker-action':
+            # Only use controller-side records written as root.
+            if str(row.get('_UID')) != '0' or NODE not in (
+                '@@HEAD@@',
+                '@@STANDBY@@',
+            ):
+                continue
+            try:
+                b = json.loads(m)
+                if (
+                    not isinstance(b, dict)
+                    or b.get('controller') != NODE
+                    or b.get('source') not in HOSTS.values()
+                    or b.get('operation') != 'cancel'
+                    or not re.fullmatch('[0-9a-f]{24}', b['request'])
+                    or not re.fullmatch('[0-9]{1,10}', b['job'])
+                    or not re.fullmatch('[A-Za-z0-9_.-]{1,64}', b['actor'])
+                    or type(b['uid']) != int
+                    or not 1000 <= b['uid'] < 60000
+                    or b['result'] not in ('requested', 'not_found', 'denied', 'error', 'failed', 'ok')
+                ):
+                    continue
+                if b['result'] == 'ok' and (b['rc'] != 0 or not b.get('authorized')):
+                    continue
+                ev = dict(
+                    base,
+                    job=b['job'],
+                    layer='broker',
+                    operation='cancel',
+                    uid=b['uid'],
+                    source=b['source'],
+                    local_user=b['actor'],
+                    request=b['request'],
+                    result=b['result'],
+                    rc=b['rc'],
+                    tool='lab-submit-broker',
+                    submitted=b.get('submitted'),
+                    started=b.get('started'),
+                    executor_uid=0,
+                )
+                yield row, 0, ev
+            except (TypeError, KeyError, ValueError):
+                pass
+            continue
+        if row.get('SYSLOG_IDENTIFIER') == 'lab-job-action':
+            try:
+                x = json.loads(m)
+                if (
+                    not isinstance(x, dict)
+                    or x.get('tool') not in ('scancel', 'scontrol', 'lab-cancel')
+                    or not isinstance(x.get('jobs'), list)
+                ):
+                    continue
+                if not re.fullmatch('[0-9a-f]{24}', x['request']):
+                    continue
+                for i, j in enumerate(x['jobs'][:128] or [None]):
+                    if j is not None and not re.fullmatch(r'[0-9][0-9_.,+%:\[\]-]{0,180}', j):
+                        continue
+                    ev = dict(
+                        base,
+                        layer='cli',
+                        source=NODE,
+                        uid=int(row['_UID']),
+                        job=j,
+                        operation=x['op'],
+                        signal=x['sig'] or None,
+                        result=x['result'],
+                        rc=x.get('rc'),
+                        tool=x['tool'],
+                        pid=row.get('_PID'),
+                        request=x['request'],
+                        local_user=x['actor'],
+                        system_unit=row.get('_SYSTEMD_UNIT'),
+                        login_uid=row.get('_AUDIT_LOGINUID'),
+                        batch_size=x.get('count'),
+                    )
+                    yield row, i, ev
+            except (KeyError, TypeError, ValueError):
+                pass
+            continue
+        if row.get('_SYSTEMD_UNIT') != 'slurmctld.service':
+            continue
+        rpc = re.search(
+            r'AUDIT_RPCS: .*?msg_type=(' + KEEP + r') uid=(\d+) client=\[(.+):([0-9]+)\]', m
+        )
+        if rpc:
+            typ, uid, ip, port = rpc.groups()
+            ip = ip[7:] if ip.startswith('::ffff:') else ip
+            calls = [x for x in calls if t - x[0] <= 3]
+            ev = dict(
+                base,
+                layer='rpc',
+                uid=int(uid),
+                source=HOSTS.get(ip, ip),
+                ip=ip,
+                port=int(port),
+                operation=typ,
+                result='received',
+            )
+            calls.append((t, ev))
+            yield row, 0, ev
+            continue
+        kind = None
+        x = re.search(r'_slurm_rpc_suspend\((suspend|resume)\) for ([\d_,.\[\]+%-]+) (.+)', m)
+        y = re.search(r'job_str_signal\(\) uid=(\d+) JobId=([\d_.+-]+) sig=(\d+) returned: (.+)', m)
+        z = re.search(r'REQUEST_KILL_JOB JobId=([\d_.+-]+) uid (\d+)', m)
+        step = re.search(
+            r'STEPS: .*?(Signal (\d+)|Cancel)(?: of)? JobId=([\d_.+-]+).*?by UID=(\d+)[:, ]+(.+)', m
+        )
+        update = re.search(r'_slurm_rpc_update_job: JobId=([\d_.+-]+) uid=(\d+):? (.+)', m)
+        if x:
+            kind = 'SUSPEND'
+            base.update(operation=x[1], job=x[2], result=x[3][:100])
+        elif step:
+            kind = 'KILL|SIGNAL|CANCEL'
+            base.update(
+                operation='signal' if step[2] else 'cancel',
+                signal=signum(step[2]) if step[2] else 'default',
+                job=step[3],
+                uid=int(step[4]),
+                result=step[5][:96],
+            )
+        elif y:
+            kind = 'KILL|SIGNAL|CANCEL'
+            base.update(
+                operation='signal', uid=int(y[1]), job=y[2], signal=signum(y[3]), result=y[4][:100]
+            )
+        elif z:
+            kind = 'KILL|SIGNAL|CANCEL'
+            base.update(operation='cancel_or_signal', job=z[1], uid=int(z[2]), result='requested')
+        elif update:
+            kind = 'UPDATE_JOB'
+            base.update(operation='update', job=update[1], uid=int(update[2]), result=update[3][:100])
+        if not kind:
+            continue
+        # No shared request ID is logged. Never present a time match as an authenticated source.
+        near = [
+            e
+            for at, e in calls
+            if 0 <= t - at <= 1
+            and re.search(kind, e['operation'])
+            and (base['uid'] is None or base['uid'] == e['uid'])
+        ]
+        if len(near) == 1:
+            base.update(
+                candidate_source=near[0]['source'],
+                candidate_uid=near[0]['uid'],
+                candidate_port=near[0]['port'],
+                match='time_window',
+            )
+        yield row, 0, dict(base, layer='controller')
+
+
+def ingest():
+    db = sqlite3.connect(DB)
+    db.executescript(
+        '''CREATE TABLE IF NOT EXISTS event(id TEXT PRIMARY KEY, ts REAL,job TEXT,uid INTEGER,body TEXT);
+    CREATE INDEX IF NOT EXISTS ix_job ON event(job,ts);
+    CREATE INDEX IF NOT EXISTS ix_time ON event(ts);
+    CREATE TABLE IF NOT EXISTS progress(ts INTEGER);'''
+    )
+    now = int(time.time())
+    last = db.execute('SELECT max(ts) FROM progress').fetchone()[0] or now - 900
+    cmd = [
+        'journalctl',
+        '--quiet',
+        '--no-pager',
+        '--output=json',
+        '--output-fields=_SYSTEMD_CGROUP,MESSAGE,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,_UID,_PID,_AUDIT_LOGINUID,_COMM',
+        '--since=@' + str(max(last - 5, now - 86400)),
+        '--until=@' + str(now),
+        'SYSLOG_IDENTIFIER=lab-dispatch-status',
+        '+',
+        'SYSLOG_IDENTIFIER=lab-broker-action',
+        '+',
+        'SYSLOG_IDENTIFIER=lab-job-action',
+        '+',
+        '_SYSTEMD_UNIT=slurmctld.service',
+        '+',
+        '_COMM=slurmstepd',
+        '+',
+        '_COMM=slurmd',
+    ]
+    events = subprocess.check_output(cmd, timeout=35, text=True)
+    with db:
+        for row, i, e in parse(json.loads(line) for line in events.splitlines()):
+            id_ = hashlib.sha256((row['__CURSOR'] + ':' + str(i)).encode()).hexdigest()
+            db.execute(
+                'INSERT OR IGNORE INTO event VALUES(?,?,?,?,?)',
+                (
+                    id_,
+                    int(row['__REALTIME_TIMESTAMP']) / 1e6,
+                    e['job'],
+                    e['uid'],
+                    json.dumps(e, ensure_ascii=False),
+                ),
+            )
+        db.execute('DELETE FROM event WHERE ts<?', (now - 30 * 86400,))
+        db.execute(
+            'DELETE FROM event WHERE rowid IN (SELECT rowid FROM event ORDER BY ts DESC LIMIT -1 OFFSET 100000)'
+        )
+        db.execute('DELETE FROM progress')
+        db.execute('INSERT INTO progress VALUES(?)', (now,))
+    db.close()
+
+
+def query():
+    a = argparse.ArgumentParser()
+    a.add_argument('--job')
+    a.add_argument('--uid', type=int)
+    a.add_argument('--limit', type=int, default=40)
+    args = a.parse_args()
+    db = sqlite3.connect('file:' + DB + '?mode=ro', uri=True)
+    sql = 'SELECT body FROM event WHERE 1=1'
+    vals = []
+    for k in ['job', 'uid']:
+        if getattr(args, k) is not None:
+            sql += ' AND ' + k + '=?'
+            vals.append(getattr(args, k))
+    for r in db.execute(sql + ' ORDER BY ts DESC LIMIT ?', vals + [max(1, min(args.limit, 1000))]):
+        print(r[0])
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--ingest']:
+        ingest()
+    else:
+        query()

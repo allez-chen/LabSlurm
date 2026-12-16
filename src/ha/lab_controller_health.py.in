@@ -1,0 +1,136 @@
+"""One fixed destination per process. A probe error is never proof of promotion."""
+
+import concurrent.futures
+from dataclasses import dataclass
+import errno
+import socket
+import subprocess
+import time
+
+HELPER = '/opt/lab-slurm/bin/lab-ctl-probe'
+HOSTS = ('@@HEAD_IP@@', '@@STANDBY_IP@@')
+ROLES = {'active', 'standby', 'unreachable'}
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'}
+FAIL_COUNT = 3
+RECOVERY_COUNT = 2
+
+
+@dataclass(frozen=True)
+class Result:
+    state: str
+    ms: float
+
+    @property
+    def reachable(self):
+        return self.state in ('active', 'standby')
+
+
+def tcp(host, port, timeout=0.6):
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return 'up'
+    except OSError as e:
+        if isinstance(e, socket.timeout) or e.errno in (
+            errno.ECONNREFUSED,
+            errno.EHOSTUNREACH,
+            errno.ENETUNREACH,
+            errno.ETIMEDOUT,
+        ):
+            return 'unreachable'
+        return 'unknown'
+
+
+def probe(index):
+    if index not in (0, 1):
+        raise ValueError('unknown controller')
+    begin = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [HELPER, str(index)],
+            env=ENV,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=2.3,
+            check=False,
+        )
+        state = proc.stdout.strip().decode('ascii', 'replace')
+        if proc.returncode or state not in ROLES:
+            state = 'unknown'
+    except subprocess.TimeoutExpired:
+        state = 'timeout'
+    except OSError:
+        state = 'unknown'
+    if state in ('timeout', 'unreachable'):
+        # A connected but slow daemon cannot be declared offline by a timeout.
+        state = 'unreachable' if tcp(HOSTS[index], 6817, 0.45) == 'unreachable' else 'unknown'
+    return Result(state, round((time.monotonic() - begin) * 1000, 3))
+
+
+def pair():
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        return tuple(pool.map(probe, (0, 1)))
+
+
+def serving(primary, promoted=False):
+    if primary:
+        return probe(0).state == 'active'
+    if not promoted:
+        return False
+    a, b = pair()
+    return a.state == 'unreachable' and b.state == 'active'
+
+
+@dataclass
+class Gate:
+    """One observation per loop. Explicit role loss and maintenance fences win immediately."""
+
+    primary: bool
+    failed: int = 0
+    healthy: int = 0
+    missing: int = 0
+    epoch: str = ''
+
+    def decide(self, owned, local, peer, service, web, fenced, promotion):
+        if not self.primary and promotion != self.epoch:
+            self.epoch = promotion
+            self.failed = self.healthy = self.missing = 0
+        self.missing = self.missing + 1 if peer == 'unreachable' else 0
+        immediate = None
+        if fenced:
+            immediate = 'planned_fence'
+        elif local == 'standby':
+            immediate = 'local_standby'
+        elif not self.primary:
+            if not promotion:
+                immediate = 'no_native_promotion'
+            elif peer in ('active', 'standby'):
+                immediate = 'primary_responding'
+        if immediate:
+            self.missing = 0
+            self.failed = self.healthy = 0
+            return False, immediate
+        if not service:
+            bad = 'controller_service_down'
+        elif local != 'active':
+            bad = 'local_rpc_' + local
+        elif not web:
+            bad = 'local_web_down'
+        elif not self.primary and peer != 'unreachable':
+            bad = 'primary_indeterminate'
+        else:
+            bad = ''
+        if bad:
+            self.missing = 0
+            self.healthy = 0
+            self.failed += 1
+            return owned and self.failed < FAIL_COUNT, bad
+        self.failed = 0
+        self.healthy += 1
+        if owned:
+            return True, 'serving'
+        if not self.primary and self.missing < FAIL_COUNT:
+            return False, 'confirm_primary_absence'
+        if self.healthy < RECOVERY_COUNT:
+            return False, 'confirm_local_recovery'
+        return True, 'primary_healthy' if self.primary else 'native_takeover_confirmed'

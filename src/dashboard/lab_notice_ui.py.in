@@ -1,0 +1,321 @@
+"""Render a guest login prompt and private, dismissible reminders after the header."""
+
+from html import escape
+from urllib.parse import urlsplit
+
+_PUBLIC = ('/', '/jobs', '/docs')
+_TARGETS = frozenset(
+    _PUBLIC + ('/account', '/account/disk', '/account/email', '/account/servers', '/login')
+)
+_NODES = (('any', '自动识别服务器'), *@@LOGIN_OPTIONS@@)
+
+
+def _safe_url(value, allowed):
+    if not isinstance(value, str) or not value.startswith('/') or value.startswith('//'):
+        return ''
+    if '\\' in value or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        return ''
+    url = urlsplit(value)
+    return value if not url.netloc and not url.scheme and url.path in allowed else ''
+
+
+def _guest(path):
+    options = ''.join(f'<option value="{value}">{name}</option>' for value, name in _NODES)
+    return f"""
+<dialog id="lab-guest" aria-labelledby="lab-guest-title" aria-describedby="lab-guest-sub">
+  <h2 id="lab-guest-title">登录 lab-gpu</h2>
+  <p id="lab-guest-sub">使用任一实验室服务器账号登录，查看个人作业、用量和提醒。</p>
+  <form method="post" action="/login">
+    <input type="hidden" name="next" value="{escape(path)}">
+    <label>登录服务器<select name="login_node" class="uinput">{options}</select></label>
+    <label>用户名<input class="uinput" name="username" autocomplete="username" required placeholder="服务器用户名" autocapitalize="none" spellcheck="false"></label>
+    <label>密码<input class="uinput" name="password" type="password" autocomplete="current-password" required placeholder="服务器登录密码"></label>
+    <label class="lg-remember"><input type="checkbox" name="remember" value="1" checked>记住登录状态 30 天</label>
+    <div class="lg-actions">
+      <button type="button" class="btn btn-secondary" data-guest-skip>暂不登录</button>
+      <button type="submit" class="btn btn-primary">登录</button>
+    </div>
+  </form>
+</dialog>"""
+
+
+def _alerts(items):
+    result = []
+    seen = set()
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get('id') or '')
+        href = _safe_url(item.get('href'), _TARGETS)
+        if not key or key in seen or not href or not item.get('title'):
+            continue
+        seen.add(key)
+        title = escape(str(item['title']))
+        detail = escape(str(item.get('detail') or ''))
+        cta = escape(str(item.get('cta') or '去查看'))
+        dismiss = item.get('dismiss')
+        if dismiss not in ('忽略', '暂时忽略'):
+            dismiss = '不再显示'
+        tip = ' title="7 天后若仍超标，将再次提醒"' if dismiss == '暂时忽略' else ''
+        tone = {'info': 'info', 'ok': 'ok', 'warn': 'warn', 'error': 'err', 'err': 'err'}.get(
+            item.get('kind'), 'info'
+        )
+        result.append(
+            f"""
+    <li class="ln-item ln-{tone}" data-notice-id="{escape(key)}">
+      <span class="ln-dot" aria-hidden="true"></span>
+      <div class="ln-copy"><strong>{title}</strong>{f'<p>{detail}</p>' if detail else ''}</div>
+      <div class="ln-actions">
+        <a class="btn btn-secondary" href="{escape(href)}">{cta}</a>
+        <button class="btn ln-hide" type="button" data-dismiss-notice{tip}>{dismiss}</button>
+      </div>
+    </li>"""
+        )
+    if not result:
+        return ''
+    more = (
+        (
+            f'<button type="button" class="ln-expand" aria-controls="lab-notice-list" aria-expanded="false">'
+            f'全部提醒（{len(result)}）<span aria-hidden="true">⌄</span></button>'
+        )
+        if len(result) > 1
+        else ''
+    )
+    return f"""
+  <aside class="ln-box" aria-label="个人提醒">
+    <ul id="lab-notice-list">{''.join(result)}</ul>{more}
+    <div class="ln-feedback" role="status"></div>
+  </aside>"""
+
+
+def _direct_warning(cards):
+    if not cards:
+        return ''
+    rows = ''.join(
+        f'<div class="direct-row"><span class="mono">{escape(node)}</span>'
+        f'<span class="sep"></span><span>GPU {escape("、".join(map(str, indices)))}</span></div>'
+        for node, indices in cards
+    )
+    return f'''<aside role="alert" class="direct-alert">
+<div class="direct-body">
+<div class="direct-title"><span class="direct-label"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.3 4a2 2 0 0 1 3.4 0l8.1 14.1A2 2 0 0 1 20.1 21H3.9a2 2 0 0 1-1.7-2.9z"/><path d="M12 9v4m0 4h.01"/></svg>发现未通过 Slurm 提交的任务</span></div>{rows}
+<div class="direct-foot">后续请使用 <code>lab-submit</code> 提交<a href="/docs">查看提交方法 →</a></div>
+</div>
+</aside>
+'''
+
+
+def render(sess, current_path, alerts, *, direct=()):
+    """Always include an anchor for the page's existing silent refresh."""
+    public = _safe_url(current_path, _PUBLIC)
+    csrf = str(sess.get('csrf') or '') if sess and sess.get('is_personal') else ''
+    prompt = _guest(public) if not sess and public else ''
+    cards = (_direct_warning(direct) + _alerts(alerts)) if csrf else ''
+    return (
+        _STYLE + prompt + f'<div id="lab-notices" data-csrf="{escape(csrf)}" '
+        f'data-signed-in="{int(bool(sess))}">{cards}</div>' + _SCRIPT
+    )
+
+
+_STYLE = """
+<style>
+#lab-notices .direct-alert{display:flex;align-items:center;gap:22px;margin:14px 0 0;padding:15px 17px;border:1px solid var(--warn-border);border-left:3px solid var(--warn-dot);background:var(--warn-bg);border-radius:10px}
+.direct-body{flex:1;min-width:0}
+.direct-label,.direct-title,.direct-foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.direct-label{color:var(--warn-fg);font-size:14px;font-weight:600;line-height:1.5;gap:7px}
+.direct-title{justify-content:space-between}
+.direct-row{display:flex;flex-wrap:wrap;align-items:center;gap:10px;line-height:1.6;margin:7px 0 5px;font-size:13px;font-weight:550}
+.direct-row .mono{font-size:13px;font-weight:600}
+.direct-row .sep{height:12px;border-left:1px solid var(--warn-border)}
+.direct-foot{margin-top:4px;font-size:13px;gap:5px;color:var(--text-primary)}
+.direct-foot code{background:var(--bg-surface);border:1px solid var(--border-default);border-radius:4px;font-size:12px;padding:0 5px}
+.direct-foot a{margin-left:6px;font-weight:500;font-size:12.5px;text-decoration:none}
+@media(max-width:760px){#lab-notices .direct-alert{padding:12px 13px;margin-top:10px}.direct-title{gap:4px}.direct-label{font-size:13.5px}.direct-row{margin-top:9px}.direct-foot{margin-top:6px;justify-content:flex-start}.direct-foot a{margin-left:auto}}
+#lab-guest{color:var(--text-primary);background:var(--bg-surface);border:1px solid var(--border-default);border-radius:16px;padding:24px;width:min(390px,calc(100vw - 28px));max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px);overflow:auto;overscroll-behavior:contain;box-shadow:0 24px 72px #0005}
+#lab-guest:not([open]){display:none}
+#lab-guest::backdrop{background:rgba(0,0,0,.55);backdrop-filter:blur(3px)}
+html:has(#lab-guest[open]){overflow:hidden}
+#lab-guest h2{font-size:20px;line-height:1.3;margin:0;font-weight:650;letter-spacing:-.02em}
+#lab-guest p{margin:7px 0 19px;color:var(--text-secondary);font-size:13px;line-height:1.6}
+#lab-guest label{display:block;margin:0 0 13px;color:var(--text-secondary);font-size:13px;font-weight:500}
+#lab-guest .uinput{display:block;width:100%;max-width:none;height:39px;margin:5px 0 0;min-width:0;color:var(--text-primary);background:var(--bg-subtle);font:inherit;font-size:14px}
+#lab-guest .lg-remember{display:flex;gap:8px;align-items:center;margin:3px 0 20px;font-weight:400}
+#lab-guest .lg-remember input{margin:0;accent-color:var(--accent);width:15px;height:15px}
+#lab-guest .lg-actions{display:flex;gap:10px}
+#lab-guest .btn{flex:1;height:40px;font-size:14px;justify-content:center}
+#lab-guest .btn-primary{background:var(--accent-hover)}
+#lab-guest .btn-primary:hover{background:var(--accent)}
+#lab-notices{max-width:1360px;margin:0 auto;padding:0 24px}
+#lab-notices .ln-box{position:relative;margin-top:14px;overflow:hidden;border:1px solid var(--border-default);border-radius:10px;background:var(--bg-surface);box-shadow:var(--shadow-card)}
+#lab-notices ul{list-style:none;padding:0;margin:0}
+#lab-notices .ln-item{--tone:var(--info-fg);display:grid;grid-template-columns:8px minmax(0,1fr) auto;align-items:center;gap:12px;padding:12px 16px}
+#lab-notices .ln-warn{--tone:var(--warn-fg)}
+#lab-notices .ln-err{--tone:var(--err-fg)}
+#lab-notices .ln-ok{--tone:var(--ok-fg)}
+#lab-notices .ln-item+.ln-item{border-top:1px solid var(--border-subtle)}
+#lab-notices .ln-box:not(.ln-open) .ln-item+.ln-item{display:none}
+#lab-notices .ln-dot{border-radius:50%;width:8px;height:8px;background:var(--tone)}
+#lab-notices .ln-copy{overflow-wrap:anywhere;line-height:1.55}
+#lab-notices strong{font-size:13px;font-weight:600;color:var(--text-primary)}
+#lab-notices p{margin:2px 0 0;color:var(--text-secondary);font-size:12.5px}
+#lab-notices .ln-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+#lab-notices .ln-actions a{color:var(--tone);border-color:var(--border-default);justify-content:center;white-space:normal;overflow-wrap:anywhere;min-height:32px;height:auto;padding:5px 12px}
+#lab-notices .ln-hide{background:none;color:var(--text-secondary);padding:0 8px}
+#lab-notices .ln-expand{display:flex;align-items:center;justify-content:center;gap:3px;background:none;font:inherit;color:var(--text-secondary);border:0;border-top:1px solid var(--border-subtle);font-size:12px;width:100%;min-height:30px;cursor:pointer}
+#lab-notices .ln-expand span{font-size:16px;line-height:1;transform:translateY(-2px)}
+#lab-notices .ln-open .ln-expand span{transform:rotate(180deg) translateY(-1px)}
+#lab-notices button:hover{background:var(--bg-hover);color:var(--text-primary)}
+#lab-notices button:disabled{cursor:wait;opacity:.65}
+#lab-notices .ln-feedback:not(:empty){padding:9px 16px;color:var(--err-fg)}
+@media(max-width:960px){#lab-notices{padding:0 14px}}
+@media(max-width:760px){
+ #lab-guest{padding:18px}
+ #lab-guest .uinput{font-size:16px;height:42px}
+ #lab-notices{padding:0 12px}
+ #lab-notices .ln-box{margin-top:10px}
+ #lab-notices .ln-item{grid-template-columns:8px minmax(0,1fr);padding:12px;gap:8px 9px}
+ #lab-notices .ln-dot{align-self:start;margin-top:7px}
+ #lab-notices .ln-actions{grid-column:2;justify-content:flex-end}
+ #lab-notices .ln-actions .btn{min-height:36px}
+ #lab-notices .ln-expand{min-height:36px}
+}
+</style>"""
+
+_SCRIPT = """
+<script>
+(function(){
+  'use strict';
+  if(window.labRefreshNotices)return;
+  const guestKey='lab-gpu:guest-prompt:v1';
+  const root=()=>document.getElementById('lab-notices');
+  const popup=document.getElementById('lab-guest');
+  const hidden=new Map();
+  const outstanding=new Set();
+  const ownerKey=(el,id)=>JSON.stringify([el.dataset.csrf,id]);
+  const remember=()=>{try{sessionStorage.setItem(guestKey,'1');}catch(_){}};
+  const getSid=()=>{
+    for(const k of ['localStorage','sessionStorage']){
+      try{const x=window[k].getItem('lab_global_sid');if(x)return x;}catch(_){}
+    }
+    return '';
+  };
+  window.labGuestError=function(form,doc){
+    if(!popup||!form||form.closest('dialog')!==popup)return false;
+    const submit=form.querySelector('button[type=submit]');
+    submit.disabled=false;
+    submit.textContent='登录';
+    const password=form.querySelector('input[type=password]');
+    password.value='';
+    if(!popup.isConnected||!popup.open)return true;
+    const alert=doc.querySelector('.notice.err');
+    const message=alert?.textContent.trim().slice(0,240)||'登录失败，请检查账号和密码后重试。';
+    let err=popup.querySelector('#lab-client-err');
+    if(!err){
+      err=document.createElement('div');
+      err.id='lab-client-err';
+      err.className='notice err';
+      err.setAttribute('role','alert');
+      form.querySelector('.lg-actions').before(err);
+    }
+    err.textContent=message;
+    password.focus();
+    err.scrollIntoView({block:'nearest'});
+    return true;
+  };
+  if(root().dataset.signedIn==='1')remember();
+  if(popup){
+    let seen=false;
+    try{seen=sessionStorage.getItem(guestKey)==='1';}catch(_){}
+    popup.addEventListener('close',()=>{
+      remember();
+      popup.querySelector('input[type=password]').value='';
+      const err=popup.querySelector('#lab-client-err');
+      if(err)err.remove();
+    });
+    popup.querySelector('[data-guest-skip]').addEventListener('click',()=>popup.close());
+    // Keep Enter on the selector and guest button from submitting the login form.
+    window.addEventListener('keydown',e=>{
+      if(e.key==='Enter'&&e.target.closest?.('#lab-guest :is(select,[data-guest-skip])'))e.stopPropagation();
+    },true);
+    if(!seen&&typeof popup.showModal==='function'){
+      popup.showModal();
+      remember();
+    }
+  }
+  function update(el,open){
+    const box=el.querySelector('.ln-box');
+    if(!box)return;
+    const rows=box.querySelectorAll('[data-notice-id]');
+    if(!rows.length){box.remove();return;}
+    box.classList.toggle('ln-open',open);
+    const b=box.querySelector('.ln-expand');
+    if(!b)return;
+    if(rows.length===1){b.remove();return;}
+    b.setAttribute('aria-expanded',String(open));
+    b.firstChild.textContent=open?'收起提醒':'全部提醒（'+rows.length+'）';
+  }
+  window.labRefreshNotices=function(doc){
+    const el=root(), next=doc.getElementById('lab-notices');
+    if(!el||!next)return;
+    if(el.dataset.csrf!==next.dataset.csrf||el.dataset.signedIn!==next.dataset.signedIn){
+      el.replaceChildren();
+      if(next.dataset.signedIn==='1'&&popup?.open)popup.close();
+      return;
+    }
+    if(outstanding.size)return;
+    const focus=el.contains(document.activeElement)?document.activeElement:null;
+    const focusRow=focus?.closest('[data-notice-id]')?.dataset.noticeId;
+    // Suppress only in-flight stale responses. The server owns expiry dates.
+    for(const [key,until] of hidden)if(until<=Date.now())hidden.delete(key);
+    for(const row of next.querySelectorAll('[data-notice-id]')){
+      if(hidden.has(ownerKey(next,row.dataset.noticeId)))row.remove();
+    }
+    const open=!!el.querySelector('.ln-open');
+    update(next,open);
+    if(el.innerHTML===next.innerHTML)return;
+    el.replaceChildren(...Array.from(next.childNodes,n=>document.importNode(n,true)));
+    if(focus){
+      const row=Array.from(el.querySelectorAll('[data-notice-id]')).find(n=>n.dataset.noticeId===focusRow);
+      const target=focusRow?row?.querySelector(focus.tagName==='A'?'a':'button'):el.querySelector('.ln-expand');
+      target?.focus({preventScroll:true});
+    }
+  };
+  document.addEventListener('click',async e=>{
+    const el=root();
+    const b=e.target.closest?.('#lab-notices button');
+    if(!el||!b||b.disabled)return;
+    const box=b.closest('.ln-box');
+    if(b.matches('.ln-expand')){
+      update(el,!box.classList.contains('ln-open'));
+      return;
+    }
+    const row=b.closest('[data-notice-id]');
+    if(!row||!b.matches('[data-dismiss-notice]'))return;
+    const key=ownerKey(el,row.dataset.noticeId);
+    if(outstanding.has(key))return;
+    outstanding.add(key);
+    b.disabled=true;
+    const msg=box.querySelector('.ln-feedback');
+    msg.textContent='';
+    const sid=getSid();
+    const data=new URLSearchParams({csrf:el.dataset.csrf,id:row.dataset.noticeId});
+    if(sid)data.append('__sid',sid);
+    const ctrl=new AbortController();
+    const timer=setTimeout(()=>ctrl.abort(),12000);
+    try{
+      const resp=await fetch('/account/notice-dismiss',{
+        method:'POST',body:data,credentials:'same-origin',redirect:'error',signal:ctrl.signal,
+        headers:{'X-Lab-Ajax':'1','X-Lab-Session':sid}
+      });
+      if(!resp.ok||!(await resp.json()).ok)throw Error('not saved');
+      hidden.set(key,Date.now()+30000);
+      row.remove();
+      update(el,box.classList.contains('ln-open'));
+    }catch(_){
+      msg.textContent='未能保存设置，请稍后重试或重新登录。';
+    }finally{
+      clearTimeout(timer);outstanding.delete(key);b.disabled=false;
+    }
+  });
+})();
+</script>"""

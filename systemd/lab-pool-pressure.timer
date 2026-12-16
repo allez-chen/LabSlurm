@@ -1,0 +1,11 @@
+[Unit]
+Description=Check storage pressure snapshots each minute
+PartOf=lab-pool-balancer.timer
+
+[Timer]
+OnActiveSec=45s
+OnUnitInactiveSec=60s
+AccuracySec=2s
+
+[Install]
+WantedBy=lab-pool-balancer.timer

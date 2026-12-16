@@ -1,0 +1,124 @@
+"""Bounded output checks for lab-submit. Never evaluate a training script."""
+
+import errno
+import os
+import re
+import stat
+
+MPS_UID = @@MPS_UID@@
+MARKER = 'LAB_OUTPUT_PARENTS_V1'
+COMMON = (
+    'jobs',
+    'outputs',
+    'runs',
+    'logs',
+    'checkpoints',
+    'results',
+    'artifacts',
+    'wandb',
+    'tb_logs',
+    'snapshots',
+)
+FLAGS = re.compile(
+    r'^--(?:out(?:put)?|run|log|save|checkpoint|model|result|artifact)[_-](?:dir|path|root)s?$'
+)
+
+
+def hints(cmd, script, declared):
+    """Recognize simple path literals and switches locally. Never send code to the broker."""
+    found = set()
+    words = set()
+    for arg in cmd[1:]:
+        option = arg.partition('=')[0]
+        if FLAGS.fullmatch(option):
+            found.add(option)
+    # Read only a directly invoked, caller-owned, regular text entry point.
+    # Script contents, command values and paths never appear in hints.
+    if not script and cmd[0].endswith(('.sh', '.py')):
+        script = cmd[0]
+    if script:
+        try:
+            st = os.lstat(script)
+            if st.st_uid == os.getuid() and stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                fd = os.open(script, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                try:
+                    if os.path.samestat(st, os.fstat(fd)):
+                        words.update(
+                            re.findall(r'[a-zA-Z0-9_-]+', os.read(fd, 65536).decode('utf8', 'replace'))
+                        )
+                finally:
+                    os.close(fd)
+        except OSError:
+            pass
+    if os.path.basename(cmd[0]) in ('sh', 'bash', 'zsh') and len(cmd) > 2 and cmd[1] in ('-c', '-lc'):
+        words.update(re.findall(r'[a-zA-Z0-9_-]+', cmd[2][:65536]))
+    covered = {os.path.basename(p) for p in declared}
+    found.update(set(COMMON).intersection(words) - covered)
+    if not declared:
+        for base in (
+            ['.', '..'] if os.path.basename(os.getcwd()) in ('dispatch', 'scripts', 'bin') else ['.']
+        ):
+            for k in ('jobs', 'runs', 'outputs', 'checkpoints'):
+                if os.path.isdir(os.path.join(base, k)):
+                    found.add(k)
+    return sorted(found)
+
+
+def check_directory(fd):
+    """Test mkdir under dropped credentials. No chmod, existing child or recursive cleanup."""
+    name = '.lab-check-' + os.urandom(16).hex()
+    os.mkdir(name, 0o700, dir_fd=fd)
+    # This removes only the freshly created empty temporary directory.
+    os.rmdir(name, dir_fd=fd)
+
+
+def output_status(path, create=False, expected=None):
+    """Pin an existing parent before testing. Unrouted paths wait for the execution host."""
+    try:
+        fd = os.open(path, os.O_DIRECTORY | os.O_PATH | os.O_CLOEXEC)
+    except FileNotFoundError:
+        if expected is not None:
+            return 'output', None
+        return 'defer', None
+    try:
+        st = os.fstat(fd)
+        identity = [st.st_dev, st.st_ino]
+        if expected is not None and expected != identity:
+            return 'output', None
+        if not os.access('.', os.W_OK | os.X_OK, dir_fd=fd):
+            return 'output', None
+        if create:
+            check_directory(fd)
+        return 'ok', identity
+    except OSError as e:
+        if e.errno in (errno.EDQUOT, errno.ENOSPC, errno.EROFS):
+            return 'storage', None
+        if e.errno in (errno.EPERM, errno.EACCES):
+            return 'output', None
+        return 'io', None
+    finally:
+        os.close(fd)
+
+
+def launch():
+    """Called only after the MPS UID switch. Recheck the final routed parents."""
+    import json
+
+    raw = os.environ.pop(MARKER, '')
+    if not raw:
+        return
+    if os.getuid() != MPS_UID or os.geteuid() != MPS_UID:
+        raise PermissionError('invalid MPS identity')
+    parents = json.loads(raw)
+    if not isinstance(parents, list) or len(parents) > 64:
+        raise ValueError('invalid output manifest')
+    for path in parents:
+        if not isinstance(path, str) or not os.path.isabs(path):
+            raise ValueError('invalid output path')
+        code, _ = output_status(path, True)
+        if code == 'output':
+            raise PermissionError('output is not writable')
+        if code == 'defer':
+            raise FileNotFoundError('declared output is missing')
+        if code != 'ok':
+            raise OSError('output probe: ' + code)

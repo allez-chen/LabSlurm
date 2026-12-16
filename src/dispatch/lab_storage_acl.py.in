@@ -1,0 +1,480 @@
+"""Incremental MPS access preparation. The only listener is a root-only Unix socket."""
+
+import collections, concurrent.futures, ctypes, errno, hashlib, json, os, re, socket, socketserver, stat, struct, sys, time
+from pathlib import Path
+
+sys.path.insert(0, '/usr/libexec')
+import lab_route as route
+from importlib.machinery import SourceFileLoader
+
+acl = SourceFileLoader('lab_mps_acl', '/usr/libexec/lab-mps-python.py').load_module()
+POOLS = {
+    '@@HEAD@@': 'p_5090',
+    '@@STANDBY_HOST@@': 'p_pro6000',
+    '@@WORKER_HOST@@': 'p_ada',
+}
+POOL = POOLS.get(os.uname().nodename)
+SOCK = '/run/lab-storage-acl/worker.sock'
+FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+DIR = FLAGS | os.O_DIRECTORY
+ACCESS = 'system.posix_acl_access'
+DEFAULT = 'system.posix_acl_default'
+
+
+def validate(req):
+    if req['pool'] != POOL or not POOL:
+        raise ValueError('wrong pool')
+    owner, targets = route.resolve(req['node'], req['user'], req['uid'])
+    if owner != req['owner'] or not route.name(owner):
+        raise ValueError('wrong owner')
+    if owner not in json.loads(route.BINDINGS.read_text())['users']:
+        local = Path('/var/lib/lab-share-local') / (owner + '.uid')
+        if req['node'] != route.local() or not local.is_file() or int(local.read_text()) != req['uid']:
+            raise ValueError('unregistered account')
+    entries = req['items']
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 64:
+        raise ValueError('invalid scope')
+    for mode, rel in entries:
+        if mode not in ('env', 'code', 'dest', 'file', 'work', 'log', 'parent'):
+            raise ValueError('invalid mode')
+        if not isinstance(rel, str) or len(rel) > 3072 or any(ord(c) < 32 for c in rel):
+            raise ValueError('invalid path')
+        parts = rel.split('/')
+        if len(parts) > 70 or any(
+            not c or c in ('.', '..') or c.startswith('.') and c not in ('.venv', '.cache', '.git')
+            for c in parts
+        ):
+            raise ValueError('invalid component')
+        if (
+            parts[0] in ('envs', 'projects', 'logs')
+            and len(parts) == 1
+            and mode not in ('log', 'parent')
+        ):
+            raise ValueError('scope too broad')
+        if len(parts) == 1 and mode in ('work', 'dest', 'code') and parts[0].startswith('.'):
+            raise ValueError('scope too broad')
+        if parts[0] == 'envs' and mode not in ('env', 'file', 'parent'):
+            raise ValueError('runtime is read-only')
+    return owner, tuple(sorted(set(t['uid'] for t in targets.values())))
+
+
+class RetryBudget:
+    """Bound total backoff across all entries of one authorization request."""
+
+    def __init__(self, stats):
+        self.stats = stats
+        self.remaining = 5.0
+
+    def run(self, fn, *args):
+        for delay in (0.025, 0.05, 0.1, 0.2, 0.4, 0.8, 0):
+            try:
+                return fn(*args)
+            except OSError as exc:
+                if exc.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
+                if not delay or delay > self.remaining:
+                    print(
+                        'ACL busy after bounded retry',
+                        fn.__name__,
+                        self.stats['busy_retries'],
+                        flush=True,
+                    )
+                    raise
+                self.remaining -= delay
+                self.stats['busy_retries'] += 1
+                time.sleep(delay)
+
+
+def patch_acl(fd, st, need, inherit, stats):
+    # O_PATH does not open file data or break a writer lease. On Linux,
+    # route xattr calls through the validated, still-open descriptor.
+    target = fd if stat.S_ISDIR(st.st_mode) else '/proc/self/fd/%d' % fd
+    # Only add effective rights for the service. Never broaden an existing ACL mask
+    # for other principals. Do not change defaults where none were provisioned.
+    for key in (ACCESS, DEFAULT) if inherit else (ACCESS,):
+        try:
+            blob = os.getxattr(target, key)
+        except OSError as e:
+            if e.errno != errno.ENODATA:
+                raise
+            if key == DEFAULT:
+                continue
+            blob = None
+        new = acl.add_access(blob, st.st_mode, need)
+        if new is None:
+            continue
+        # A named user takes precedence over group/other. Do not turn
+        # pre-existing fallback access into a restriction for running jobs.
+        if blob:
+            rows = {(a, c): b for a, b, c in struct.iter_unpack('<HHI', blob[4:])}
+            if (acl.NAMED, @@MPS_UID@@) not in rows:
+                # Parent defaults on this installation already include @@MPS_UID@@.
+                if key == DEFAULT:
+                    continue
+                need |= rows.get((acl.OTHER, acl.NOID), 0)
+        else:
+            need |= st.st_mode & 7
+        new = acl.add_access(blob, st.st_mode, need)
+        if new is not None:
+            os.setxattr(target, key, new)
+            stats['written'] += 1
+
+
+class Monitor:
+    def __init__(self):
+        self.lib = ctypes.CDLL(None, use_errno=True)
+        self.fd = -1
+        self.reset()
+
+    def reset(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+        self.fd = self.lib.inotify_init1(os.O_CLOEXEC | os.O_NONBLOCK)
+        if self.fd < 0:
+            raise OSError(ctypes.get_errno(), 'inotify_init')
+        self.paths = {}
+        self.cache = {}
+        self.lost = False
+        self.limit = min(50000, int(Path('/proc/sys/fs/inotify/max_user_watches').read_text()) // 2)
+
+    def watch(self, fd, key, rel):
+        if self.lost:
+            return
+        if len(self.paths) >= self.limit:
+            self.lost = True
+            return
+        wd = self.lib.inotify_add_watch(
+            self.fd,
+            os.fsencode('/proc/self/fd/%d' % fd),
+            0x4 | 0x80 | 0x100 | 0x400 | 0x800 | 0x01000000,
+        )
+        if wd < 0:
+            self.lost = True
+            return
+        self.paths.setdefault(wd, {})[key] = rel
+
+    def drain(self):
+        while True:
+            try:
+                data = os.read(self.fd, 262144)
+            except BlockingIOError:
+                return
+            off = 0
+            while off < len(data):
+                wd, mask, _, size = struct.unpack_from('iIII', data, off)
+                off += 16
+                name = os.fsdecode(data[off : off + size].split(b'\0', 1)[0])
+                off += size
+                if mask & 0x4000:
+                    self.lost = True
+                    continue
+                for key, rel in self.paths.get(wd, {}).items():
+                    rec = self.cache.get(key)
+                    if rec is None:
+                        continue
+                    if mask & 0xC00 and not rel:
+                        rec['invalid'] = True
+                    if mask & 0x8000:
+                        continue
+                    if key[2] == 'env':
+                        rec['changed'] = time.monotonic()
+                    p = rel + ((name,) if name else ())
+                    rec['dirty'][p] = bool(rec['dirty'].get(p) or (mask & 0x180 and mask & 0x40000000))
+                    if len(rec['dirty']) > 50000:
+                        self.lost = True
+                if mask & 0x8000:
+                    self.paths.pop(wd, None)
+
+
+def opened(parent, name, dev):
+    before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if before.st_dev != dev or not (stat.S_ISDIR(before.st_mode) or stat.S_ISREG(before.st_mode)):
+        raise ValueError('link, special file or filesystem boundary')
+    flags = DIR if stat.S_ISDIR(before.st_mode) else (os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = os.open(name, flags, dir_fd=parent)
+    try:
+        st = os.fstat(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    if not os.path.samestat(before, st) or stat.S_IFMT(before.st_mode) != stat.S_IFMT(st.st_mode):
+        os.close(fd)
+        raise ValueError('changed entry')
+    return fd, st
+
+
+def prepare(root, owner, uids, mode, rel, monitor, stats, retry=None):
+    retry = retry or RetryBudget(stats)
+    dev = os.fstat(root).st_dev
+    runtime = mode == 'env' or rel.startswith('envs/')
+
+    def grant(fd, st, sub, ancestor=False):
+        if st.st_uid not in uids or not st.st_mode & 0o700:
+            return
+        directory = stat.S_ISDIR(st.st_mode)
+        if not directory and (st.st_nlink != 1 or st.st_mode & 0o6000):
+            return
+        bits = (st.st_mode >> 6) & 7
+        if ancestor:
+            need = 1
+        elif directory:
+            need = 7 if mode == 'dest' or (mode in ('work', 'log') and not sub) else 5
+        else:
+            need = 4 | (bits & 1)
+            if mode == 'dest' or (mode == 'work' and sub == ('launch.lock',)):
+                need |= 2
+        if runtime:
+            need &= 5
+        if need & bits:
+
+            def apply_acl():
+                current = os.fstat(fd)
+                if (current.st_uid, current.st_mode & 0o7700) != (st.st_uid, st.st_mode & 0o7700) or (
+                    not directory and current.st_nlink != 1
+                ):
+                    raise ValueError('changed ACL target')
+                patch_acl(fd, current, need & bits, directory and not ancestor, stats)
+
+            retry.run(apply_acl)
+
+    fd = os.dup(root)
+    try:
+        parts = rel.split('/')
+        for i, c in enumerate(parts):
+            child, st = retry.run(opened, fd, c, dev)
+            os.close(fd)
+            fd = child
+            if i + 1 < len(parts):
+                grant(fd, st, (), True)
+        grant(fd, st, (), mode == 'parent')
+        if not stat.S_ISDIR(st.st_mode) or mode in ('file', 'log', 'parent'):
+            return
+        key = (owner, uids, mode, rel)
+        monitor.drain()
+        if monitor.lost or len(monitor.cache) > 512:
+            monitor.reset()
+        rec = monitor.cache.get(key)
+        fresh = not rec or rec['invalid'] or rec['ino'] != st.st_ino
+        if fresh:
+            rec = monitor.cache[key] = dict(ino=st.st_ino, dirty={}, invalid=True)
+        todo = rec['dirty']
+        rec['dirty'] = {}
+
+        def visit(base, sub, recurse):
+            if len(sub) > 90:
+                raise ValueError('nesting too deep')
+            if recurse:
+                monitor.watch(base, key, sub)
+                stats['dirs'] += 1
+                with os.scandir(base) as entries:
+                    for e in entries:
+                        if e.is_symlink():
+                            continue
+                        apply(base, e.name, sub + (e.name,), True)
+
+        def apply(parent, name, sub, recursive):
+            if name.startswith('.') and name not in ('.venv', '.git', '.cache'):
+                return
+            if name in ('__pycache__',) or name.casefold() == 'screenshots':
+                return
+            try:
+                meta = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                if meta.st_dev != dev or meta.st_uid not in uids or not meta.st_mode & 0o700:
+                    return
+                if not (stat.S_ISDIR(meta.st_mode) or stat.S_ISREG(meta.st_mode)):
+                    return
+                if stat.S_ISREG(meta.st_mode) and (meta.st_nlink != 1 or meta.st_mode & 0o6000):
+                    return
+                ch, obj = retry.run(opened, parent, name, dev)
+            except FileNotFoundError:
+                return
+            try:
+                stats['entries'] += 1
+                if stats['entries'] % 512 == 0:
+                    monitor.drain()
+                writes = stats['written']
+                grant(ch, obj, sub)
+                if writes != stats['written']:
+                    changed = os.fstat(ch).st_ctime_ns
+                    monitor.drain()
+                    if not rec['dirty'].get(sub) and os.fstat(ch).st_ctime_ns == changed:
+                        rec['dirty'].pop(sub, None)
+                if stat.S_ISDIR(obj.st_mode):
+                    visit(ch, sub, recursive)
+            finally:
+                os.close(ch)
+
+        rec['invalid'] = True
+        if fresh:
+            stats['cold'] += 1
+            visit(fd, (), True)
+        else:
+            stats['hits'] += 1
+            for sub, recursive in todo.items():
+                if not sub:
+                    continue
+                parent = os.dup(fd)
+                try:
+                    for c in sub[:-1]:
+                        nxt = os.open(c, DIR, dir_fd=parent)
+                        os.close(parent)
+                        parent = nxt
+                        if os.fstat(parent).st_dev != dev:
+                            raise ValueError('changed device')
+                    apply(parent, sub[-1], sub, recursive)
+                except (FileNotFoundError, NotADirectoryError):
+                    pass
+                finally:
+                    os.close(parent)
+        monitor.drain()
+        rec['invalid'] = monitor.lost
+    finally:
+        os.close(fd)
+
+
+def handle(req):
+    owner, uids = validate(req)
+    raw = Path('/run/lab-share-guard') / POOL / 'raw'
+    if not any(
+        l.split()[4] == str(raw) and ' - ext4 ' in l
+        for l in Path('/proc/self/mountinfo').read_text().splitlines()
+    ):
+        raise ValueError('storage mount not local')
+    parent = os.open(raw, DIR)
+    try:
+        root = os.open(owner, DIR, dir_fd=parent)
+    finally:
+        os.close(parent)
+    stats = collections.Counter()
+    retry = RetryBudget(stats)
+    started = time.monotonic()
+    try:
+        if os.fstat(root).st_dev != raw.stat().st_dev:
+            raise ValueError('owner mount changed')
+        for mode, rel in req['items']:
+            prepare(root, owner, uids, mode, rel, watch, stats, retry)
+            if mode == 'env' and rel.startswith('envs/') and len(rel.split('/')) == 2:
+                rec = watch.cache.get((owner, uids, mode, rel))
+                if rec is not None:
+                    rec['runtime_request'] = dict(req, items=[('env', rel)])
+    finally:
+        os.close(root)
+    print(
+        POOL,
+        owner,
+        dict(stats),
+        round(time.monotonic() - started, 3),
+        'watch_count',
+        len(watch.paths),
+        'degraded',
+        watch.lost,
+        flush=True,
+    )
+    return dict(ok=True, stats=dict(stats), degraded=watch.lost)
+
+
+# Only previously authorized runtime roots, never a sweep over users' homes.
+# All watch access, including the maintenance tick, uses the single ACL worker.
+def refresh_envs():
+    watch.drain()
+    if watch.lost:
+        return
+    now = time.monotonic()
+    for key, rec in list(watch.cache.items()):
+        if key[2] != 'env' or not rec.get('runtime_request') or rec['invalid'] or not rec['dirty']:
+            continue
+        if now - rec.get('changed', now) < 15 or now - rec.get('attempt', 0) < 60:
+            continue
+        rec['attempt'] = now
+        try:
+            handle(rec['runtime_request'])
+        except Exception as exc:
+            rec['invalid'] = True
+            print('runtime refresh deferred', type(exc).__name__, flush=True)
+        break
+
+
+def maintain():
+    import threading
+
+    tick = threading.Event()
+    while not tick.wait(10):
+        try:
+            with lock:
+                if any(not f.done() for _, f in jobs.values()):
+                    continue
+                future = workers.submit(refresh_envs)
+            future.result()
+        except Exception as exc:
+            print('runtime refresh error', type(exc).__name__, flush=True)
+
+
+def call(req):
+    try:
+        return worker_call(req)
+    except (FileNotFoundError, ConnectionRefusedError, ConnectionResetError, BrokenPipeError):
+        return dict(ok=False, error='acl_service', infra='acl_service')
+    except (socket.timeout, TimeoutError):
+        return dict(ok=False, error='acl_timeout', infra='acl_timeout')
+
+
+def worker_call(req):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(8)
+        s.connect(SOCK)
+        s.sendall(json.dumps(req).encode() + b'\n')
+        return json.loads(s.makefile('rb').readline(8192))
+
+
+class Handler(socketserver.StreamRequestHandler):
+    def handle(self):
+        try:
+            self.request.settimeout(4)
+            req = json.loads(self.rfile.readline(65536))
+            validate(req)
+            ticket = req['ticket']
+            if not re.fullmatch('[0-9a-f]{32}', ticket):
+                raise ValueError('bad ticket')
+            key = hashlib.sha256(json.dumps(req, sort_keys=True).encode()).digest()
+            with lock:
+                for old, (expiry, future) in list(jobs.items()):
+                    if expiry < time.monotonic() and future.done():
+                        del jobs[old]
+                if key not in jobs:
+                    if len(jobs) > 256:
+                        raise ValueError('queue full')
+                    jobs[key] = (time.monotonic() + 900, workers.submit(handle, req))
+                current = jobs[key][1]
+            try:
+                result = current.result(timeout=1.5)
+            except concurrent.futures.TimeoutError:
+                result = dict(ok=True, pending=True)
+        except Exception as e:
+            print('prepare failed', type(e).__name__, str(e)[:125], flush=True)
+            code = {
+                errno.EAGAIN: 'acl_busy',
+                errno.EACCES: 'acl_denied',
+                errno.EPERM: 'acl_policy',
+                errno.ESTALE: 'acl_stale',
+                errno.ETIMEDOUT: 'acl_timeout',
+            }.get(getattr(e, 'errno', None))
+            if isinstance(e, ValueError) and str(e) == 'storage mount not local':
+                code = 'acl_mount'
+            result = dict(
+                ok=False, error='storage permission preparation failed: ' + (code or type(e).__name__)
+            )
+            if code in ('acl_mount', 'acl_stale', 'acl_timeout'):
+                result['infra'] = code
+        self.wfile.write(json.dumps(result).encode() + b'\n')
+
+
+if __name__ == '__main__':
+    import threading
+
+    watch = Monitor()
+    workers = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    lock = threading.Lock()
+    jobs = {}
+    threading.Thread(target=maintain, daemon=True).start()
+    with socketserver.ThreadingUnixStreamServer(SOCK, Handler) as server:
+        server.serve_forever()

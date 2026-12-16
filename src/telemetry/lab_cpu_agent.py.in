@@ -1,0 +1,724 @@
+"""Node-local CPU Auto. Only signed batch allocations can borrow logical CPUs."""
+
+import collections, datetime, json, math, os, re, socket, subprocess, sys, tempfile, time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lab_cpu as cpu
+
+NODE = @@HOST_ALIASES@@.get(
+    socket.gethostname().split('.')[0], socket.gethostname().split('.')[0]
+)
+BIN = Path('/opt/lab-slurm/25.11.9/bin')
+CG = Path('/sys/fs/cgroup')
+V1 = not (CG / 'cgroup.controllers').exists()
+ROOT = CG / ('cpuset/slurm' if V1 else 'system.slice/slurmstepd.scope')
+EFFECT = 'cpuset.effective_cpus' if V1 else 'cpuset.cpus.effective'
+SECRET = Path('/etc/slurm/dispatch_hmac.key')
+PERIOD = 5
+WINDOW = 30
+GROW_AT = 0.70
+IDLE_BELOW = 0.10
+PSI_LIMIT = 5
+
+
+def cpulist(raw):
+    result = set()
+    for item in raw.strip().split(','):
+        if not item:
+            continue
+        a, _, b = item.partition('-')
+        result.update(range(int(a), int(b or a) + 1))
+    return result
+
+
+def fmt(values):
+    return ','.join(map(str, sorted(values)))
+
+
+def mask(path, leaf='cpuset.cpus'):
+    return cpulist((path / leaf).read_text())
+
+
+def snapshot(path):
+    try:
+        return json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+
+
+def save(path, row):
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as f:
+        json.dump(row, f, separators=(',', ':'))
+    os.replace(f.name, path)
+
+
+def iso(text):
+    return int(datetime.datetime.fromisoformat(text).timestamp())
+
+
+def call(name, *args):
+    return subprocess.check_output(
+        [str(BIN / name), *args],
+        text=True,
+        timeout=4,
+        stderr=subprocess.DEVNULL,
+        env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8'},
+    )
+
+
+def queue():
+    q = {}
+    raw = call(
+        'squeue', '-a', '-h', '-w', NODE, '-t', 'R,ST,S,CF,CG', '-o', '%i|%U|%N|%C|%c|%t|%a|%S|%V|%k'
+    )
+    for line in raw.splitlines():
+        j, uid, n, total, req, state, acct, start, submit, tag = line.split('|', 9)
+        if not j.isdigit() or n != NODE or not total.isdigit():
+            raise ValueError('unexpected allocation')
+        m = re.search(r';LAB_KEY=([a-f0-9]{32});', tag)
+        row = dict(total=int(total), state=state)
+        if (
+            uid == '@@DISPATCH_UID@@'
+            and state == 'R'
+            and m
+            and req.isdigit()
+            and acct.startswith('u_')
+            and tag.startswith('LAB_OWNER=')
+            and 'LEGACY_HOLD=' not in tag
+        ):
+            row.update(
+                start=iso(start), submit=iso(submit), account=acct, request=int(req), profile=m[1]
+            )
+        q[j] = row
+    return q
+
+
+def trailing_marker(line):
+    m = re.search(
+        r'(?:^| )--extra=(cpu1-[am]-[0-9a-f]{32}-[0-9a-f]{32}) --qos=[a-z0-9_.-]+ --comment=LAB_OWNER=[a-zA-Z0-9_.-]+;LAB_TARGET=[a-zA-Z0-9_.-]+;[^\s]*$',
+        line,
+    )
+    return m[1] if m else ''
+
+
+def markers(q, wanted, secret):
+    result = {}
+    if not wanted:
+        return result
+    rows = call(
+        'sacct',
+        '-aXnP',
+        '-j',
+        ','.join(sorted(wanted)),
+        '-o',
+        'JobIDRaw,UID,Account,NodeList,Start,Submit,Extra%160,SubmitLine',
+    )
+    for line in rows.splitlines():
+        j, uid, acct, node, began, submitted, extra, submit_line = line.split('|', 7)
+        if j not in wanted or uid != '@@DISPATCH_UID@@' or node != NODE:
+            continue
+        r = q[j]
+        if acct != r['account'] or iso(began) != r['start'] or iso(submitted) != r['submit']:
+            continue
+        # Some slurmdbd versions omit Extra. Accept only the final broker
+        # argument next to QoS and the ownership comment, with the same HMAC.
+        if not extra:
+            extra = trailing_marker(submit_line)
+        result[j] = cpu.verify(extra, secret, acct, r['profile'], r['request'])
+    return result
+
+
+def paths():
+    pattern = 'uid_*/job_*' if V1 else 'job_*'
+    out = {}
+    for p in ROOT.glob(pattern):
+        m = re.fullmatch('job_([0-9]+)', p.name)
+        if m:
+            if m[1] in out:
+                raise ValueError('duplicate cgroup')
+            out[m[1]] = p
+    return out
+
+
+def usage(p):
+    if V1:
+        root = CG / 'cpu,cpuacct/slurm' / p.parent.name / p.name
+        return int((root / 'cpuacct.usage').read_text()) / 1e9
+    return int(dict(x.split() for x in (p / 'cpu.stat').read_text().splitlines())['usage_usec']) / 1e6
+
+
+def core_usage(p, ids):
+    """v1 provides per-job CPU times per logical CPU. v2 exposes only the job total."""
+    if not V1:
+        return None
+    root = CG / 'cpu,cpuacct/slurm' / p.parent.name / p.name
+    values = (root / 'cpuacct.usage_percpu').read_text().split()
+    return [int(values[i]) / 1e9 for i in sorted(ids)]
+
+
+def topology(allowed):
+    siblings = {}
+    numa = {}
+    for n in Path('/sys/devices/system/node').glob('node[0-9]*'):
+        for x in cpulist((n / 'cpulist').read_text()):
+            numa[x] = int(n.name[4:])
+    for i in allowed:
+        p = Path('/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list' % i)
+        siblings[i] = cpulist(p.read_text()) & allowed
+    return numa, siblings
+
+
+def counters(allowed):
+    d = {}
+    for line in Path('/proc/stat').read_text().splitlines():
+        fields = line.split()
+        if fields[0].startswith('cpu') and fields[0][3:].isdigit():
+            i = int(fields[0][3:])
+            if i in allowed:
+                ticks = list(map(int, fields[1:9]))
+                d[i] = (sum(ticks), ticks[3] + ticks[4])
+    if d.keys() != allowed:
+        raise ValueError('CPU offline')
+    return d
+
+
+def utilization(old, new):
+    u = {}
+    for k, (total, idle) in new.items():
+        t0, i0 = old[k]
+        if total <= t0 or idle < i0:
+            raise ValueError('counter reset')
+        u[k] = max(0, 1 - (idle - i0) / (total - t0))
+    return u
+
+
+def pressure():
+    row = Path('/proc/pressure/cpu').read_text().splitlines()[0]
+    return max(
+        float(part.split('=')[1]) for part in row.split() if part.startswith(('avg10=', 'avg300='))
+    )
+
+
+def ranking(free, base, load, numa, siblings, occupied):
+    local = {numa.get(i) for i in base}
+
+    def score(i):
+        sib = siblings[i]
+        return (numa.get(i) not in local, bool(sib & occupied), max(load[s] for s in sib), load[i], i)
+
+    return sorted(free, key=score)
+
+
+def window_mean(samples, now):
+    """Clip the oldest interval at the exact 30 s boundary. No partial windows."""
+    if not samples:
+        return None
+    totals = [0.0] * len(samples[-1][2])
+    end = now
+    for stamp, seconds, values in reversed(samples):
+        if abs(end - stamp) > 1e-5 or not 0 < seconds <= PERIOD * 2.5 or len(values) != len(totals):
+            return None
+        weight = min(seconds, stamp - (now - WINDOW))
+        for i, v in enumerate(values):
+            if not 0 <= v <= 1:
+                return None
+            totals[i] += weight * v
+        end = stamp - seconds
+        if end <= now - WINDOW:
+            return [v / WINDOW for v in totals]
+    return None
+
+
+def job_window(row, prev, ratio, dt, load):
+    """Keep a separate window for each unchanged grant, including borrowed CPUs."""
+    ids = row['ids']
+    now = row['ts']
+    if prev.get('ids') != ids:
+        return None
+    raw = row.get('core_raw')
+    if raw is None:
+        # Without per-CPU cgroup counters, require both the individual CPU
+        # loads and the job's own aggregate usage to cross the threshold.
+        if not load:
+            return None
+        values = [load[i] for i in ids]
+    else:
+        old = prev.get('core_raw')
+        if not old or len(old) != len(ids):
+            return None
+        values = [(v - u) / dt for v, u in zip(raw, old)]
+        if not all(0 <= v <= 1.05 for v in values):
+            return None
+        values = [min(1.0, v) for v in values]
+    samples = [s for s in prev.get('cpu_window', []) if 0 < now - s[0] < WINDOW]
+    samples.append([now, dt, values + [ratio]])
+    row['cpu_window'] = samples
+    means = window_mean(samples, now)
+    if means is not None:
+        row['core30'] = [round(x, 5) for x in means[:-1]]
+        row['own30'] = round(means[-1], 5)
+    return means
+
+
+def gauge(row, ratio, dt, means):
+    row['cold'] = row['cold'] + dt if ratio < 0.50 else 0
+    if row['cold'] >= 300 and row['cap'] > row['base']:
+        return -1
+    if means and min(means) > GROW_AT + 1e-12:
+        return 1
+    return 0
+
+
+def idle_cores(free, siblings, mean, current):
+    """Under PSI pressure never share a physical core, even via an SMT sibling."""
+    if mean is None or not current:
+        return set()
+    return {
+        i
+        for i in free
+        if i in siblings[i]
+        and siblings[i] <= free
+        and all(max(mean[s], current[s]) < IDLE_BELOW for s in siblings[i])
+    }
+
+
+def headroom(n, used, loans, avg, current, psi, blocked, idle_count=0):
+    # Even if every remaining Slurm base is assigned, total <= 1.5x.
+    if blocked:
+        return 0, 'shared'
+    if avg is None:
+        return 0, 'warming'
+    if avg >= 0.70 or current >= 0.85:
+        return 0, 'busy'
+    if psi >= PSI_LIMIT and not idle_count:
+        return 0, 'pressure'
+    budget = min(n // 2 - loans, int(math.ceil(0.85 * n - max(current, avg) * n) - 1))
+    if budget <= 0:
+        return 0, 'limit'
+    if psi >= PSI_LIMIT:
+        return min(budget, idle_count, max(0, n - used)), 'idle_only'
+    return min(budget, max(0, n - used)), 'open' if n > used else 'full'
+
+
+def task_paths(root, v1=V1):
+    batch = root / 'step_batch'
+    if any(d.name != 'step_batch' for d in root.glob('step_*')):
+        raise ValueError('additional steps')
+    if v1:
+        if root.parent.name != 'uid_@@DISPATCH_UID@@':
+            raise ValueError('not dispatch group')
+        user = batch
+        hierarchy = [root, batch]
+    else:
+        user = batch / 'user'
+        hierarchy = [root, batch, user]
+    task = user / 'task_0'
+    if not task.is_dir() or any(t.name not in ('task_0', 'task_special') for t in user.glob('task_*')):
+        raise ValueError('unexpected layout')
+    return hierarchy + [task]
+
+
+def check_threads(task, expected, v1=V1):
+    # Explicit affinity (taskset, NUMA binding, application pinning) always wins.
+    tids = (task / ('tasks' if v1 else 'cgroup.threads')).read_text().split()
+    if not tids or len(tids) > 8192:
+        return False
+    for t in tids:
+        try:
+            if os.sched_getaffinity(int(t)) != expected:
+                return False
+        except ProcessLookupError:
+            continue
+    return True
+
+
+def change(root, ident, base, old, new, v1=V1):
+    """Pin cgroup file descriptors. Expand ancestors first, contract leaves first."""
+    if not base or not base <= old or not base <= new or old == new:
+        raise ValueError('invalid base')
+    effective = 'cpuset.effective_cpus' if v1 else 'cpuset.cpus.effective'
+    dirs = task_paths(root, v1)
+    handles = []
+    modified = []
+
+    def read(fd, name):
+        sub = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            return cpulist(os.read(sub, 4096).decode())
+        finally:
+            os.close(sub)
+
+    def write(fd, values):
+        sub = os.open('cpuset.cpus', os.O_WRONLY | os.O_NOFOLLOW, dir_fd=fd)
+        try:
+            b = fmt(values).encode()
+            if os.write(sub, b) != len(b):
+                raise OSError('short write')
+        finally:
+            os.close(sub)
+
+    try:
+        for d in dirs:
+            fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            handles.append(fd)
+            st = os.fstat(fd)
+            if st.st_uid != 0 or st.st_mode & 0o022 or read(fd, effective) != old:
+                raise ValueError('mask changed')
+            current = read(fd, 'cpuset.cpus')
+            if current and current != old:
+                raise ValueError('nested mask changed')
+            if current:
+                modified.append(fd)
+        if not modified or handles[0] != modified[0] or os.fstat(handles[0]).st_ino != ident:
+            raise ValueError('new cgroup')
+        if not check_threads(dirs[-1], old, v1):
+            raise ValueError('application affinity')
+
+        def apply(a, b):
+            if b - a:
+                for fd in modified:
+                    write(fd, a | b)
+            if a - b:
+                for fd in reversed(modified):
+                    write(fd, b)
+
+        try:
+            apply(old, new)
+            if any(read(fd, effective) != new for fd in handles):
+                raise ValueError('not effective')
+            if not check_threads(dirs[-1], new, v1):
+                raise ValueError('affinity did not follow')
+        except BaseException:
+            for fd in modified:
+                write(fd, old | new)
+            for fd in reversed(modified):
+                write(fd, old)
+            raise
+    finally:
+        for fd in handles:
+            os.close(fd)
+
+
+def registered(r, old):
+    # A restart must recover the original grant, never treat a loan as the base.
+    base = set(old.get('base_ids', []))
+    current = set(r['ids'])
+    return (
+        len(base) == r['total']
+        and base <= current
+        and old.get('inode') == r['inode']
+        and old.get('start') == r.get('start')
+        and old.get('submit') == r.get('submit')
+        and old.get('key') == r.get('key')
+        and old.get('account') == r.get('account')
+        and set(old.get('ids', [])) == current
+    )
+
+
+def decision(state, n, avg, current, psi, mem_ok, free, idle):
+    loans = sum(x['cap'] - x['base'] for x in state.values())
+    used = n - len(free)
+    return headroom(
+        n,
+        used,
+        loans,
+        avg,
+        current,
+        psi,
+        not mem_ok or any(x.get('shared') for x in state.values()),
+        len(idle),
+    )
+
+
+class Agent:
+    def __init__(self, apply=False):
+        self.apply = apply
+        self.online = set(range(cpu.CAPACITY[NODE]))
+        if not self.online <= mask(ROOT, EFFECT):
+            raise RuntimeError('unexpected Slurm CPU inventory')
+        self.numa, self.siblings = topology(self.online)
+        self.secret = SECRET.read_bytes().strip()
+        if not self.secret:
+            raise RuntimeError('missing broker key')
+        self.q = {}
+        self.qstamp = 0
+        self.meta = {}
+        self.cpu = {}
+        self.host = collections.deque()
+        self.loads = collections.deque()
+        self.previous = None
+        self.prev_time = 0
+        self.persist = snapshot(cpu.STATE)
+        self.generation = {}
+        self.cool = {}
+
+    def refresh(self, groups, now):
+        generation = {j: p.stat().st_ino for j, p in groups.items()}
+        if generation == self.generation and now - self.qstamp < 14:
+            return
+        q = queue()
+        self.meta = {
+            j: m
+            for j, m in self.meta.items()
+            if (j in q and self.q.get(j) == q[j] and self.generation.get(j) == generation.get(j))
+        }
+        self.cool = {k: v for k, v in self.cool.items() if v > now and k[0] in q}
+        self.q = q
+        self.generation = generation
+        self.qstamp = now
+        wanted = {j for j in groups if j in q and 'profile' in q[j] and j not in self.meta}
+        if wanted:
+            # Older jobs have no marker. Never repurpose them, including after an agent restart.
+            self.meta.update(markers(q, wanted, self.secret))
+
+    def sample(self, groups, now, load):
+        # Any stale or mismatched allocation closes the gate for new loans.
+        exact = set(groups) == set(self.q)
+        rows = {}
+        for j, p in groups.items():
+            q = self.q.get(j, {})
+            ids = mask(p, EFFECT)
+            if q.get('state') != 'R' or not ids or not ids <= self.online:
+                exact = False
+            auto, key = self.meta.get(j, (False, ''))
+            ident = self.generation[j]
+            prev = self.cpu.get(j, {})
+            if not prev:
+                prev = self.persist.get('jobs', {}).get(j, {})
+            if q.get('state') != 'R' or 'profile' not in q:
+                rows[j] = dict(
+                    base_ids=sorted(ids), ids=sorted(ids), base=len(ids), cap=len(ids), mode='fixed'
+                )
+                continue
+            r = dict(q, ids=sorted(ids), inode=ident, key=key)
+            valid = registered(r, prev)
+            if not valid and len(ids) != q['total']:
+                exact = False
+                auto = False
+            base = prev['base_ids'] if valid else sorted(ids)
+            r.update(
+                base_ids=base,
+                base=len(base),
+                cap=len(ids),
+                mode='auto' if auto else 'fixed',
+                raw=usage(p),
+                ts=now,
+                first=now,
+                cold=0.0,
+                samples=0,
+                hist={},
+                recent=[],
+                peak=0.0,
+                last_change=0.0,
+                peak_cap=len(ids),
+                p95=0.0,
+                mean=None,
+            )
+            if r['mode'] == 'auto':
+                r['core_raw'] = core_usage(p, ids)
+            if valid:
+                dt = now - prev['ts']
+                r.update(
+                    first=prev['first'],
+                    samples=prev['samples'],
+                    hist=prev['hist'],
+                    peak=prev['peak'],
+                    last_change=prev.get('last_change', 0),
+                )
+                if 0 < dt <= 2.5 * PERIOD and 0 <= r['raw'] - prev['raw'] <= (len(ids) + 0.25) * dt:
+                    v = min(len(ids), (r['raw'] - prev['raw']) / dt)
+                    r['recent'] = [e for e in prev['recent'] if 0 <= now - e[0] < 20] + [
+                        [now, v, dt, len(ids)]
+                    ]
+                    r['mean'] = round(
+                        sum(x[1] * x[2] for x in r['recent']) / sum(x[2] for x in r['recent']), 4
+                    )
+                    r['peak_cap'] = max(x[3] for x in r['recent'])
+                    r['peak'] = max(prev['peak'], round(v, 3))
+                    bucket = str(round(10 * v))
+                    r['hist'][bucket] = r['hist'].get(bucket, 0) + 1
+                    r['samples'] += 1
+                    if r['mode'] == 'auto' and prev['mode'] == 'auto':
+                        r['cold'] = prev['cold']
+                        ratio = v / len(ids)
+                        means = job_window(r, prev, ratio, dt, load)
+                        r['delta'] = gauge(r, ratio, dt, means)
+            r['p95'] = cpu.quantile(r['hist'])
+            rows[j] = r
+        self.persist = {}
+        self.cpu = rows
+        return exact
+
+    def resize(self, j, rows, groups, goal, why, now):
+        r = rows[j]
+        base = set(r['base_ids'])
+        old = set(r['ids'])
+        if not self.apply or r['mode'] != 'auto' or not r.get('key'):
+            return False
+        if now < self.cool.get((j, r['start']), 0):
+            return False
+        try:
+            fresh = queue()
+            if fresh != self.q or self.generation != {k: p.stat().st_ino for k, p in paths().items()}:
+                self.qstamp = 0
+                return False
+            if any(mask(groups[k], EFFECT) != set(x['ids']) for k, x in rows.items()):
+                return False
+            if not goal <= self.online or abs(len(old) - len(goal)) > 1:
+                raise ValueError('out of range')
+            change(groups[j], r['inode'], base, old, goal)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            self.cool[(j, r['start'])] = now + 60
+            print('CPU Auto held', j, type(exc).__name__, str(exc)[:98], flush=True)
+            return False
+        for field in ('cpu_window', 'core_raw', 'core30', 'own30'):
+            r.pop(field, None)
+        r.update(ids=sorted(goal), cap=len(goal), cold=0.0, last_change=now)
+        if V1:
+            try:
+                r['core_raw'] = core_usage(groups[j], goal)
+            except (OSError, ValueError, IndexError):
+                # Rebuild the baseline next poll, even if the job just exited.
+                pass
+        print('CPU Auto', j, why, 'base', fmt(base), 'old', fmt(old), 'now', fmt(goal), flush=True)
+        return True
+
+    def tick(self):
+        # RPC latency varies between polls. Timestamp host and job counters
+        # together, after queue refresh, so full cores cannot appear >100%.
+        groups = paths()
+        self.refresh(groups, time.time())
+        now = time.time()
+        raw = counters(self.online)
+        current = {}
+        if self.previous is None or not 0 < now - self.prev_time <= PERIOD * 2.5:
+            self.host.clear()
+            self.loads.clear()
+        else:
+            current = utilization(self.previous, raw)
+            dt = now - self.prev_time
+            self.host.append((now, dt, sum(current.values()) / len(current)))
+            self.loads.append((now, dt, [current[i] for i in range(len(self.online))]))
+        self.prev_time = now
+        self.previous = raw
+        while self.host and now - self.host[0][0] >= 300:
+            self.host.popleft()
+        while self.loads and now - self.loads[0][0] >= WINDOW:
+            self.loads.popleft()
+        span = sum(x[1] for x in self.host)
+        avg = sum(x[1] * x[2] for x in self.host) / span if span >= 299 else None
+        busy = self.host[-1][2] if self.host else 1
+        means = window_mean(self.loads, now)
+        load = means if means is not None else [1.0] * len(self.online)
+        psi = pressure()
+        exact = self.sample(groups, now, current)
+        rows = self.cpu
+        counts = collections.Counter(c for r in rows.values() for c in r['ids'])
+        free = self.online - set(counts)
+        for job, r in rows.items():
+            peers = [x for j, x in rows.items() if j != job and set(x['ids']).intersection(r['ids'])]
+            r['peer'] = (
+                'solo'
+                if not peers
+                else (cpu.shape(peers[0]) if len(peers) == 1 and peers[0].get('key') else '?')
+            )
+            r['shared'] = sorted(k for k in set(r['ids']) - set(r['base_ids']) if counts[k] > 1)
+        mem = snapshot(Path('/run/lab-reserve/pressure.json'))
+        ok = mem.get('level') == 'ok' and -3 <= now - mem.get('ts', 0) < 30
+        n = len(self.online)
+        idle = idle_cores(free, self.siblings, means, current) if psi >= PSI_LIMIT else set()
+        budget, gate = decision(rows, n, avg, busy, psi, ok, free, idle)
+        if not exact:
+            budget, gate = 0, 'transition'
+        if not ok:
+            budget, gate = 0, 'memory'
+        if not self.apply:
+            budget, gate = 0, 'observe'
+        # At most one mask operation per host and poll. Never borrow from
+        # legacy/manual job masks. Existing loans may overlap a new base.
+        for j, r in sorted(
+            rows.items(),
+            key=lambda item: (
+                not item[1]['shared'],
+                item[1].get('delta', 0),
+                item[1].get('last_change', 0),
+                item[0],
+            ),
+        ):
+            if not exact or r['mode'] != 'auto':
+                continue
+            ids = set(r['ids'])
+            base = set(r['base_ids'])
+            candidates = idle if gate == 'idle_only' and not r['shared'] else free
+            choices = ranking(candidates, base, load, self.numa, self.siblings, set(counts))
+            delta = r.get('delta', 0)
+            if delta < 0 and ids - base:
+                drop = max(ids - base, key=lambda i: (counts[i], load[i], i))
+                if self.resize(j, rows, groups, ids - {drop}, 'return', now):
+                    break
+            elif r['shared'] and choices:
+                if self.resize(j, rows, groups, ids - {r['shared'][0]} | {choices[0]}, 'move', now):
+                    break
+            elif delta > 0 and budget and choices:
+                if self.resize(j, rows, groups, ids | {choices[0]}, 'borrow', now):
+                    budget -= 1
+                    break
+            elif delta > 0 and gate == 'full' and not free:
+                # No spare core. Do not initiate sharing without evidence.
+                import lab_auto
+
+                index = lab_auto.load_index()
+                pool = set()
+                for other in rows.values():
+                    if (
+                        other is r
+                        or other['mode'] != 'auto'
+                        or not other.get('key')
+                        or other['peer'] != 'solo'
+                    ):
+                        continue
+                    hint = index.get(cpu.pair_key(NODE, cpu.shape(r), cpu.shape(other)), {})
+                    if not hint.get('allow') or hint.get('gain', 0) < 0.05 or hint.get('loss', 1) > 0.2:
+                        continue
+                    pool.update(i for i in other['base_ids'] if counts[i] == 1 and load[i] < 0.25)
+                if pool and self.resize(
+                    j, rows, groups, ids | {min(pool, key=lambda i: load[i])}, 'shared', now
+                ):
+                    gate = 'shared'
+                    break
+        for r in rows.values():
+            r.pop('delta', None)
+        save(
+            cpu.STATE,
+            dict(
+                ts=now,
+                node=NODE,
+                capacity=n,
+                available=budget,
+                borrowed=sum(r['cap'] - r['base'] for r in rows.values()),
+                busy=round(100 * busy, 2),
+                avg300=None if avg is None else round(100 * avg, 2),
+                pressure=psi,
+                gate=gate,
+                jobs=rows,
+            ),
+        )
+
+
+def main():
+    agent = Agent('--apply' in sys.argv)
+    while True:
+        t = time.monotonic()
+        try:
+            agent.tick()
+        except (ValueError, TypeError, OSError, KeyError, subprocess.SubprocessError) as exc:
+            agent.qstamp = 0
+            print('CPU telemetry skipped', type(exc).__name__, str(exc)[:125], flush=True)
+        if '--once' in sys.argv:
+            break
+        time.sleep(max(1, PERIOD - (time.monotonic() - t)))
+
+
+if __name__ == '__main__':
+    main()

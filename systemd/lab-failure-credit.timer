@@ -1,0 +1,8 @@
+[Unit]
+Description=Track new GPU submissions for machine failure compensation
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=5s
+AccuracySec=500ms
+[Install]
+WantedBy=timers.target

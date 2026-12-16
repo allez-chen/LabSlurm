@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Train-Local-First /shared storage pool router for lab-gpu.
+Runs on the actual execution node under the user's local UID before lab-shared-mps/python starts.
+Creates new --out-dir directories on the execution node's own local HDD pool (when free space meets the pool floor)
+or falls back to the roomiest healthy pool, and symlinks them into /shared/users/... seamlessly.
+"""
+import argparse, json, os, socket, subprocess, sys, time
+from pathlib import Path
+
+
+def pool_floor_bytes(pool_id):
+    return (
+        int(1.2 * 1024**4)
+        if pool_id == "p_5090"
+        else (200 if pool_id == "p_pro6000" else 800) * 1024**3
+    )
+
+
+HOST_TO_NODE = @@HOST_ALIASES@@
+NODE_LOCAL_POOL = {
+    "@@HEAD@@": "p_5090",
+    "@@WORKER@@": "p_ada",
+    "@@STANDBY@@": "p_pro6000",
+}
+ALL_POOLS = ["p_5090", "p_ada", "p_pro6000"]
+
+
+def local_node_name():
+    h = socket.gethostname().split(".")[0]
+    return HOST_TO_NODE.get(h, h)
+
+
+def _pool_avail_bytes(pool_id):
+    p = f"/shared_pools/{pool_id}/users"
+    try:
+        if not os.path.isdir(p):
+            return -1
+        sv = os.statvfs(os.path.dirname(p))
+        return int(sv.f_frsize * sv.f_bavail)
+    except Exception:
+        return -1
+
+
+def choose_pool(exec_node):
+    avail_map = {}
+    for pid in ALL_POOLS:
+        av = _pool_avail_bytes(pid)
+        if av >= 0:
+            avail_map[pid] = av
+
+    # Priority 1 (Highest): execution node's own local HDD pool if its floor is met
+    local_pool = NODE_LOCAL_POOL.get(exec_node)
+    if local_pool and avail_map.get(local_pool, -1) >= pool_floor_bytes(local_pool):
+        return local_pool, "train-local-first", avail_map
+
+    # Priority 2: roomiest healthy pool meeting its own floor
+    healthy = [(av, pid) for pid, av in avail_map.items() if av >= pool_floor_bytes(pid)]
+    if healthy:
+        healthy.sort(reverse=True)
+        return healthy[0][1], "roomiest-healthy-fallback", avail_map
+
+    # Priority 3: emergency fallback to max available pool
+    if avail_map:
+        best_pid = max(avail_map.items(), key=lambda kv: kv[1])[0]
+        return best_pid, "emergency-max-free", avail_map
+
+    return "p_5090", "default-primary", avail_map
+
+
+def _grant_mps_acl(path_str):
+    try:
+        subprocess.run(
+            [
+                "/usr/bin/setfacl",
+                "-m",
+                "u:@@MPS_UID@@:rwx,d:u:@@MPS_UID@@:rwx",
+                path_str,
+            ],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
+def _write_origin_meta(real_dir, pool_id, exec_node):
+    meta_p = Path(real_dir) / ".lab_pool_origin.json"
+    if not meta_p.exists():
+        try:
+            meta_p.write_text(
+                json.dumps({"pool": pool_id, "trained_node": exec_node, "created_at": int(time.time())})
+                + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(meta_p, 0o664)
+        except Exception:
+            pass
+
+
+def prepare_out_dir(raw_path, exec_node, quiet=False):
+    norm = os.path.normpath(os.path.abspath(raw_path))
+    if norm.startswith("/shared/users/.access/"):
+        parts = norm.split("/")
+        if len(parts) > 5 and parts[5] == "files":
+            norm = "/shared/users/" + "/".join([parts[4]] + parts[6:])
+    if not norm.startswith("/shared/users/"):
+        os.makedirs(norm, exist_ok=True)
+        _grant_mps_acl(norm)
+        return norm, os.path.realpath(norm), "external"
+
+    rel = norm[len("/shared/users/") :]
+    parts = [x for x in rel.split("/") if x]
+    # Must be at least /shared/users/<user>/<subdir>; never reroute envs/
+    if len(parts) < 2 or parts[1] == "envs":
+        os.makedirs(norm, exist_ok=True)
+        _grant_mps_acl(norm)
+        return norm, os.path.realpath(norm), "p_5090-pinned"
+
+    # If already exists (resume training or existing dir/symlink), preserve existing pool placement!
+    if os.path.lexists(norm):
+        real_p = os.path.realpath(norm)
+        if os.path.isdir(real_p):
+            _grant_mps_acl(real_p)
+        return norm, real_p, "existing"
+
+    chosen_pool, reason, _ = choose_pool(exec_node)
+    parent_shared = os.path.dirname(norm)
+    os.makedirs(parent_shared, exist_ok=True)
+
+    if chosen_pool == "p_5090":
+        os.makedirs(norm, exist_ok=True)
+        _grant_mps_acl(norm)
+        _write_origin_meta(norm, "p_5090", exec_node)
+        if not quiet:
+            sys.stderr.write(f"[lab-pool] {norm} -> p_5090 (local on @@HEAD@@, {reason})\n")
+        return norm, os.path.realpath(norm), chosen_pool
+
+    pool_target = f"/shared_pools/{chosen_pool}/users/{rel}"
+    try:
+        os.makedirs(pool_target, exist_ok=True)
+        _grant_mps_acl(pool_target)
+        _write_origin_meta(pool_target, chosen_pool, exec_node)
+        try:
+            os.symlink(pool_target, norm)
+        except FileExistsError:
+            pass
+        if not quiet:
+            sys.stderr.write(f"[lab-pool] {norm} -> {pool_target} ({chosen_pool}, {reason})\n")
+        return norm, pool_target, chosen_pool
+    except Exception as e:
+        # Graceful fallback to primary /shared if pool ACL/mount isn't ready for this user
+        sys.stderr.write(f"[lab-pool] Warning: fallback to p_5090 for {norm} ({e})\n")
+        os.makedirs(norm, exist_ok=True)
+        _grant_mps_acl(norm)
+        _write_origin_meta(norm, "p_5090", exec_node)
+        return norm, os.path.realpath(norm), "p_5090-fallback"
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Prepare train-local-first /shared output directories then exec command"
+    )
+    p.add_argument(
+        "--out-dir",
+        action="append",
+        default=[],
+        help="Output directory path(s) under /shared/users/...",
+    )
+    p.add_argument(
+        "--mkdir-only", action="store_true", help="Create routed directories and exit without exec"
+    )
+    p.add_argument("--quiet", action="store_true", help="Suppress pool routing log lines")
+    p.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to exec after --")
+    args = p.parse_args()
+
+    cmd = args.cmd
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+
+    exec_node = local_node_name()
+    raw_dirs = []
+    for item in args.out_dir:
+        for seg in str(item).split(":"):
+            seg = seg.strip()
+            if seg and seg not in raw_dirs:
+                raw_dirs.append(seg)
+
+    real_dirs = []
+    first_logical = ""
+    first_real = ""
+    for d in raw_dirs:
+        logical_p, real_p, _ = prepare_out_dir(d, exec_node, quiet=args.quiet)
+        if not first_logical:
+            first_logical, first_real = logical_p, real_p
+        if real_p and real_p not in real_dirs:
+            real_dirs.append(real_p)
+
+    if args.mkdir_only or not cmd:
+        return
+
+    env = dict(os.environ)
+    if first_logical:
+        env["LAB_OUT_DIR"] = first_logical
+        env["LAB_OUT_REAL_DIR"] = first_real
+    if real_dirs:
+        if not env.get("LAB_MPS_OUT_DIR"):
+            env["LAB_MPS_OUT_DIR"] = real_dirs[0]
+        cur_extra = [x for x in env.get("LAB_MPS_EXTRA_DIRS", "").split(":") if x]
+        for rd in real_dirs:
+            if rd not in cur_extra:
+                cur_extra.append(rd)
+        env["LAB_MPS_EXTRA_DIRS"] = ":".join(cur_extra)
+
+    os.execvpe(cmd[0], cmd, env)
+
+
+if __name__ == "__main__":
+    main()

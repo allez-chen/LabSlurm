@@ -1,0 +1,124 @@
+"""Coalesce authenticated disk scans and publish only finished nodes to the page."""
+
+import concurrent.futures
+import secrets
+import threading
+import time
+
+
+class Scan:
+    def __init__(self, identity):
+        self.identity = identity
+        self.token = secrets.token_hex(16)
+        self.finished = {}
+        self.lock = threading.Lock()
+        self.done_at = None
+
+    def report(self, node, result):
+        with self.lock:
+            self.finished[node] = result
+
+    def snapshot(self):
+        with self.lock:
+            return self.finished.copy()
+
+
+class Scans:
+    def __init__(self, workers=2):
+        self.executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix='personal-disk'
+        )
+        self.lock = threading.Lock()
+        self.jobs = {}
+
+    def request(self, owner, identity, token, collect):
+        # Key both the active job and poll handle by the authenticated binding.
+        with self.lock:
+            now = time.monotonic()
+            for key, old in list(self.jobs.items()):
+                if old.done_at is not None and now - old.done_at > 300:
+                    del self.jobs[key]
+            job = self.jobs.get(owner)
+            if token:
+                if not job or token != job.token or identity != job.identity:
+                    raise LookupError('scan expired')
+                return job
+            if job and not job.future.done():
+                if job.identity != identity:
+                    raise LookupError('binding changed')
+                return job
+            job = Scan(identity)
+            job.future = self.executor.submit(collect, job.report)
+            job.future.add_done_callback(lambda _: setattr(job, 'done_at', time.monotonic()))
+            self.jobs[owner] = job
+            return job
+
+
+def disk_bytes(row, label):
+    """Physical disk usage. Never add other nodes' pools to the local data disk."""
+    if not row or not row.get('ok') or not row.get('scan_local'):
+        return None
+    local = row.get('data_dirs') or []
+    if label == 'system':
+        roots = [d for d in local if d.get('on_root_fs')]
+        if row.get('system_home'):
+            roots.append(row['system_home'])
+    else:
+        roots = [d for d in local if not d.get('on_root_fs')] if label == 'data' else []
+        node = row['node']
+        if node not in @@NO_POOL_NODES@@:
+            pool = row.get('pool_shared')
+            if (
+                not pool
+                or pool.get('node') != node
+                or row.get('local_only')
+                or row.get('shared_timeout')
+                or row.get('shared_failed')
+            ):
+                return None
+            roots.extend(pool['dirs'])
+    if any(
+        d.get('timed_out') or d.get('scan_failed') or type(d.get('bytes')) != int or d['bytes'] < 0
+        for d in roots
+    ):
+        return None
+    return sum(d['bytes'] for d in roots)
+
+
+class NodeResults:
+    """Background warning lookups are serial. The disk page can join the same lookup."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.work = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix='disk-alert'
+        )
+        self.entries = {}
+
+    def request(self, key, scan, *, force=False, background=False):
+        with self.lock:
+            now = time.monotonic()
+            for old, result in list(self.entries.items()):
+                if result.done() and now >= result.expires:
+                    del self.entries[old]
+            current = self.entries.get(key)
+            if current and (not current.done() or not force):
+                return current
+            future = concurrent.futures.Future()
+            self.entries[key] = future
+
+        def collect():
+            try:
+                row = scan()
+                ok = row.get('ok') and not (row.get('shared_timeout') or row.get('shared_failed'))
+                future.expires = time.monotonic() + (1800 if ok else 120)
+                future.set_result(row)
+            except Exception as exc:
+                future.expires = time.monotonic() + 120
+                future.set_exception(exc)
+
+        if background:
+            self.work.submit(collect)
+        else:
+            collect()
+        return future

@@ -1,0 +1,614 @@
+#!/usr/bin/env python3
+"""Protect GPUs occupied by active pre-Slurm / bare-SSH legacy compute jobs,
+update dynamic idle-cluster UsageFactor, and continuously feed live GPU power/SM
+telemetry into Slurm Node Weight — using the exact same Slurm GRES source of truth
+(`slurmd -G` slurm_idx + `scontrol show job -d` allocations).
+"""
+import json, os, re, socket, subprocess, sys, time
+from pathlib import Path
+
+sys.path.insert(0, "/opt/lab-slurm/bin")
+import lab_billing_identity as billing_id
+from lab_slurm_gres import query_slurm_gres_allocations
+from lab_observations import occupancy
+
+STATE_DIRS = [Path("/run/lab-gpu-state"), Path("/data/slurm_shared/logs/gpu_state")]
+BINDINGS_PATH = Path("/etc/slurm/user_bindings.json")
+SLURM_BIN = "/opt/lab-slurm/25.11.9/bin"
+NODES = @@NODE_ORDER@@
+NODE_PARTITION = @@NODE_PART@@
+EMPTY_SLOT = {"exclusive": False, "used_shards": 0, "hold_jids": [], "user_jobs": []}
+COLOC_LEDGER_SHARED = Path("/data/slurm_shared/logs/gpu_state/job_coloc_discounts.json")
+COLOC_LEDGER_RUN = Path("/run/lab-gpu-state/job_coloc_discounts.json")
+QOS_UF_CACHE_PATH = Path("/run/lab-qos-uf-cache.json")
+
+NODE_HW = @@LEGACY_HW@@
+
+
+def run(cmd):
+    return subprocess.check_output(cmd, text=True, timeout=15).strip()
+
+
+def read_state_file(node):
+    for d in STATE_DIRS:
+        p = d / f"{node}.json"
+        if p.exists():
+            try:
+                return json.loads(p.read_text())
+            except Exception:
+                pass
+    return None
+
+
+def is_local_controller_in_control():
+    if subprocess.run(["systemctl", "is-active", "--quiet", "slurmctld"], check=False).returncode != 0:
+        return False
+    import lab_controller_health as health
+    import lab_drain as drain
+
+    host = socket.gethostname().split('.')[0]
+    if host == '@@HEAD@@':
+        return health.serving(True)
+    if host not in ('@@STANDBY_HOST@@', '@@STANDBY@@'):
+        return False
+    try:
+        return health.serving(False, drain._promoted())
+    except (OSError, KeyError, ValueError):
+        return False
+
+
+def sync_shards_from_slurm_conf():
+    p_conf = Path("/etc/slurm/slurm.conf")
+    if not p_conf.exists():
+        return
+    try:
+        for line in p_conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.startswith("NodeName="):
+                continue
+            m_n = re.match(r"NodeName=(\S+)", line)
+            if not m_n or m_n.group(1) not in NODE_HW:
+                continue
+            n = m_n.group(1)
+            m_g = re.search(r"Gres=[^\s]*gpu:[^:,\s]+:(\d+)", line)
+            m_s = re.search(r"shard(?::[^:,\s]+)?:(\d+)", line)
+            if m_g and m_s:
+                g_cnt = max(1, int(m_g.group(1)))
+                s_cnt = int(m_s.group(1))
+                NODE_HW[n]["shards_per_gpu"] = max(1, s_cnt // g_cnt)
+    except Exception:
+        pass
+
+
+def needs_legacy_hold(g, slot=None):
+    leg = g.get("legacy_pids", [])
+    if not leg or g.get("slurm_pids"):
+        return False
+    if slot and slot.get("user_jobs"):
+        return False
+    leg_mib = sum(x.get("mem_mib", 0.0) for x in leg)
+    return (leg_mib >= 2560.0) or (g.get("util_gpu", 0.0) >= 5.0)
+
+
+def load_user_bindings():
+    node_user_to_primary = {}
+    primary_by_lower = {}
+    if not BINDINGS_PATH.exists():
+        return node_user_to_primary, primary_by_lower
+    try:
+        data = json.loads(BINDINGS_PATH.read_text(encoding="utf-8"))
+        for primary, node_map in (data.get("users") or {}).items():
+            primary_by_lower[primary.lower()] = primary
+            if isinstance(node_map, dict):
+                for n, info in node_map.items():
+                    if isinstance(info, dict) and info.get("user"):
+                        node_user_to_primary[(n, str(info["user"]).lower())] = primary
+    except Exception:
+        pass
+    return node_user_to_primary, primary_by_lower
+
+
+def get_dispatch_accounts():
+    try:
+        out = run(
+            [
+                f"{SLURM_BIN}/sacctmgr",
+                "-np",
+                "show",
+                "assoc",
+                "where",
+                "user=_labdispatch",
+                "format=Account",
+            ]
+        )
+        return {
+            ln.strip().strip("|").strip().lower()
+            for ln in out.splitlines()
+            if ln.strip().strip("|").strip().lower().startswith("u_")
+        }
+    except Exception:
+        return set()
+
+
+def resolve_gpu_legacy_owner(node, g, node_user_to_primary, primary_by_lower, dispatch_accts):
+    leg = g.get("legacy_pids", [])
+    if not leg:
+        return ("root", "root", False)
+    heavy = [x for x in leg if float(x.get("mem_mib", 0.0) or 0.0) >= 2560.0]
+    pool = heavy if heavy else leg
+    by_user = {}
+    for x in pool:
+        u = str(x.get("user") or "").strip()
+        if not u or u in ("root", "?"):
+            continue
+        by_user[u] = by_user.get(u, 0.0) + max(1.0, float(x.get("mem_mib", 0.0) or 0.0))
+    if not by_user:
+        return ("root", "root", False)
+    raw_user = max(by_user.items(), key=lambda kv: kv[1])[0]
+    primary = (
+        node_user_to_primary.get((node, raw_user.lower()))
+        or primary_by_lower.get(raw_user.lower())
+        or raw_user
+    )
+    acct = f"u_{billing_id.owner(primary)}"
+    if acct in dispatch_accts:
+        return (primary, acct, True)
+    return (primary, "root", False)
+
+
+def get_pending_hold_jobs():
+    out = run([f"{SLURM_BIN}/squeue", "-h", "-t", "PD", "-o", "%i|%j"])
+    res = {n: [] for n in NODES}
+    for line in out.splitlines():
+        if "|" not in line:
+            continue
+        jid, jname = line.split("|", 1)
+        jid = jid.strip()
+        jname = jname.strip()
+        for n in NODES:
+            if jname == f"legacy-gpu-hold-{n}":
+                res[n].append(jid)
+                subprocess.run(
+                    [f"{SLURM_BIN}/scontrol", "update", f"JobId={jid}", "Priority=9999999"],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                break
+    return res
+
+
+def get_running_hold_meta():
+    try:
+        out = run([f"{SLURM_BIN}/squeue", "-h", "-t", "R", "-o", "%i|%j|%a|%P"])
+    except Exception:
+        return {}
+    res = {}
+    for line in out.splitlines():
+        parts = line.split("|")
+        if len(parts) < 4:
+            continue
+        jid, jname, acct, part = [p.strip() for p in parts[:4]]
+        if jname.startswith("legacy-gpu-hold-"):
+            res[jid] = (acct.lower(), part)
+    return res
+
+
+def submit_hold_job(node, primary, acct, use_dispatch, partition):
+    script = (
+        "#!/usr/bin/env bash\n"
+        f"NODE={node}\n"
+        "MY_UUID=$(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]')\n"
+        "FIRST=1\n"
+        "while true; do\n"
+        "  HAS=$(python3 -c \"import json,os,sys,time; pf='/run/lab-gpu-state/'+sys.argv[1]+'.json'; pf=pf if os.path.exists(pf) else '/shared/logs/gpu_state/'+sys.argv[1]+'.json'; d=json.load(open(pf)); "
+        "stale=(time.time()-float(d.get('timestamp',0))>180) or (not d.get('probe_ok',True)) or (not d.get('apps_query_ok',True)); "
+        "g=[x for x in d.get('gpus',[]) if x['uuid']==sys.argv[2]]; "
+        "g0=g[0] if g else None; "
+        "leg=g0.get('legacy_pids',[]) if g0 else []; "
+        "lm=sum(x.get('mem_mib',0.0) for x in leg); "
+        "ok=stale or (bool(leg) and not g0.get('slurm_pids') and (lm>=2560.0 or g0.get('util_gpu',0.0)>=5.0)); "
+        "print('1' if ok else '0')\" \"$NODE\" \"$MY_UUID\" 2>/dev/null || echo 1)\n"
+        "  if [[ \"$HAS\" != \"1\" ]]; then\n"
+        "    [[ \"$FIRST\" == \"1\" ]] && sleep 4\n"
+        "    exit 0\n"
+        "  fi\n"
+        "  FIRST=0\n"
+        "  sleep 20\n"
+        "done\n"
+    )
+    cmd = [
+        f"{SLURM_BIN}/sbatch",
+        "--parsable",
+        "--chdir=/tmp",
+        "-p",
+        partition,
+        "-w",
+        node,
+        "-J",
+        f"legacy-gpu-hold-{node}",
+        "--cpus-per-task=1",
+        "--mem=128M",
+        "--gres=gpu:1",
+        "--time=7-00:00:00",
+        "--output=/dev/null",
+        "--error=/dev/null",
+    ]
+    if use_dispatch and acct.startswith("u_"):
+        cmd.extend(
+            [
+                "--uid=_labdispatch",
+                "-A",
+                acct,
+                f"--comment=LAB_OWNER={primary};LEGACY_HOLD=1;",
+            ]
+        )
+    r = subprocess.run(cmd, input=script, text=True, check=False, capture_output=True)
+    if r.returncode != 0:
+        return None
+    jid = (r.stdout or "").strip().split(";")[0].strip()
+    if jid.isdigit():
+        subprocess.run(
+            [f"{SLURM_BIN}/scontrol", "update", f"JobId={jid}", "Priority=9999999"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return jid
+    return None
+
+
+def get_node_states():
+    try:
+        out = run([f"{SLURM_BIN}/sinfo", "-h", "-N", "-o", "%N|%t"])
+    except Exception:
+        return {}
+    res = {}
+    for line in out.splitlines():
+        if "|" not in line:
+            continue
+        n, st = line.split("|", 1)
+        res[n.strip()] = st.strip().lower()
+    return res
+
+
+def main(alloc_map):
+    pd_holds = get_pending_hold_jobs()
+    running_hold_meta = get_running_hold_meta()
+    node_states = get_node_states()
+    node_user_to_primary, primary_by_lower = load_user_bindings()
+    dispatch_accts = get_dispatch_accounts()
+    now = time.time()
+    for node in NODES:
+        data = read_state_file(node)
+        if not isinstance(data, dict):
+            continue
+        if now - data.get("timestamp", 0) > 120:
+            continue
+        if not data.get("probe_ok", True) or not data.get("apps_query_ok", True):
+            continue
+        gpus = data.get("gpus", [])
+        node_st = node_states.get(node, "")
+        node_draining = any(k in node_st for k in ("drain", "drng", "down"))
+        part = NODE_PARTITION.get(node, "gpu-all")
+
+        need_sidxs = set()
+        need_owners = {}
+        for g in gpus:
+            sidx = int(g.get("slurm_idx", g["index"]))
+            slot = alloc_map.get((node, sidx), EMPTY_SLOT)
+            if needs_legacy_hold(g, slot):
+                need_sidxs.add(sidx)
+                need_owners[sidx] = resolve_gpu_legacy_owner(
+                    node, g, node_user_to_primary, primary_by_lower, dispatch_accts
+                )
+
+        held_need_sidxs = set()
+        swapped_any = False
+        for (an, sidx), slot in alloc_map.items():
+            if an != node or not slot.get("hold_jids"):
+                continue
+            if sidx not in need_sidxs:
+                for jid in slot["hold_jids"]:
+                    subprocess.run([f"{SLURM_BIN}/scancel", jid], check=False)
+            else:
+                held_need_sidxs.add(sidx)
+                if not node_draining and not swapped_any:
+                    primary, exp_acct, use_dispatch = need_owners[sidx]
+                    for jid in slot["hold_jids"]:
+                        cur_acct, cur_part = running_hold_meta.get(jid, ("", ""))
+                        if cur_acct and (cur_acct != exp_acct or cur_part != part):
+                            # Zero-race swap: enqueue high-priority replacement first, then cancel old hold.
+                            new_jid = submit_hold_job(node, primary, exp_acct, use_dispatch, part)
+                            if new_jid:
+                                time.sleep(0.2)
+                                subprocess.run([f"{SLURM_BIN}/scancel", jid], check=False)
+                                swapped_any = True
+                                break
+
+        pd_ids = pd_holds.get(node, [])
+        unheld_need = sorted(need_sidxs - held_need_sidxs)
+
+        if not unheld_need:
+            if pd_ids and not swapped_any:
+                subprocess.run([f"{SLURM_BIN}/scancel", *pd_ids], check=False)
+            continue
+
+        if node_draining:
+            if pd_ids:
+                subprocess.run([f"{SLURM_BIN}/scancel", *pd_ids], check=False)
+            continue
+
+        max_target = max(unheld_need)
+        reach_slots = sum(
+            1
+            for sidx in range(max_target + 1)
+            if not alloc_map.get((node, sidx), EMPTY_SLOT)["exclusive"]
+            and alloc_map.get((node, sidx), EMPTY_SLOT)["used_shards"] == 0
+        )
+        target_holds = max(len(unheld_need), reach_slots)
+
+        if len(pd_ids) > target_holds:
+            subprocess.run([f"{SLURM_BIN}/scancel", *pd_ids[target_holds:]], check=False)
+        elif len(pd_ids) < target_holds:
+            needed = target_holds - len(pd_ids)
+            for i in range(needed):
+                sidx_pick = unheld_need[i] if i < len(unheld_need) else unheld_need[-1]
+                primary, exp_acct, use_dispatch = need_owners[sidx_pick]
+                submit_hold_job(node, primary, exp_acct, use_dispatch, part)
+
+
+def _load_partition_billing_weights():
+    weights = @@WEIGHTS@@
+    p_conf = Path("/etc/slurm/slurm.conf")
+    if not p_conf.exists():
+        return weights
+    try:
+        for ln in p_conf.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not ln.startswith("PartitionName="):
+                continue
+            mp = re.match(r"PartitionName=(\S+)", ln)
+            if not mp:
+                continue
+            pname = mp.group(1)
+            ent = dict(weights.get(pname, {"gpu": 100.0, "shard": 12.5, "cpu": 8.0, "mem": 2.0}))
+            for k, pat in (
+                ("gpu", r"GRES/gpu=([0-9.]+)"),
+                ("shard", r"GRES/shard=([0-9.]+)"),
+                ("cpu", r"CPU=([0-9.]+)"),
+                ("mem", r"Mem=([0-9.]+)G"),
+            ):
+                m = re.search(pat, ln)
+                if m:
+                    ent[k] = float(m.group(1))
+            weights[pname] = ent
+    except Exception:
+        pass
+    return weights
+
+
+def _parse_mem_gb(mem_s):
+    s = str(mem_s or "").strip().upper()
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([KMGTP]?)", s)
+    if not m:
+        return 0.0
+    v = float(m.group(1))
+    u = m.group(2) or "M"
+    if u == "K":
+        return v / (1024.0 * 1024.0)
+    if u == "M":
+        return v / 1024.0
+    if u == "G":
+        return v
+    if u == "T":
+        return v * 1024.0
+    return v
+
+
+def _load_json_dict(paths):
+    for p in paths:
+        if p.exists():
+            try:
+                d = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(d, dict):
+                    return d
+            except Exception:
+                pass
+    return {}
+
+
+def _save_json_dict(paths, obj):
+    payload = json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+    for p in paths:
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.parent / f".{p.name}.tmp.{os.getpid()}"
+            tmp.write_text(payload, encoding="utf-8")
+            tmp.chmod(0o644)
+            tmp.replace(p)
+        except Exception:
+            pass
+
+
+def update_usage_factors_and_coloc_ledger(now, alloc_map):
+    import lab_billing
+
+    return lab_billing.tick(globals(), now, alloc_map)
+
+
+def _parse_tres_map(s):
+    out = {}
+    for item in (s or "").split(","):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def _weight_tier(w):
+    if w < 100:
+        return 1
+    if w < 900:
+        return 2
+    return 3
+
+
+def update_dynamic_node_weights(now, alloc_map):
+    sync_shards_from_slurm_conf()
+
+    node_slurm = {}
+    try:
+        sc_out = run([f"{SLURM_BIN}/scontrol", "show", "node", "-o"])
+        for ln in sc_out.splitlines():
+            m_n = re.search(r"\bNodeName=(\S+)", ln)
+            if not m_n or m_n.group(1) not in NODE_HW:
+                continue
+            n = m_n.group(1)
+            m_st = re.search(r"\bState=(\S+)", ln)
+            m_wt = re.search(r"\bWeight=(\d+)", ln)
+            m_cfg = re.search(r"\bCfgTRES=(\S+)", ln)
+            m_alc = re.search(r"\bAllocTRES=(\S+)", ln)
+            cfg = _parse_tres_map(m_cfg.group(1) if m_cfg else "")
+            alc = _parse_tres_map(m_alc.group(1) if m_alc else "")
+            spg = NODE_HW[n]["shards_per_gpu"]
+            cfg_gpu = int(cfg.get("gres/gpu", "0") or "0")
+            alc_gpu = int(alc.get("gres/gpu", "0") or "0")
+            alc_sh = int(alc.get("gres/shard", "0") or "0")
+            free_shards_slurm = max(0, (cfg_gpu - alc_gpu) * spg - alc_sh)
+            node_slurm[n] = {
+                "state": (m_st.group(1) if m_st else ""),
+                "weight": int(m_wt.group(1)) if m_wt else 500,
+                "free_shards_slurm": free_shards_slurm,
+            }
+    except Exception:
+        return
+
+    for node in NODES:
+        hw = NODE_HW[node]
+        sl = node_slurm.get(node)
+        if not sl:
+            continue
+        curr_w = sl["weight"]
+        st_str = sl["state"].upper()
+        free_shards_slurm = sl["free_shards_slurm"]
+        spg = hw["shards_per_gpu"]
+
+        data = read_state_file(node)
+
+        if (
+            data is None
+            or (now - data.get("timestamp", 0) > 120)
+            or (not data.get("probe_ok", True))
+            or (not data.get("apps_query_ok", True))
+            or ("DOWN" in st_str)
+            or ("DRAIN" in st_str)
+            or (free_shards_slurm <= 0)
+        ):
+            desired_w = 900 + hw["tie"]
+        else:
+            cpu_total = float(data.get("cpu_total") or hw["max_cpus"])
+            cpu_load = float(data.get("cpu_load1") or 0.0)
+            mem_avail = float(data.get("mem_avail_gib") or hw["max_mem_gb"])
+            cpu_ratio = min(1.5, cpu_load / max(cpu_total, 1.0))
+            host_pen = int(round(max(0.0, (cpu_ratio - 0.65) * 40.0))) + (25 if mem_avail < 12.0 else 0)
+
+            idle_gpus = 0
+            best_ovf_c = 0.0
+            for g in data.get("gpus", []):
+                sidx = int(g.get("slurm_idx", g["index"]))
+                slot = alloc_map.get((node, sidx), EMPTY_SLOT)
+                if needs_legacy_hold(g, slot):
+                    continue
+                if slot["exclusive"]:
+                    continue
+                if slot["used_shards"] >= spg:
+                    continue
+                active_cnt = occupancy(g.get("slurm_pids", []), slot["user_jobs"])
+                if active_cnt == 0:
+                    idle_gpus += 1
+                else:
+                    pwr_lim = max(float(g.get("power_limit_w") or 300.0), 1.0)
+                    rem_watts = max(0.0, pwr_lim - float(g.get("power_w") or 0.0))
+                    real_slr = [x for x in g.get("slurm_pids", []) if int(x.get("pid", 0)) > 0]
+                    has_non_mps = any("M" not in str(x.get("type", "")) for x in real_slr)
+                    if has_non_mps:
+                        if active_cnt >= 2 or (
+                            pwr_lim > 50.0 and rem_watts < max(75.0, 0.22 * pwr_lim)
+                        ):
+                            c_avail = 0.0
+                        else:
+                            pwr_ratio = max(0.0, rem_watts / pwr_lim)
+                            sm_ratio = max(0.0, (100.0 - float(g.get("util_gpu") or 0.0)) / 100.0)
+                            c_avail = (
+                                hw["eff_compute"]
+                                * (0.65 * pwr_ratio + 0.35 * sm_ratio)
+                                / (1.0 + 0.35 * active_cnt)
+                            )
+                    else:
+                        if pwr_lim > 50.0 and rem_watts < max(35.0, 0.10 * pwr_lim):
+                            c_avail = 0.0
+                        else:
+                            pwr_ratio = max(0.0, rem_watts / pwr_lim)
+                            sm_ratio = max(0.0, (100.0 - float(g.get("util_gpu") or 0.0)) / 100.0)
+                            c_avail = (
+                                hw["eff_compute"]
+                                * (0.85 * pwr_ratio + 0.15 * sm_ratio)
+                                / (1.0 + 0.25 * active_cnt)
+                            )
+                    if c_avail > best_ovf_c:
+                        best_ovf_c = c_avail
+
+            if idle_gpus >= 1 and free_shards_slurm >= spg:
+                desired_w = max(
+                    10,
+                    min(
+                        95,
+                        int(
+                            round(
+                                100.0
+                                - hw["eff_compute"]
+                                - min(idle_gpus, 4) * 2.0
+                                + host_pen
+                                + hw["tie"]
+                            )
+                        ),
+                    ),
+                )
+            elif best_ovf_c > 0.0 and free_shards_slurm >= 1:
+                desired_w = max(
+                    100, min(850, int(round(300.0 - best_ovf_c * 2.5 + host_pen + hw["tie"])))
+                )
+            else:
+                desired_w = 900 + hw["tie"]
+
+        if (_weight_tier(desired_w) != _weight_tier(curr_w)) or (abs(desired_w - curr_w) >= 4):
+            subprocess.run(
+                [f"{SLURM_BIN}/scontrol", "update", f"NodeName={node}", f"Weight={desired_w}"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+
+if __name__ == "__main__":
+    # Billing and GPU holds must have one writer during a planned transfer.
+    if any(
+        Path(f).exists()
+        for f in (
+            '/run/lab-controller-handoff/freeze',
+            '/etc/slurm/lab-controller-away.json',
+            '/etc/slurm/lab-controller-receiving.json',
+        )
+    ):
+        sys.exit(0)
+    if not is_local_controller_in_control():
+        sys.exit(0)
+    now = time.time()
+    alloc_map = query_slurm_gres_allocations(SLURM_BIN)
+    main(alloc_map)
+    try:
+        update_usage_factors_and_coloc_ledger(now, alloc_map)
+    except Exception:
+        import logging
+
+        logging.exception("lab billing sampler failed")
+    update_dynamic_node_weights(now, alloc_map)

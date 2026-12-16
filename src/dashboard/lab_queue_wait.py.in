@@ -1,0 +1,324 @@
+"""Display-only pending explanations. The periodic probe reads the journal, never the web request."""
+
+import datetime
+import html
+import json
+import re
+import subprocess
+import time
+from collections import defaultdict
+from pathlib import Path
+
+CONTROLLERS = ("@@HEAD@@", "@@STANDBY@@")
+PART = @@PART_NODE@@
+PRIVATE = Path("/run/lab-private-ram")
+MAX_AGE = 90
+LINE = re.compile(
+    r"(?:\[[^]]{1,48}\] )?select/cons_tres: lab_(?:choose|filter): lab-placement "
+    r"job=(\d{1,10}) node=([\w-]{1,40}) (?:reject=(\w+)|candidate=(-?\d+) sample=\d+ slots=(.*))"
+)
+# Trace format is Slurm slot / physical device. Never expose a raw log or a job comment.
+SLOT = re.compile(r"^\d+/(\d{1,2}):([a-z_]+)$")
+LABEL = {
+    "trio_unproven": "已有 2 项，缺少支持第 3 项并行的性能记录，低负载条件也未满足",
+    "count_or_power": "暂不允许增加并行作业",
+    "manual_count": "已达手动模式并行上限",
+    "manual_power": "功耗余量不足",
+    "manual_efficiency": "未达到手动模式的效率要求",
+    "load_missing": "等待有效的最新负载采样",
+    "load_warmup": "同卡作业组合变化，等待满 2 分钟负载采样",
+    "load_cpu": "整机 CPU 平均利用率 ≥ 80%",
+    "load_gpu": "平均利用率 ≥ 80%",
+    "load_ram": "主机内存余量不足",
+    "ram_auto_floor": "Auto 内存余量不足，需留出整机内存的 20% 加 4 GiB",
+    "ram_manual_floor": "手动内存余量不足，需覆盖本作业硬上限、整机内存的 5% 和 4 GiB",
+    "load_five": "已有至少 4 项，等待满 5 分钟低负载记录",
+    "fourth_unproven": "已有 3 项，暂无支持第 4 项的性能记录，等待满 5 分钟低负载记录",
+    "poor_trio": "历史预测不支持当前三项组合提前并行",
+    "poor_pair": "历史记录显示同卡降速过大",
+    "card_limit": "账号用卡上限限制新增显卡",
+    "shards_or_allocation_mismatch": "暂时无法分配所需分片",
+    "incompatible_mode": "无法确认新作业的 MPS 模式",
+    "mixed_compute_mode": "未确认 GPU 处于允许混跑的默认计算模式",
+    "vram": "可用显存不足，含安全余量",
+    "whole_busy": "整卡已被占用",
+    "full_busy": "尚未完全空闲",
+    "retry_hold": "失败重试预留中",
+    "legacy": "存量任务保护中",
+    "exclusive_hold": "整卡暂不可用",
+    "ram_admission": "未通过主机内存检查",
+    "process_mismatch": "作业分配与 GPU 进程尚未对齐",
+    "startup": "等待作业启动状态同步",
+    "disk": "磁盘空间保护中",
+    "request_width": "显存申请与分片规格不符",
+    "oversized": "申请超过单卡容量",
+    "invalid_or_unavailable": "设备暂不可分配",
+    "no_snapshot": "暂无 GPU 采样",
+    "bad_snapshot": "GPU 采样不完整",
+    "stale_snapshot": "GPU 采样已过期",
+}
+SHARING = {
+    "trio_unproven",
+    "fourth_unproven",
+    "load_five",
+    "poor_trio",
+    "count_or_power",
+    "poor_pair",
+    "manual_count",
+    "manual_power",
+    "manual_efficiency",
+    "incompatible_mode",
+    "mixed_compute_mode",
+}
+NATIVE = {
+    "priority": "等待更高优先级作业先调度",
+    "dependency": "等待前置作业",
+    "dependencyneversatisfied": "前置条件无法满足",
+    "begintime": "等待指定开始时间",
+    "jobhelduser": "用户已暂缓派发",
+    "jobheldadmin": "管理员已暂缓派发",
+    "reservation": "等待预留资源",
+    "partitiondown": "分区已停用",
+    "partitioninactive": "分区未启用",
+    "partitiontimelimit": "超出分区时限",
+    "partitionnodelimit": "不满足分区节点数要求",
+    "licenses": "等待可用许可证",
+    "invalidaccount": "调度账号无效",
+    "invalidqos": "服务等级无效",
+    "badconstraints": "无节点符合指定条件",
+    "joblaunchfailure": "等待重新启动",
+    "cleaning": "等待上次运行清理完成",
+    "none": "等待调度评估",
+}
+
+
+def parse(raw, now):
+    """Keep the last decision per job and node, including positive decisions."""
+    recent = {}
+    for line in raw.splitlines():
+        try:
+            event = json.loads(line)
+            stamp = int(event["__REALTIME_TIMESTAMP"]) / 1e6
+            match = LINE.fullmatch(event["MESSAGE"])
+            if not match or not -3 <= now - stamp <= MAX_AGE:
+                continue
+            jid, node, reject, candidate, slots = match.groups()
+            if node not in PART.values() or (jid, node) in recent:
+                continue
+            reasons = []
+            if reject in LABEL:
+                reasons = [(-1, reject)]
+            elif candidate == "-1":
+                for token in slots.split():
+                    part = SLOT.fullmatch(token)
+                    if not part or part[2] not in LABEL:
+                        reasons = []
+                        break
+                    reasons.append((int(part[1]), part[2]))
+            recent[jid, node] = (jid, node, stamp, reasons)
+        except (TypeError, ValueError, KeyError, OverflowError):
+            continue
+    return list(recent.values())
+
+
+def collect():
+    now = int(time.time())
+    try:
+        raw = subprocess.check_output(
+            [
+                "/usr/bin/journalctl",
+                "--quiet",
+                "--no-pager",
+                "-r",
+                "-n",
+                "512",
+                "--since=@" + str(now - MAX_AGE),
+                "-o",
+                "json",
+                "--output-fields=MESSAGE",
+                "_SYSTEMD_UNIT=slurmctld.service",
+                "_COMM=slurmctld",
+                "--grep=lab-placement job=[0-9]+ node=",
+            ],
+            timeout=1,
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return parse(raw, now)
+
+
+def read(now):
+    result = {}
+    for host in CONTROLLERS:
+        try:
+            packet = json.loads((PRIVATE / (host + ".json")).read_bytes())
+            if not -3 <= now - packet["ts"] <= 55:
+                continue
+            for jid, node, stamp, codes in packet["items"].get("_placement", []):
+                if (
+                    node not in PART.values()
+                    or not -3 <= now - stamp <= MAX_AGE
+                    or not isinstance(codes, list)
+                    or len(codes) > 32
+                    or not all(type(i) is int and -1 <= i < 32 and k in LABEL for i, k in codes)
+                ):
+                    continue
+                if stamp > result.get((jid, node), (0,))[0]:
+                    result[jid, node] = stamp, codes
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            continue
+    return result
+
+
+def targets(job):
+    parts = job.get("partition", "").split(",")
+    nodes = set(PART.values()) if "gpu-all" in parts else {PART[p] for p in parts if p in PART}
+    pin = set((job.get("req_node") or "").split(",")) & set(PART.values())
+    return sorted(nodes & pin if pin else nodes)
+
+
+def capacity(job, node, status, telemetry, now):
+    """Slurm may reject an allocation before the per-card filter is called."""
+    if not telemetry.get("telemetry_healthy"):
+        return None
+    try:
+        stamp = min(telemetry["timestamp"], telemetry.get("data_timestamp", telemetry["timestamp"]))
+        gpus = telemetry["gpus"]
+        if not gpus or not -3 <= now - stamp <= 45:
+            return None
+        if len(gpus) != status["configured_gres"][0] or not all(g["allocation_verified"] for g in gpus):
+            return None
+        free = [g["colocate"]["free_shards"] for g in gpus]
+        req = job.get("colocate") or {}
+        if req.get("req_gpu") == 1 and all(
+            g["colocate"]["free_shards"] < g["colocate"]["max_shards"] for g in gpus
+        ):
+            return "whole_busy", f"{node} · 暂无空闲整卡"
+        count = req.get("req_shards", 0)
+        if count > max(free):
+            return "short", f"{node} · 需要同卡 {count} 片，当前单卡最多余 {max(free)} 片"
+    except (KeyError, TypeError, IndexError, ValueError):
+        return None
+    return None
+
+
+def explanation(job, history, nodes, devices=None, now=0):
+    raw = str(job.get("reason") or "").strip().strip("()")
+    key = re.sub(r"[\s_]+", "", raw).lower()
+    native = NATIVE.get(key)
+    if native:
+        return native, []
+    if key.startswith(("qos", "assoc")):
+        return "受账号配额限制", []
+    reserved = key.startswith(("reqnodenotavail", "nodesrequiredforjob"))
+    if not reserved and key not in ("resources", "waitingforresources", ""):
+        return "等待调度条件满足", [raw] if re.fullmatch(r"[A-Za-z0-9_]{1,50}", raw) else []
+    try:
+        submitted = datetime.datetime.fromisoformat(job["submitted"]).timestamp()
+    except (TypeError, ValueError, KeyError, OverflowError, OSError):
+        submitted = float("inf")
+    details, codes, sites = [], set(), targets(job)
+    for node in sites:
+        status = nodes.get(node, {})
+        if str(status.get("state", "")).lower().startswith(("drain", "drng", "down", "fail", "maint")):
+            details.append(node + " · 节点暂停派发")
+            codes.add("drain")
+            continue
+        shortage = capacity(job, node, status, (devices or {}).get(node, {}), now)
+        if shortage:
+            codes.add(shortage[0])
+            details.append(shortage[1])
+            continue
+        stamp, reasons = history.get((str(job["id"]), node), (0, []))
+        if stamp >= submitted and reasons:
+            grouped = defaultdict(list)
+            for idx, code in sorted(reasons):
+                grouped[code].append(str(idx))
+            desc = "\n".join(
+                ("" if ids == ["-1"] else "GPU " + "、".join(ids) + " · ") + LABEL[code]
+                for code, ids in grouped.items()
+            )
+            details.append(
+                node + " · " + time.strftime("%H:%M:%S", time.localtime(stamp)) + "\n" + desc
+            )
+            codes.update(grouped)
+        elif re.fullmatch(r"\d+/0/\d+/\d+", status.get("cpus", "")):
+            details.append(node + " · 暂无可分配 CPU 核心")
+            codes.add("cpu")
+    summary = "等待可用资源"
+    if sites and len(details) == len(sites):
+        if codes == {"load_warmup"}:
+            summary = "等待 2 分钟采样"
+        elif codes == {"load_gpu"}:
+            summary = "等待 GPU 降载"
+        elif codes == {"load_cpu"}:
+            summary = "等待 CPU 降载"
+        elif codes and codes <= {"load_ram", "ram_auto_floor", "ram_manual_floor"}:
+            summary = "等待内存余量"
+        elif codes and codes <= SHARING | {
+            "load_cpu",
+            "load_gpu",
+            "load_ram",
+            "load_warmup",
+            "load_missing",
+        }:
+            summary = "等待同卡共享条件"
+        elif codes and codes <= {"whole_busy", "exclusive_hold", "full_busy", "legacy"}:
+            summary = "等待空闲整卡"
+        elif len(codes) == 1:
+            code = next(iter(codes))
+            summary = {
+                "cpu": "等待 CPU 核心",
+                "short": "单卡剩余分片不足",
+                "drain": "等待节点恢复",
+                "card_limit": "已达用卡上限",
+                "vram": "等待显存余量",
+                "ram_admission": "等待主机内存检查",
+                "retry_hold": "等待重试预留释放",
+                "shards_or_allocation_mismatch": "等待可分配分片",
+                "process_mismatch": "等待 GPU 进程同步",
+                "disk": "磁盘空间保护中",
+            }.get(code, summary)
+        elif codes:
+            summary = "暂无匹配资源"
+    elif details:
+        details.append("仅列出近期可核实的节点原因。")
+    if reserved:
+        return "等待目标节点可用", details
+    if "trio_unproven" in codes:
+        details.append(
+            "同卡组合稳定 5 分钟，CPU、GPU 平均利用率均低于 80%，主机内存余量满足申请要求 时可放宽并行数。"
+        )
+    if not details and (job.get("colocate") or {}).get("req_gpu"):
+        summary = "等待整卡资源"
+    return summary, details
+
+
+def cells(jobs, nodes, now, devices=None):
+    pending = [j for j in jobs if j.get("state") == "PD"]
+    if not pending:
+        return {}
+    history = read(now)
+    rendered = {}
+    for job in pending:
+        summary, lines = explanation(job, history, nodes, devices, now)
+        title = html.escape(summary)
+        if lines:
+            ref = html.escape("wait-" + str(job["id"]), quote=True)
+            body = "".join("<div>" + html.escape(line) + "</div>" for line in lines)
+            title = f'<details data-ref="{ref}"><summary>{title}</summary>{body}</details>'
+        rendered[job["id"]] = f'<td class="queue-wait">{title}</td>'
+    return rendered
+
+
+CSS = """
+[data-lab-scroll=queue] td.queue-wait{color:var(--text-secondary);white-space:normal;line-height:1.5}
+.queue-wait summary{color:var(--accent);cursor:pointer;width:fit-content;white-space:nowrap}
+.queue-wait details>div{white-space:pre-line;max-width:21em;margin-top:4px;font-size:12px;overflow-wrap:anywhere}
+@media(max-width:760px){
+  [data-lab-scroll=queue] td.queue-wait:nth-child(7):before{content:"原因"}
+  .queue-wait details{display:inline-block;max-width:calc(100% - 44px);vertical-align:top}
+  .queue-wait details>div{max-width:100%}
+}
+"""

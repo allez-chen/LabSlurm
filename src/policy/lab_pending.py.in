@@ -1,0 +1,275 @@
+"""One pending record per submission; never re-submit, hold, cancel, or change a deadline."""
+
+from pathlib import Path
+import datetime as dt
+import fcntl
+import os
+import re
+import socket
+import subprocess
+import time
+
+import lab_plan as plan
+import lab_observations as obs
+import lab_drain
+import lab_billing_identity as identity
+
+BIN = Path('/opt/lab-slurm/25.11.9/bin')
+ROOT = Path('/run/lab-auto')
+KEY = Path('/etc/slurm/dispatch_hmac.key')
+SPOOL = Path('/var/lib/slurm/ctld')
+ENDPOINTS = {
+    '@@HEAD@@': '@@HEAD@@',
+    '@@STANDBY_HOST@@': '@@STANDBY@@',
+}
+MAX_EDITS = 6
+
+
+def epoch(value):
+    try:
+        return int(dt.datetime.fromisoformat(value).timestamp())
+    except (ValueError, TypeError):
+        return 0
+
+
+def seconds(value):
+    days, sep, clock = value.rpartition('-')
+    try:
+        parts = [int(x) for x in clock.split(':')]
+        if not 1 <= len(parts) <= 3:
+            return None
+        if len(parts) == 1:
+            return 60 * parts[0]
+        return 86400 * int(days or 0) + sum(x * 60**k for k, x in enumerate(reversed(parts)))
+    except ValueError:
+        return None
+
+
+def pending(text):
+    for line in text.splitlines():
+        row = line.split('|', 11)
+        if len(row) != 12:
+            continue
+        j, uid, state, account, submitted, parts, gres, priority, limit, expected, reason, tag = row
+        if (
+            uid != '@@DISPATCH_UID@@'
+            or not re.fullmatch('[1-9][0-9]{0,8}', j)
+            or state != 'PD'
+            or not priority.isdigit()
+        ):
+            continue
+        owner = identity.dispatch_owner('--comment=' + tag)
+        if not owner or 'LEGACY_HOLD=' in tag or account not in identity.accounts('u_' + owner.lower()):
+            continue
+        parts = parts.split(',')
+        if any(p not in plan.NODE for p in parts) or not epoch(submitted):
+            continue
+        match = re.fullmatch(r'(?:gres/)?(gpu|shard):([1-9][0-9]?)', gres)
+        if not match:
+            continue
+        yield dict(
+            id=j,
+            owner=owner,
+            tag=tag,
+            start=epoch(submitted),
+            nodes=[plan.NODE[p] for p in parts],
+            width=int(match[2]) if match[1] == 'shard' else 0,
+            priority=int(priority),
+            limit=seconds(limit),
+            expected=epoch(expected),
+            reason=reason,
+        )
+
+
+def read_plan(row, secret):
+    # The second line is a signed scheduler record, not the user's script.
+    # Never parse the sealed job command or export any paths/arguments.
+    j = row['id']
+    path = SPOOL / ('hash.' + j[-1]) / ('job.' + j) / 'script'
+    try:
+        with path.open('rb') as f:
+            if f.readline(128) != b'#!/usr/bin/env bash\n':
+                return None
+            line = f.readline(2049)
+        item = plan.decode(line, row['tag'], secret)
+        if not item or not set(row['nodes']) <= item['widths'].keys():
+            return None
+        if any((0 if item['whole'] else item['widths'][n]) != row['width'] for n in row['nodes']):
+            return None
+        if row['reason'].startswith(
+            ('JobHeld', 'Dependency', 'BeginTime', 'Reservation', 'ReqNodeNotAvail, Reserved')
+        ):
+            return None
+        return item
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def pressure(queue, unit, now):
+    result = {}
+    for job in sorted(queue, key=lambda x: (-x['priority'], x['start'], int(x['id']))):
+        if not job['priority'] or job['reason'] not in (
+            'Resources',
+            'Priority',
+            'None',
+            'Nodes_required_for_job_are_DOWN,_DRAINED_or_reserved_for_jobs_in_higher_priority_partitions',
+        ):
+            continue
+        for n in job['nodes']:
+            total = plan.HARDWARE[n][0] // unit
+            demand = job['width'] or total
+            if total / 2 < demand <= total and n not in result:
+                result[n] = dict(
+                    width=demand, priority=job['priority'], id=job['id'], expected=job['expected']
+                )
+    return result
+
+
+def publish_pressure(rows, unit, now):
+    for n in plan.PART:
+        r = rows.get(n, {})
+        text = 'v1 %d %d %d %d %d %d\n' % (
+            now,
+            unit,
+            int(r.get('id', 0)),
+            r.get('width', 0),
+            r.get('priority', 0),
+            r.get('expected', 0),
+        )
+        path = ROOT / ('queue.' + n)
+        import tempfile
+
+        with tempfile.NamedTemporaryFile(dir=ROOT, mode='w', delete=False) as f:
+            f.write(text)
+            os.fchmod(f.fileno(), 0o644)
+        os.replace(f.name, path)
+    obs.write(plan.HOME / 'pressure.json', dict(ts=now, nodes=rows))
+
+
+def next_spec(job, item, now, press, disabled, estimates, fit=plan.read_fit):
+    if item is None or job['priority'] == 0 or now < job['start']:
+        return
+    elapsed = now - job['start']
+    if item['prefer'] and elapsed < item['wait']:
+        return
+    # Do not churn partition classes in response to small telemetry changes.
+    nodes, width = plan.select(
+        item,
+        now,
+        elapsed,
+        current=job['width'],
+        disabled=disabled,
+        pressure=press,
+        estimates=estimates,
+        fit=fit,
+    )
+    if set(nodes) == set(job['nodes']) and (item['whole'] or width == job['width']):
+        return
+    # Changing a partition is itself PENDING-only. Change GRES in the
+    # same RPC only if the target really needs a different allocation.
+    spec = ['Partition=' + ','.join(plan.PART[n] for n in nodes)]
+    if not item['whole'] and width != job['width']:
+        spec.append(f'Gres=shard:{width}')
+    return spec
+
+
+def query(j=None):
+    args = [
+        BIN / 'squeue',
+        '-h',
+        '--noconvert',
+        '-t',
+        'PD',
+        '-o',
+        '%i|%U|%t|%a|%V|%P|%b|%Q|%l|%S|%r|%k',
+    ]
+    if j:
+        args += ['-j', j]
+    return list(pending(subprocess.check_output(args, text=True, timeout=3, stderr=subprocess.DEVNULL)))
+
+
+def amend(job, spec, secret, submitted_plan, retries=2):
+    fresh = query(job['id'])
+    if len(fresh) != 1 or any(
+        fresh[0][k] != job[k] for k in ('id', 'start', 'owner', 'tag', 'width', 'nodes')
+    ):
+        return 'changed'
+    if fresh[0]['priority'] == 0 or read_plan(fresh[0], secret) != submitted_plan:
+        return 'changed'
+    # A partition/GRES update never changes a running allocation.
+    proc = subprocess.run(
+        [BIN / 'scontrol', 'update', 'JobId=' + job['id'], *spec], timeout=3, capture_output=True
+    )
+    if proc.returncode == 0:
+        return 'updated'
+    if retries and b'Resource temporarily unavailable' in proc.stderr:
+        time.sleep(0.3)
+        return amend(job, spec, secret, submitted_plan, retries - 1)
+    return 'not-updated'
+
+
+def tick(now, unit, *, snapshot=None):
+    jobs = query() if snapshot is None else list(pending(snapshot))
+    press = pressure(jobs, unit, now)
+    # Do not pack onto a card hosting an incumbent from before rollout.
+    # Keep its entire node on the old empty-first policy until it finishes.
+    if press:
+        protected = obs.read(Path('/etc/slurm/lab-scheduling-incumbents.json'))
+        if protected:
+            active = subprocess.check_output(
+                [BIN / 'squeue', '-a', '-h', '-o', '%i|%S|%N'], timeout=3, text=True
+            )
+            for line in active.splitlines():
+                j, stamp, site = line.split('|', 2)
+                if protected.get(j) == stamp:
+                    press.pop(site, None)
+    publish_pressure(press, unit, now)
+    if not jobs:
+        return
+    host = ENDPOINTS.get(socket.gethostname().split('.')[0])
+    if not host or not lab_drain._leader(host):
+        return
+    if Path('/etc/slurm/uid-window.json').exists() or Path('/run/lab-upgrade-freeze').exists():
+        return
+    disabled = {
+        n
+        for n, (flags, _) in lab_drain.read_nodes().items()
+        if flags & {'DOWN', 'DRAIN', 'FAIL', 'NO_RESPOND', 'REBOOT_ISSUED', 'REBOOT_REQUESTED'}
+    }
+    secret = KEY.read_bytes().strip()
+    end = time.monotonic() + 4
+    decisions = []
+    edits = 0
+    last = obs.read(plan.HOME / 'decisions.json').get('last', {})
+    last = {k: t for k, t in last.items() if now - t < 90}
+    estimates = plan.read_json(plan.HOME / 'duration.json')
+    for job in sorted(jobs, key=lambda r: (-r['priority'], r['start'])):
+        if edits >= MAX_EDITS or time.monotonic() > end:
+            break
+        item = read_plan(job, secret)
+        if not item or item['unit'] != unit:
+            continue
+        j = job['id']
+        spec = next_spec(job, item, now, press, disabled, plan.advice(item, now, estimates))
+        if not spec or j in last:
+            continue
+        # During failover a new controller may not have accepted its
+        # first submission yet. Always serialize with the handoff.
+        slot = lab_drain.RUN / 'submit.lock'
+        if not slot.exists():
+            # Pre-existing lock from the root coordinator is also suitable
+            # after a reboot before any new submission has reached this host.
+            slot = lab_drain.RUN / 'operation.lock'
+        if not slot.exists():
+            continue
+        with slot.open('rb') as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if not lab_drain._leader(host):
+                break
+            result = amend(job, spec, secret, item)
+        edits += 1
+        if result == 'updated':
+            last[j] = now
+        decisions.append(dict(job=j, result=result, spec=spec))
+        print('lab-plan', j, result, *spec, flush=True)
+    obs.write(plan.HOME / 'decisions.json', dict(ts=now, last=last, changes=decisions))

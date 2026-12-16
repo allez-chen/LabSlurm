@@ -1,0 +1,8 @@
+[Unit]
+Description=Refresh Slurm GPU allocation and occupancy snapshot
+[Timer]
+OnBootSec=8s
+OnUnitActiveSec=5s
+AccuracySec=500ms
+[Install]
+WantedBy=timers.target

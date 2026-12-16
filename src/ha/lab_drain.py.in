@@ -1,0 +1,242 @@
+"""Submission origin checks shared by lab-submit and both broker routes.
+
+This policy does not choose execution nodes. The controller uses the origin
+from the privileged local wrapper or the authenticated forwarding envelope.
+"""
+
+import contextlib
+import fcntl
+import hashlib
+import hmac
+import os
+from pathlib import Path
+import pwd
+import re
+import stat
+import subprocess
+import sys
+
+SCONTROL = "/opt/lab-slurm/25.11.9/bin/scontrol"
+NODES = frozenset(@@NODE_NAMES@@)
+RUN = Path("/run/lab-controller-handoff")
+AWAY = Path("/etc/slurm/lab-controller-away.json")
+RECEIVING = Path("/etc/slurm/lab-controller-receiving.json")
+PROMOTION = Path("/var/lib/slurm/ha_backup_was_active")
+VIP = "@@VIP@@"
+RETRY_RC = 75
+_REASON = re.compile(
+    r"^(?:lab[ _-]reboot|reboot[ _-](?:maintenance|requested|drain|pending)|"
+    r"(?:waiting(?:[ _-]for)?|pending)[ _-]reboot|reboot|重启排空|等待重启|重启维护)"
+    r"(?:\s*[:：].*)?$",
+    re.I,
+)
+
+
+class SubmissionDenied(RuntimeError):
+    """Definitive refusal. Neither send to another controller nor submit."""
+
+
+class NotController(RuntimeError):
+    """Only used before sbatch, when this receiver is not the active one."""
+
+
+def _flags(raw):
+    values = re.split(r"[+,\s]+", raw) if isinstance(raw, str) else raw
+    return {part.upper() for part in values if part}
+
+
+def _reason(text):
+    # scontrol appends [operator@time] to a supplied reason.
+    return re.sub(r"\s*\[[^\[\]]+@[^\[\]]+\]\s*$", "", text).strip()
+
+
+def is_reboot(flags, reason):
+    flags = _flags(flags)
+    if flags.intersection(("REBOOT_REQUESTED", "REBOOT_ISSUED")):
+        return True
+    return bool("DRAIN" in flags and _REASON.fullmatch(_reason(reason or "")))
+
+
+def _run(*args, timeout=3):
+    return subprocess.run(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL,
+        encoding="utf-8",
+        check=False,
+        timeout=timeout,
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"},
+    )
+
+
+def read_nodes():
+    """Read one live, unfiltered Slurm snapshot, without trusting user variables."""
+    result = _run(SCONTROL, "show", "nodes", "-o", timeout=5)
+    if result.returncode:
+        raise RuntimeError("scontrol show nodes failed")
+    rows = {}
+    for line in result.stdout.splitlines():
+        fields, _, reason = line.partition(" Reason=")
+        name = re.search(r"(?:^|\s)NodeName=([^\s]+)", fields)
+        if not name or name[1] not in NODES:
+            continue
+        state = re.search(r"(?:^|\s)State=(\S+)", fields)
+        if not state or name[1] in rows:
+            raise RuntimeError("ambiguous node state")
+        # Reason is normally last. Ignore additional machine fields on builds
+        # which append them, while retaining multiword human reasons.
+        reason = re.split(r"\s+[A-Za-z][A-Za-z0-9_]*=", reason, maxsplit=1)[0]
+        rows[name[1]] = (_flags(state[1]), _reason(reason))
+    if not rows:
+        raise RuntimeError("empty Slurm node snapshot")
+    return rows
+
+
+def require_submit(origin):
+    if origin not in NODES:
+        raise SubmissionDenied("无法确认提交服务器，未提交作业。")
+    try:
+        flags, reason = read_nodes()[origin]
+    except (OSError, RuntimeError, KeyError, UnicodeError, subprocess.SubprocessError) as exc:
+        raise SubmissionDenied(
+            f"暂时无法核实 {origin} 的重启排空状态，未提交作业，请稍后重试。"
+        ) from exc
+    if is_reboot(flags, reason):
+        raise SubmissionDenied(
+            f"{origin} 正在重启排空，禁止从本机提交新任务。请登录其他未排空的服务器，"
+            "确认工作目录和数据可用后再运行 lab-submit。仅更换执行节点无效。"
+        )
+
+
+@contextlib.contextmanager
+def _shared_lock():
+    """Serialize submission with controller handoff, not with other users."""
+    if os.geteuid() != 0:
+        raise PermissionError("controller broker must run as root")
+    RUN.mkdir(mode=0o700, exist_ok=True)
+    directory = os.open(RUN, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        st = os.fstat(directory)
+        if (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (0, 0, 0o700):
+            raise PermissionError("unsafe controller lock directory")
+        fd = os.open(
+            "submit.lock",
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=directory,
+        )
+    finally:
+        os.close(directory)
+    try:
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_nlink != 1
+            or (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) != (0, 0, 0o600)
+        ):
+            raise PermissionError("unsafe controller submission lock")
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _marked(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    # Any entry, including malformed or replaced state, prevents acceptance.
+    return True
+
+
+def _promoted():
+    descriptor = os.open(PROMOTION, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        st = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_uid not in (0, pwd.getpwnam("slurm").pw_uid)
+            or st.st_mode & 0o022
+        ):
+            return False
+        return bool(re.fullmatch(rb"[0-9a-f]{48}\n?", os.read(descriptor, 100)))
+    finally:
+        os.close(descriptor)
+
+
+def _leader(node):
+    if node not in ("@@HEAD@@", "@@STANDBY@@"):
+        return False
+    if any(_marked(path) for path in (RUN / "freeze", AWAY, RECEIVING)):
+        return False
+    if _run("/usr/bin/systemctl", "is-active", "--quiet", "slurmctld").returncode:
+        return False
+    addresses = _run("/usr/sbin/ip", "-o", "-4", "addr", "show")
+    if addresses.returncode or " " + VIP + "/" not in addresses.stdout:
+        return False
+    import lab_controller_health as health
+
+    primary = node == "@@HEAD@@"
+    try:
+        promoted = not primary and _promoted()
+    except (OSError, KeyError, ValueError):
+        return False
+    return health.serving(primary, promoted)
+
+
+@contextlib.contextmanager
+def admission(controller, origin):
+    # Never turn an error DURING submission into permission to try the peer.
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(_shared_lock())
+            if not _leader(controller):
+                raise NotController
+        except (OSError, KeyError, UnicodeError, subprocess.SubprocessError) as exc:
+            raise NotController from exc
+        require_submit(origin)
+        yield
+
+
+def retry_receipt(key, body):
+    """A terminal refusal signed for the exact envelope, never a transport failure."""
+    digest = hmac.new(key, b"lab/broker/not-submitted/v1\0" + body, hashlib.sha256).hexdigest()
+    return "LAB_NO_SUBMISSION:" + digest + "\n"
+
+
+def result(data, key, body):
+    if (
+        data.get("rc") == RETRY_RC
+        and data.get("ok") is False
+        and data.get("stdout") == ""
+        and data.get("stderr") == retry_receipt(key, body)
+    ):
+        raise NotController
+    if data.get("stdout"):
+        sys.stdout.write(data["stdout"])
+    if data.get("stderr"):
+        sys.stderr.write(data["stderr"])
+    return int(data.get("rc", 1))
+
+
+def dispatch(endpoints, probe, forward, request, local=None):
+    """Try each endpoint once. A lost response never justifies sending again."""
+    origin = request[0]
+    for name, ip, port, url in endpoints:
+        try:
+            if name == origin and local is not None:
+                return local(*request)
+            if not probe(ip, port, timeout=1.5):
+                continue  # No request has been sent.
+            return forward(url, *request)
+        except NotController:
+            continue  # Only a pre-submission decision can produce this exception.
+        except Exception:
+            sys.stderr.write(
+                "未能确认控制器的处理结果，未自动重试。请先在作业队列核对，避免重复操作。\n"
+            )
+            return 1
+    sys.stderr.write("当前没有可接单的主控制器，未提交新作业，请稍后重试。\n")
+    return 1

@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+import hashlib, hmac, json, os, pwd, re, socket, sys, time, urllib.request
+from pathlib import Path
+
+sys.path.insert(0, '/usr/libexec')
+import lab_route as route
+
+sys.path.insert(0, "/opt/lab-slurm/bin")
+
+SLURM_BIN = "/opt/lab-slurm/25.11.9/bin"
+BINDINGS_PATH = Path("/etc/slurm/user_bindings.json")
+KEY_PATH = Path("/etc/slurm/dispatch_hmac.key")
+CONTROLLER_ENDPOINTS = [
+    (
+        "@@HEAD@@",
+        "@@HEAD_IP@@",
+        8765,
+        "http://@@HEAD_IP@@:8765/api/internal/broker",
+    ),
+    (
+        "@@STANDBY@@",
+        "@@STANDBY_IP@@",
+        8766,
+        "http://@@STANDBY_IP@@:8766/api/internal/broker",
+    ),
+]
+HOST_TO_NODE = @@HOST_ALIASES@@
+
+
+def local_node_name():
+    h = socket.gethostname().split(".")[0]
+    return HOST_TO_NODE.get(h, h)
+
+
+def _tcp_alive(ip, port, timeout=1.5):
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def forward_to_url(url, origin_node, caller_user, caller_uid, argv, stdin_text):
+    import lab_drain
+
+    body_obj = {
+        "nonce": os.urandom(16).hex(),
+        "origin_node": origin_node,
+        "caller_user": caller_user,
+        "caller_uid": caller_uid,
+        "argv": argv,
+        "stdin": stdin_text,
+    }
+    if argv == ['--storage-acl'] or (stdin_text and '"environment"' in stdin_text):
+        body_obj["stdin"] = route.seal(KEY_PATH.read_bytes().strip(), b"lab/input/v2", stdin_text)
+        body_obj["encrypted"] = True
+    raw_body = json.dumps(body_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ts = str(int(time.time()))
+    key = KEY_PATH.read_text(encoding="utf-8").strip().encode("utf-8")
+    sig = hmac.new(key, (ts + "\n").encode("utf-8") + raw_body, hashlib.sha256).hexdigest()
+
+    req = urllib.request.Request(
+        url,
+        data=raw_body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Lab-Ts": ts,
+            "X-Lab-Sig": sig,
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    return lab_drain.result(data, key, raw_body)
+
+
+def stamp_acl(raw):
+    """Only the root broker derives job provenance. Never trust an env var or a submitted job number."""
+    data = json.loads(raw)
+    data.pop('_launch', None)
+    try:
+        cg = Path('/proc/self/cgroup').read_text()
+        ids = set(re.findall(r'/job_([1-9][0-9]{0,8})/step_batch(?:/|$)', cg, re.M))
+        if len(ids) == 1 and 'slurm' in cg:
+            pid = os.getppid()
+            # broker <- storage client <- unprivileged ACL child <- MPS launcher
+            for depth in range(3):
+                proc = Path('/proc') / str(pid)
+                if (proc / 'cgroup').read_text() != cg:
+                    break
+                if depth and os.path.samefile(proc / 'exe', '/usr/libexec/lab-mps-suid'):
+                    data['_launch'] = next(iter(ids))
+                    break
+                pid = int((proc / 'stat').read_text().rsplit(')', 1)[1].split()[1])
+    except (ValueError, OSError, IndexError):
+        pass
+    return json.dumps(data, separators=(',', ':'))
+
+
+def main():
+    import lab_drain
+
+    if sys.argv[1:2] == ['--from-internal']:
+        sys.exit("controller hosts only")
+    caller_uid = int(os.environ.get("LAB_BROKER_CALLER_UID", "-1"))
+    if not (1000 <= caller_uid < 60000):
+        sys.stderr.write("lab-submit-broker: invalid caller UID\n")
+        sys.exit(1)
+    caller_user = pwd.getpwuid(caller_uid).pw_name
+    origin_node = local_node_name()
+    argv = sys.argv[1:]
+    stdin_text = "" if (len(argv) == 2 and argv[0] == "--cancel") else sys.stdin.read()
+    if argv == ['--storage-acl']:
+        try:
+            stdin_text = stamp_acl(stdin_text)
+        except (ValueError, TypeError, AttributeError):
+            sys.exit('Invalid storage request')
+
+    request = (origin_node, caller_user, caller_uid, argv, stdin_text)
+    sys.exit(lab_drain.dispatch(CONTROLLER_ENDPOINTS, _tcp_alive, forward_to_url, request))
+
+
+if __name__ == "__main__":
+    main()

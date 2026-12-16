@@ -1,0 +1,182 @@
+#!/usr/bin/python3 -I
+"""Per-host access views. The original UID/GID and file trees are unchanged."""
+import fcntl, grp, json, os, pwd, re, stat, subprocess
+from pathlib import Path
+
+ROOT = Path('/run/lab-share-guard')
+HOST = @@HOST_ALIASES@@[os.uname().nodename]
+LOCAL = @@LOCAL_POOLS@@
+POOLS = ['p_5090', 'p_pro6000', 'p_ada']
+
+
+def targets(pool):
+    paths = []
+    if HOST in LOCAL and LOCAL[HOST][0] == pool:
+        paths.append(Path(LOCAL[HOST][1]))
+    if pool == 'p_5090':
+        paths.append(Path('/shared'))
+    paths.append(Path('/shared_pools') / pool)
+    return [p / 'users' for p in paths]
+
+
+def mounts():
+    return {l.split()[4] for l in Path('/proc/self/mountinfo').read_text().splitlines()}
+
+
+def mount(*args):
+    subprocess.run(['/bin/mount', '-i', *map(str, args)], check=True, timeout=10)
+
+
+def secure(p, mode=0o700):
+    p.mkdir(mode=mode, exist_ok=True)
+    st = p.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        raise RuntimeError(f'unsafe view path {p}')
+    if stat.S_IMODE(st.st_mode) != mode:
+        p.chmod(mode)
+
+
+def identity(entry):
+    if not entry:
+        return None
+    try:
+        u = pwd.getpwnam(entry['user'])
+    except KeyError:
+        return None
+    if u.pw_uid != int(entry['uid']) or u.pw_uid < 1000 or u.pw_gid < 1000:
+        return None
+    # Primary group is retained by the MPS launcher. Never admit a shared group.
+    if any(p.pw_gid == u.pw_gid and p.pw_uid != u.pw_uid for p in passwd):
+        return None
+    if any(m != u.pw_name for m in group_members.get(u.pw_gid, ())):
+        return None
+    return u
+
+
+def gates(pool, users):
+    paths = targets(pool)
+    base = ROOT / pool
+    secure(base)
+    raw = base / 'raw'
+    view = base / 'view'
+    m = mounts()
+    if str(raw) not in m:
+        secure(raw)
+        # Never bind an empty system-disk mountpoint when a storage server is absent.
+        path = paths[0]
+        if not path.is_dir() or path.is_symlink():
+            raise RuntimeError(str(path) + ' unavailable')
+        if HOST in LOCAL and LOCAL[HOST][0] == pool:
+            if path.stat().st_dev == Path('/').stat().st_dev:
+                raise RuntimeError('missing data mount')
+        elif str(path.parent) not in mounts() or not any(
+            l.split()[4] == str(path.parent) and ' - nfs' in l
+            for l in Path('/proc/self/mountinfo').read_text().splitlines()
+        ):
+            raise RuntimeError('missing NFS mount ' + str(path.parent))
+        mount('--bind', path, raw)
+        mount('--make-private', raw)
+    if str(view) not in m:
+        secure(view, 0o711)
+        mount('--bind', view, view)
+        mount('--make-private', view)
+        mount('--make-shared', view)
+    gate = view / '.access'
+    secure(gate, 0o711)
+    if pool == 'p_5090':
+        users = dict(users)
+        for alias, owner in @@POOL_ALIASES@@.items():
+            if owner in users and alias not in users:
+                users[alias] = users[owner]
+    # Revoke traversal on any removed binding before publishing new grants.
+    for p in gate.iterdir():
+        if p.name not in users:
+            p.chmod(0o700)
+    m = mounts()
+    for name, entries in users.items():
+        if not re.fullmatch('[A-Za-z0-9_][A-Za-z0-9_.-]*', name):
+            raise ValueError('bad binding name')
+        u = identity(entries.get(HOST))
+        src = raw / name
+        home = gate / name
+        home.mkdir(exist_ok=True, mode=0o700)
+        h = home.lstat()
+        if not stat.S_ISDIR(h.st_mode) or h.st_uid or h.st_mode & 0o022:
+            raise RuntimeError(str(home))
+        wanted = u.pw_gid if u else 0
+        if h.st_gid != wanted:
+            home.chmod(0o700)
+            os.chown(home, 0, wanted)
+        if u is None:
+            home.chmod(0o700)
+        try:
+            st = src.lstat()
+        except FileNotFoundError:
+            home.chmod(0o700)
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            home.chmod(0o700)
+            raise RuntimeError(f'invalid storage root {src}')
+        target = home / 'files'
+        if str(target) not in m:
+            secure(target)
+            mount('--bind', src, target)
+        if not target.samefile(src):
+            home.chmod(0o700)
+            raise RuntimeError('storage inode changed ' + str(src))
+        link = view / name
+        rel = '.access/' + name + '/files'
+        if not link.is_symlink():
+            link.symlink_to(rel)
+        if os.readlink(link) != rel:
+            raise RuntimeError('bad view link')
+        wanted_mode = 0o710 if u else 0o700
+        if stat.S_IMODE(home.stat().st_mode) != wanted_mode:
+            home.chmod(wanted_mode)
+    for path in paths:
+        if not path.is_dir():
+            raise RuntimeError(str(path))
+        if path.samefile(view):
+            continue
+        if not path.samefile(raw):
+            raise RuntimeError(f'unexpected storage mount {path}')
+        mount('--rbind', view, path)
+        if not path.samefile(view):
+            raise RuntimeError('view not published')
+    for name in users:
+        if not (view / name).is_symlink():
+            continue
+        for path in paths:
+            if not (path / name).samefile(raw / name):
+                (gate / name).chmod(0o700)
+                raise RuntimeError(f'incomplete view {path/name}')
+
+
+def main():
+    global passwd, group_members
+    os.umask(0o077)
+    secure(ROOT)
+    lock = (ROOT / 'lock').open('a')
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    passwd = pwd.getpwall()
+    group_members = {g.gr_gid: g.gr_mem for g in grp.getgrall()}
+    users = json.loads(Path('/etc/slurm/user_bindings.json').read_text())['users']
+    if not users:
+        raise ValueError('no user bindings')
+    # Only accounts explicitly provisioned on this host are eligible without a binding.
+    for f in Path("/var/lib/lab-share-local").glob("*.uid"):
+        name = f.stem
+        if name not in users and f.stat().st_uid == 0 and not f.stat().st_mode & 0o022:
+            users[name] = {HOST: dict(user=name, uid=int(f.read_text()))}
+    errors = []
+    for pool in POOLS:
+        try:
+            gates(pool, users)
+        except Exception as ex:
+            errors.append((pool, str(ex)))
+    if errors:
+        raise RuntimeError(errors)
+
+
+if __name__ == '__main__':
+    main()

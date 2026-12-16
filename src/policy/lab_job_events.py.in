@@ -1,0 +1,675 @@
+"""Minimal job status evidence. Never read a user's stdout, files or command line."""
+
+from lab_failure import LABELS
+from lab_failure_history import HISTORY
+import datetime as dt
+import html
+import json
+import re
+import sqlite3
+import threading
+import time
+import lab_retry_view
+from contextlib import closing
+from pathlib import Path
+
+NODES = @@NODE_NAMES@@
+ROOT = Path('/var/lib/lab-failure-credit')
+CONFIRMED = Path('/etc/slurm/lab-failure-credit.confirmed')
+TZ = dt.timezone(dt.timedelta(hours=8))
+RETRY_WINDOW = 600
+DELAY = RETRY_WINDOW
+FAIL = {
+    'FAILED',
+    'NODE_FAIL',
+    'BOOT_FAIL',
+    'OUT_OF_MEMORY',
+    'TIMEOUT',
+    'PREEMPTED',
+    'DEADLINE',
+    'REVOKED',
+    'SPECIAL_EXIT',
+}
+ACTIVE = {
+    'RUNNING',
+    'PENDING',
+    'CONFIGURING',
+    'COMPLETING',
+    'SUSPENDED',
+    'STOPPED',
+    'REQUEUED',
+    'RESIZING',
+}
+CSS = """
+.lab-ended tr.lab-bad td:first-child{box-shadow:inset 3px 0 var(--err-dot,var(--err-fg))}
+.lab-ended tr.lab-bad td{background:var(--err-bg)}
+.lab-ended .lab-detail,.lab-history .lab-detail{white-space:normal;min-width:170px;max-width:360px;line-height:1.5}
+.lab-finder{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.lab-finder .uinput{width:158px;max-width:100%}
+.lab-hint{padding:10px 16px;font-size:13px;color:var(--text-secondary);line-height:1.65}
+.lab-timing{white-space:nowrap;display:block}
+.lab-history,.lab-ended{scroll-margin-top:90px}
+@media(max-width:760px){.lab-finder{width:100%}.lab-finder .uinput{flex:1;min-width:92px}.lab-ended .lab-detail,.lab-history .lab-detail{min-width:0;max-width:none}.lab-history .panel-head,.lab-ended .panel-head{flex-wrap:wrap}}
+"""
+CSS += """
+@media(max-width:760px){
+  .lab-ended .mobile-list tr{grid-template-columns:repeat(6,minmax(0,1fr));gap:7px 6px}
+  .lab-ended .mobile-list tr.lab-bad{box-shadow:inset 3px 0 var(--err-fg);background:var(--err-bg)}
+  .lab-ended .mobile-list table.data-table tbody tr.lab-bad td{box-shadow:none;background:transparent}
+  .lab-ended .mobile-list td:nth-child(-n+3){grid-column:span 2;font-weight:600}
+  .lab-ended .mobile-list td:nth-child(-n+3):before{display:none}
+  .lab-ended .mobile-list td:nth-child(3){text-align:right}
+  .lab-ended .mobile-list td:nth-child(4),.lab-ended .mobile-list td[colspan]{grid-column:1/-1}
+  .lab-ended .mobile-list td:nth-child(4):before{display:none}
+  .lab-ended .mobile-list td:nth-child(5),.lab-ended .mobile-list td:nth-child(6),.lab-ended .mobile-list td:nth-child(8){grid-column:span 2}
+  .lab-ended .mobile-list td:nth-child(7){grid-column:1/-1;order:9}
+  .lab-ended .mobile-list td:nth-child(7):before{display:inline;margin-right:8px}
+  [data-lab-scroll=queue] .lab-timing{display:inline}
+}
+"""
+
+
+def epoch(s):
+    try:
+        x = dt.datetime.fromisoformat(s)
+        return int((x if x.tzinfo else x.replace(tzinfo=TZ)).timestamp())
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def stamp(t, full=False):
+    if not t:
+        return '—'
+    return dt.datetime.fromtimestamp(t, TZ).strftime('%m-%d %H:%M:%S' if full else '%H:%M:%S')
+
+
+def duration(sec):
+    if sec is None or sec < 0:
+        return '—'
+    h, rest = divmod(int(sec), 3600)
+    return f'{h:02d}:{rest//60:02d}:{rest%60:02d}'
+
+
+def confirmed():
+    try:
+        proof = set(CONFIRMED.read_text().splitlines())
+    except OSError:
+        proof = set()
+    for j, events in read_events().items():
+        for source, at, kind in events:
+            if source not in ('@@HEAD@@', '@@STANDBY@@'):
+                continue
+            m = re.fullmatch('aclproof:([a-z0-9]+):(acl_service|acl_mount|acl_timeout|acl_stale)', kind)
+            if m and m[1] in NODES:
+                proof.add(('acl', str(j), m[1], at, m[2]))
+    return proof
+
+
+def acl_fault(x, attested):
+    if (
+        x.get('st') != 'FAILED'
+        or x.get('uid') != '@@DISPATCH_UID@@'
+        or x.get('exit') != '1:0'
+        or not x.get('start')
+        or not x.get('end')
+    ):
+        return
+    for t in range(max(x['start'], x['end'] - 8), x['end'] + 2):
+        for code in ('acl_service', 'acl_mount', 'acl_timeout', 'acl_stale'):
+            if ('acl', str(x['j']), x['node'], t, code) in attested:
+                return code
+
+
+def machine(x, attested):
+    if not x['end']:
+        return False
+    if x['st'] in ('NODE_FAIL', 'BOOT_FAIL'):
+        return True
+    if x['st'] != 'FAILED' or x['node'] not in NODES:
+        return False
+    return (
+        bool(acl_fault(x, attested))
+        or x['failed'] == x['node']
+        or x['reason'] in ('NodeDown', 'NodeFailure', 'NodeFail', 'BootFail')
+        or f"{x['j']}|{x['node']}|{x['end']}" in attested
+    )
+
+
+def evidence():
+    """Export only time, job number and action class over the private node channel."""
+    db = '/var/lib/lab-job-audit/events.sqlite'
+    result = []
+    with closing(sqlite3.connect('file:' + db + '?mode=ro', uri=True, timeout=0.15)) as conn:
+        for t, j, raw in conn.execute(
+            """SELECT ts,job,body FROM event WHERE ts>? AND job IS NOT NULL
+             AND (body LIKE '%"cancel"%' OR body LIKE '%"launch_class"%') ORDER BY ts DESC LIMIT 2500""",
+            (time.time() - 8 * 86400,),
+        ):
+            if not re.fullmatch('[0-9]{1,10}', str(j)):
+                continue
+            e = json.loads(raw)
+            if (
+                e.get('layer') == 'broker'
+                and e.get('operation') == 'cancel'
+                and e.get('result') == 'ok'
+                and e.get('rc') == 0
+            ):
+                source = e.get('source')
+                sub = epoch(e.get('submitted'))
+                actor = e.get('local_user', '')
+                if source in NODES and sub and re.fullmatch('[a-zA-Z0-9_.-]{1,64}', actor):
+                    result.append([j, int(t), f'broker:{source}:{actor}:{sub}'])
+            if (
+                e.get('layer') == 'cli'
+                and e.get('operation') == 'cancel'
+                and e.get('result') == 'ok'
+                and e.get('rc') == 0
+                and e.get('tool') in ('lab-cancel', 'scancel')
+            ):
+                if e.get('system_unit') == 'lab-elastic.service' and e['uid'] == 0:
+                    result.append([j, int(t), 'elastic'])
+                elif 1000 <= e.get('uid', 0) < 60000:
+                    # Resolve the actor from journald's OS UID, never the free-form syslog actor.
+                    import pwd
+
+                    try:
+                        actor = pwd.getpwuid(e['uid']).pw_name
+                    except KeyError:
+                        actor = ''
+                    if actor == e.get('local_user') and re.fullmatch('[a-zA-Z0-9_.-]{1,64}', actor):
+                        result.append([j, int(t), f"cli:{e['tool']}:{actor}:{e['uid']}"])
+                result.append([j, int(t), e['tool']])
+            if e.get('layer') == 'step' and e.get('launch_class') in ('env', 'access', 'oom'):
+                result.append([j, int(t), e['launch_class']])
+    try:
+        result.extend(lab_retry_view.collect())
+    except (OSError, ValueError, TypeError):
+        pass
+    return result
+
+
+def read_events():
+    out = {}
+    for node in NODES:
+        try:
+            meta = json.loads((Path('/run/lab-private-ram') / (node + '.json')).read_text())
+            for j, start, at in meta['items'].get('_policy_oom', []):
+                if str(j).isdigit() and type(start) == int and type(at) == int:
+                    out.setdefault(str(j), set()).add((node, at, 'host_oom:' + str(start)))
+            for j, t, kind in meta['items'].get('_job_events', []):
+                if (
+                    node in lab_retry_view.CONTROLLERS
+                    and type(t) == int
+                    and isinstance(kind, str)
+                    and (lab_retry_view.GRANT.fullmatch(kind) or lab_retry_view.EDGE.fullmatch(kind))
+                ):
+                    out.setdefault(str(j), set()).add((node, t, kind))
+                    continue
+                if (
+                    type(t) == int
+                    and isinstance(kind, str)
+                    and (
+                        kind in ('scancel', 'lab-cancel', 'env', 'access', 'oom', 'elastic')
+                        or (
+                            len(kind) <= 120
+                            and kind.startswith(
+                                (
+                                    'broker:',
+                                    'cli:',
+                                    'launch:',
+                                    'aclproof:',
+                                    'diag:',
+                                    'xid_pid:',
+                                    'xid_peer:',
+                                )
+                            )
+                        )
+                    )
+                ):
+                    out.setdefault(str(j), set()).add((node, t, kind))
+        except (OSError, KeyError, ValueError, TypeError, AttributeError):
+            pass
+    return out
+
+
+def read_ledger():
+    try:
+        return json.loads((ROOT / 'ledger.json').read_text())['events']
+    except (KeyError, ValueError, TypeError, OSError):
+        return {}
+
+
+def launch_detail(x, events):
+    from lab_launch_trace import STAGES, ERRORS
+
+    rows = []
+    for node, at, kind in events:
+        if (
+            node != x['node']
+            or not x.get('start')
+            or not x.get('end')
+            or not x['start'] <= at <= x['end'] + 2
+        ):
+            continue
+        m = re.fullmatch('launch:([a-z_]+):([a-z_]+)', kind)
+        if m and m[1] in STAGES and m[2] in ERRORS:
+            rows.append((at, m[1], m[2]))
+    if not rows:
+        return
+    at, stage, reason = max(rows)
+    if reason != 'ok' and abs(x['end'] - at) <= 5:
+        return STAGES[stage] + '失败', 'err', ERRORS[reason] + '（启动阶段记录）'
+    if x['elapsed'] <= 60:
+        return '快速失败', 'err', '最后记录的阶段为' + STAGES[stage] + '，具体原因未确认'
+
+
+def classification(x, events):
+    st = x['st']
+    code = x['exit']
+    if st == 'COMPLETED':
+        return '已完成', 'ok', '正常退出'
+    if st in ('FAILED', 'OUT_OF_MEMORY', 'CANCELLED') and any(
+        n == x['node'] and k == 'host_oom:' + str(x['start']) and x['start'] <= t <= x['end'] + 3
+        for n, t, k in events
+    ):
+        return '策略 OOM', 'err', '整机可用内存低于紧急水位，工作集超出申请量最多'
+    if st == 'CANCELLED':
+        # Caller identity is independent of delegated execution as root.
+        trusted = set()
+        cli = set()
+        legacy = set()
+        for node, t, k in events:
+            if node not in NODES or t < x['sub'] - 1 or abs(t - x['end']) > 15:
+                continue
+            if k in ('lab-cancel', 'scancel'):
+                legacy.add((node, k))
+            if k == 'elastic' and x['cancel'] == '0' and node == '@@HEAD@@':
+                trusted.add('系统自动终止 · 内存超额保护')
+            b = re.fullmatch(r'broker:([A-Za-z0-9_-]+):([A-Za-z0-9_.-]{1,64}):([0-9]+)', k)
+            if (
+                b
+                and node in NODES[:2]
+                and b[1] in NODES
+                and x['cancel'] == '0'
+                and int(b[3]) == x['sub']
+            ):
+                trusted.add(f'账号取消 · {b[2]} · {b[1]}（代理审计）')
+            c = re.fullmatch(r'cli:(lab-cancel|scancel):([A-Za-z0-9_.-]{1,64}):([0-9]+)', k)
+            if c and (
+                x['cancel'] == c[3]
+                or (x['cancel'] == '0' and c[1] == 'lab-cancel' and c[2].lower() == x['owner'].lower())
+            ):
+                cli.add(f'账号取消 · {c[2]} · {node}（命令审计匹配）')
+        if len(trusted) == 1:
+            why = next(iter(trusted))
+        elif trusted:
+            why = '取消来源未确认（审计记录冲突）'
+        elif len(cli) == 1 and len(legacy) == 1:
+            why = next(iter(cli))
+        elif len(legacy) == 1:
+            node, k = next(iter(legacy))
+            why = f'{node} · {k}（审计匹配）'
+        else:
+            why = '取消来源未确认'
+        return '已取消', 'warn', why
+    if x.get('acl_fault'):
+        label, detail = LABELS[x['acl_fault']]
+        return label, 'err', detail + '（存储服务已确认）'
+    if x['machine']:
+        return '机器故障', 'err', '节点启动失败' if st == 'BOOT_FAIL' else '已确认节点故障'
+    if st in ('TIMEOUT', 'DEADLINE'):
+        return '超时', 'err', '超过作业时限' if st == 'TIMEOUT' else '超过截止时间'
+    if st in ('PREEMPTED', 'REVOKED'):
+        return '已抢占' if st == 'PREEMPTED' else '已撤销', 'err', '由调度系统终止'
+    signals = {
+        k
+        for node, t, k in events
+        if node == x['node']
+        and k in ('env', 'access', 'oom')
+        and (x['start'] or x['sub']) - 2 <= t <= x['end'] + 5
+    }
+    if st == 'OUT_OF_MEMORY' or 'oom' in signals or x['reason'] in ('OutOfMemory', 'OOM'):
+        return '主机内存 OOM', 'err', 'Slurm 或 cgroup 记录主机内存不足'
+    if st == 'FAILED':
+        # Job ids can recur after a requeue. Only match this execution.
+        hints = set()
+        xids = set()
+        for n, t, k in events:
+            if n != x['node'] or not x['start'] or not x['start'] <= t <= x['end'] + 3:
+                continue
+            m = re.fullmatch(r'diag:([0-9]+):([a-z_]+)', k)
+            if m and int(m[1]) == x['start'] and m[2] in LABELS and abs(t - x['end']) <= 3:
+                hints.add(m[2])
+            z = re.fullmatch(r'xid_(pid|peer):([0-9]{1,4})', k)
+            if z:
+                xids.add((z[1], int(z[2])))
+        back = HISTORY.get((x['j'], x['node'], x['start'], x['end']))
+        if back == 'mps_output' and hints == {'access'}:
+            hints.clear()
+        if back == 'acl_busy' and hints <= {'mps_acl'}:
+            hints.clear()
+        if not hints and back:
+            hints.add(back)
+        if len(hints) == 1:
+            key = next(iter(hints))
+            label, msg = LABELS[key]
+            if xids and key in ('cuda_device', 'cuda_timeout', 'mps_service'):
+                mode, num = sorted(xids, key=lambda v: v[0] != 'pid')[0]
+                msg += f" · {'进程关联' if mode=='pid' else '同卡记录'} Xid {num}，因果待核实"
+            return label, 'err', msg + ('（历史回查）' if back else '（启动日志）')
+        if xids:
+            kind, num = sorted(xids, key=lambda v: v[0] != 'pid')[0]
+            if kind == 'pid':
+                return 'GPU Xid 关联', 'err', f'内核记录 Xid {num}，进程匹配，根因待核实'
+            return '同卡 GPU 异常', 'err', f'运行期间同卡 Xid {num}，是否波及本任务未确认'
+    if st == 'FAILED':
+        detail = launch_detail(x, events)
+        if detail and detail[0] != '快速失败':
+            return detail
+    if 'access' in signals or x['reason'] in ('PermissionDenied', 'AccessDenied'):
+        return '权限错误', 'err', '启动器无法访问所需路径'
+    if 'env' in signals or x['reason'] in (
+        'InvalidWorkDir',
+        'InvalidExecutable',
+        'BadConstraints',
+        'InvalidPath',
+    ):
+        return '环境错误', 'err', '工作目录或可执行文件不可用'
+    if code == '126:0':
+        return '启动失败', 'err', '可能缺少执行权限或文件格式不符'
+    if code == '127:0':
+        return '启动失败', 'err', '可能找不到命令、解释器或依赖'
+    if code.endswith(':9'):
+        return '异常终止', 'err', '收到 SIGKILL，未确认 OOM'
+    if st == 'FAILED' and detail:
+        return detail
+    if x['start'] and x['elapsed'] <= 60:
+        return '快速失败', 'err', '启动后 60 秒内退出，原因未确认'
+    return '程序异常', 'err', '非零退出或信号终止，具体原因未确认'
+
+
+def parse(raw, now, attested):
+    groups = {}
+    for line in raw.splitlines():
+        f = line.split('|', 15)
+        if len(f) != 16:
+            continue
+        (
+            j,
+            user,
+            uid,
+            acct,
+            state,
+            code,
+            sub,
+            start,
+            end,
+            elapsed,
+            node,
+            part,
+            reason,
+            failed,
+            restarts,
+            name,
+        ) = f
+        if (
+            not re.fullmatch('[1-9][0-9]{0,8}', j)
+            or not state
+            or not restarts.isdigit()
+            or not elapsed.isdigit()
+        ):
+            continue
+        if name.startswith('legacy-gpu-hold-') or not epoch(sub):
+            continue
+        st = state.split()[0]
+        end = epoch(end) if st not in ACTIVE else 0
+        start = 0 if st == 'PENDING' else epoch(start)
+        if start > now:
+            start = 0
+        cancel = re.fullmatch('CANCELLED by ([0-9]+)', state)
+        x = dict(
+            j=j,
+            acct=acct,
+            uid=uid,
+            owner=acct[2:] if user == '_labdispatch' and acct.startswith('u_') else user,
+            st=st,
+            exit=code,
+            sub=epoch(sub),
+            start=start,
+            end=end,
+            elapsed=int(elapsed),
+            node=node,
+            part=part,
+            reason=reason,
+            failed=failed,
+            cancel=cancel[1] if cancel else '',
+            restart=int(restarts),
+        )
+        x['acl_fault'] = acl_fault(x, attested)
+        x['machine'] = machine(x, attested)
+        groups.setdefault(j, {})[(x['sub'], x['restart'])] = x
+    rows = {}
+    for j, attempts in groups.items():
+        ordered = sorted(attempts.values(), key=lambda x: (x['sub'], x['restart']))
+        last = ordered[-1]
+        prior = 0
+        for x in ordered[:-1]:
+            if (
+                x['restart'] < last['restart']
+                and x['acct'] == last['acct']
+                and x['uid'] == last['uid']
+                and x['end']
+                and x['end'] <= last['sub']
+            ):
+                prior += max(0, (x['start'] or x['end']) - x['sub'])
+        rows[j] = dict(last, prior=prior)
+    return rows
+
+
+def wait(x, now):
+    stop = x['start'] or x['end'] or (now if x['st'] == 'PENDING' else 0)
+    if not stop or stop < x['sub']:
+        return None
+    return x['prior'] + stop - x['sub']
+
+
+def live_wait(j, x, now):
+    sub = epoch(j.get('submitted', ''))
+    start = epoch(j.get('started', ''))
+    if x and (not sub or x['sub'] == sub) and not x['end']:
+        return duration(wait(x, now))
+    if j['state'] == 'PD':
+        start = now
+    return duration(start - sub if start and sub else None)
+
+
+_lock = threading.Lock()
+_snapshot = None
+
+
+def snapshot(run, binary):
+    global _snapshot
+    now = int(time.time())
+    with _lock:
+        if _snapshot and 0 <= now - _snapshot['ts'] < 8:
+            return _snapshot
+        fields = 'JobIDRaw,User,UID,Account,State%80,ExitCode,Submit,Start,End,ElapsedRaw,NodeList,Partition,Reason,FailedNode,Restarts,JobName'
+        raw = run([binary + '/sacct', '-aXnDP', '-S', 'now-7days', '-o', fields], timeout=5)
+        if raw.startswith('ERR:'):
+            return dict(ts=now, rows={}, events={}, ledger={}, error=True)
+        _snapshot = dict(
+            ts=now,
+            rows=parse(raw, now, confirmed()),
+            events=read_events(),
+            ledger=read_ledger(),
+            error=False,
+        )
+        return _snapshot
+
+
+def gpu_retries(now, private=False):
+    result = {}
+    try:
+        lines = Path('/var/lib/slurm/ctld/lab_gpu_retry.v1').read_text().splitlines()
+    except (OSError, UnicodeError):
+        return result
+    for line in lines:
+        f = line.split()
+        if (
+            len(f) not in (10, 11, 12)
+            or f[2] not in NODES
+            or not all(f[k].isdigit() for k in (0, 1, 3, 4))
+        ):
+            continue
+        end = int(f[1])
+        idx = int(f[3])
+        units = int(f[4])
+        if len(f) >= 11 and not f[10].isdigit():
+            continue
+        deadline = int(f[10]) if len(f) >= 11 else 0
+        until = min(end + RETRY_WINDOW, deadline) if deadline else end + RETRY_WINDOW
+        if not (end <= now < until and idx < 32 and units <= 96):
+            continue
+        result[f[0]] = dict(
+            job=f[0], node=f[2], index=idx, shards=units, end=end, until=until, deadline=deadline
+        )
+        if private:
+            result[f[0]].update(machine=len(f) == 12 and f[11] == '1', account=f[6], owner=f[7])
+    return result
+
+
+def gpu_note(r, events=None):
+    amount = f"{r['shards']} 片" if r['shards'] else '整卡'
+    note = f"#{r['job']} · {amount}保留至 {stamp(r['until'])}"
+    if r.get("deadline"):
+        retries = lab_retry_view.count(
+            r['job'], r['end'], r['deadline'], read_events() if events is None else events
+        )
+        note += f" · 已重试 {retries} 次" if retries is not None else " · 重试次数待核实"
+        note += f" · 连续重试截止 {stamp(r['deadline'])}"
+    return note
+
+
+def credit_note(x, snap, now, private):
+    e = snap['ledger'].get(f"{x['j']}.{x['end']}")
+    if not e or e.get('account') != x['acct']:
+        return ''
+    due = x['end'] + DELAY
+    if e.get('action') in ('broker', 'started'):
+        return ('故障补偿已用于 #' + str(e['new'])) if private else '故障补偿已使用'
+    if e.get('action') == 'applied':
+        return '优先权已用于 #' + str(e['new']) if private else '优先权已使用'
+    if 'new' in e and e.get('action') != 'selected':
+        return '首次新提交已使用机会，未再提权'
+    if 'new' in e:
+        return '优先权核对中'
+    if now < due:
+        return '本人新作业可直接复用，资源不足优先排队'
+    return '优先权可用 · 下次新提交自动使用'
+
+
+def status(x, snap, now, private=False):
+    label, cls, detail = classification(x, snap['events'].get(x['j'], ()))
+    hold = gpu_retries(now).get(x['j']) if cls == 'err' and 0 <= now - x['end'] < RETRY_WINDOW else None
+    if hold and hold['node'] == x['node'] and abs(hold['end'] - x['end']) <= 2:
+        detail += ' · ' + gpu_note(hold, snap['events'])
+    elif cls == 'err' and not x['machine']:
+        retries = lab_retry_view.previous(x, snap['events'])
+        if retries:
+            detail += f' · 已重试 {retries} 次'
+    if x['machine']:
+        extra = credit_note(x, snap, now, private)
+        if extra:
+            detail += ' · ' + extra
+    if cls == 'err' and x['exit'] not in ('', '0:0', 'Unknown'):
+        detail += ' · 退出 ' + x['exit']
+    return (
+        f'<span class="chip {cls}"><span class="dot {cls}"></span>{label}</span>',
+        html.escape(detail),
+        cls,
+    )
+
+
+# Both the queue and the personal notification strip measure elapsed
+# seconds from the actual end, independent of midnight and the retry hold.
+RESULT_TTL = {'done': 5 * 60, 'cancel': 30 * 60, 'failed': 24 * 3600}
+
+
+def visible_result(x, events, now):
+    state = x['st']
+    if state not in FAIL | {'COMPLETED', 'CANCELLED'} or not x['end'] or x['end'] > now:
+        return None
+    if now - x['end'] >= max(RESULT_TTL.values()):
+        return None
+    if state == 'COMPLETED':
+        kind = 'done'
+    elif state == 'CANCELLED' and classification(x, events)[1] != 'err':
+        kind = 'cancel'
+    else:
+        kind = 'failed'
+    until = x['end'] + RESULT_TTL[kind]
+    return (kind, until) if now < until else None
+
+
+def recent(snap, active, labels, aliases, now, *, limit=None):
+    if snap['error']:
+        return '<div class="notice warn">暂时无法读取作业结束记录，稍后自动重试。</div>'
+    seen = {str(j['id']) for j in active}
+    rows = []
+    for x in sorted(snap['rows'].values(), key=lambda r: (r['end'], int(r['j'])), reverse=True):
+        if (
+            x['j'] in seen
+            or x['st'] not in FAIL | {'COMPLETED', 'CANCELLED'}
+            or not 0 < x['end'] <= now
+        ):
+            continue
+        if limit is None:
+            if not visible_result(x, snap['events'].get(x['j'], ()), now):
+                continue
+        elif len(rows) >= limit:
+            break
+        if aliases and x['owner'].lower() not in {name.lower() for name in aliases}:
+            continue
+        chip, detail, cls = status(x, snap, now)
+        row_cls = 'lab-bad' if cls == 'err' else ''
+        names = getattr(labels, 'mapped', set())
+        owner = labels(
+            next((u for u in names if u.lower() == x['owner'].lower()), x['owner']), x['node']
+        )
+        site = x['node'] if x['node'] in NODES else '未分配'
+        rows.append(
+            f"""<tr class="{row_cls}"><td class="mono num">#{x['j']}</td><td>{html.escape(owner)}</td>
+<td>{chip}</td><td class="lab-detail">{detail}</td><td class="mono num">{duration(wait(x,now))}</td>
+<td class="mono num">{duration(x['elapsed']) if x['start'] else '未启动'}</td>
+<td class="mono num">{stamp(x['end'],True)}</td><td>{site}</td></tr>"""
+        )
+    body = (
+        ''.join(rows)
+        or '<tr><td colspan="8" style="color:var(--text-muted)">当前时段没有结束的用户作业</td></tr>'
+    )
+    label = (
+        f'按结束时间倒序 · 最近 {limit} 条'
+        if limit is not None
+        else f"失败显示 {RESULT_TTL['failed']//3600} 小时 · 取消 {RESULT_TTL['cancel']//60} 分钟 · 完成 {RESULT_TTL['done']//60} 分钟"
+    )
+    return f"""<section class="panel lab-ended" id="recent-jobs">
+<div class="panel-head"><div class="panel-title-group"><h3 class="panel-title">最近结束的作业</h3>
+<span class="panel-meta">{label}</span></div>
+<a class="btn" href="/account#job-history">查询个人历史</a></div>
+<div class="table-wrap"><table class="data-table"><thead><tr><th>作业号</th><th>用户</th><th>状态</th><th>结果 / 取消来源</th><th>累计排队</th><th>运行时长</th><th>结束时间</th><th>节点</th></tr></thead><tbody>{body}</tbody></table></div>
+<div class="lab-hint">每次失败后原 GPU 配额最多保留 10 分钟，个人原因连续重试从首次失败起最长 30 分钟，到期不终止运行。用同一账号、相同作业名或相同任务指纹重新提交，按实际资源和兼容性派发。CPU、内存不保留，续训需指定检查点。已确认的机器故障支持本人换任务或变更资源。10 分钟内优先直接运行，资源不足优先排队。若未使用，满 10 分钟后仅下一次新提交享有优先权。</div></section>"""
+
+
+def search_form(value):
+    return f"""<form class="lab-finder" action="/account#job-history" method="get">
+<div class="lab-search"><input class="uinput" aria-label="按作业号查询本人近七天记录" name="job" placeholder="输入作业号" value="{html.escape(value,quote=True)}" inputmode="numeric" maxlength="10" pattern="#?[0-9]{{1,9}}"></div>
+<button class="btn btn-primary" type="submit">查询</button>
+<a class="btn" href="/account#job-history">清除</a></form>"""
+
+
+def personal(h, snap, now):
+    x = snap['rows'].get(str(h['id']))
+    if not x or (epoch(h['start']) and x['start'] and epoch(h['start']) != x['start']):
+        return '—', '—', '—'
+    detail = status(x, snap, now, True)[1] if x['end'] else '—'
+    return duration(wait(x, now)), stamp(x['end'], True), detail

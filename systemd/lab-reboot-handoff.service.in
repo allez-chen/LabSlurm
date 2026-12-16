@@ -1,0 +1,11 @@
+[Unit]
+Description=Check explicit Slurm reboot drains and coordinate planned controller handoff
+After=network-online.target lab-slurm-web.service
+ConditionHost=@@HEAD@@
+ConditionPathExists=!/etc/slurm/uid-window.json
+
+[Service]
+Type=oneshot
+ExecStart=/opt/lab-slurm/sbin/lab-reboot-drain tick
+TimeoutStartSec=12min
+UMask=0077

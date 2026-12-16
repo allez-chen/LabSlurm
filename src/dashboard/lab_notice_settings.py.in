@@ -1,0 +1,265 @@
+"""Read-only personal notifications for the web request path.
+
+Only successful manual or background scans can save personal usage counts.
+No node RPCs, shell commands, storage walks or mail delivery here.
+"""
+
+import hashlib
+import json
+import math
+import os
+import sqlite3
+import tempfile
+import time
+from contextlib import closing, suppress
+from pathlib import Path
+
+DISK_DIR = Path('/var/lib/lab-slurm-notices/disk')
+DISK_TTL = 24 * 3600
+GIB = 1024**3
+HOME_WARNING = 15 * GIB  # same as collect_user_disk_usage.sys_alerts
+HOME_HIGH = 25 * GIB
+NODES = @@NODE_NAMES@@
+NAMES = {n: label + " · " + n for n, label in zip(NODES, @@NODE_MODELS@@)}
+BAD_DATA = (AttributeError, KeyError, TypeError, ValueError, OSError, OverflowError)
+
+
+def _fresh(ts, ttl):
+    return type(ts) in (int, float) and math.isfinite(ts) and -5 <= time.time() - ts <= ttl
+
+
+def _disk_path(owner, members):
+    # Include actual local usernames/UIDs. Sharing a spelling, billing alias or
+    # previously assigned UID does not imply the same account.
+    key = json.dumps([owner, members], sort_keys=True, separators=(',', ':')).encode()
+    return DISK_DIR / (hashlib.sha256(key).hexdigest() + '.json')
+
+
+def _summary(data, owner, members):
+    if (
+        not data
+        or not members
+        or data.get('primary_user') != owner
+        or data.get('bound_map') != members
+        or data.get('scan_problems')
+        or not _fresh(data.get('scanned_at'), DISK_TTL)
+    ):
+        return None
+    sizes = {}
+    for node, record in members.items():
+        row = data['nodes'][node]
+        if (
+            node not in NODES
+            or row.get('node') != node
+            or not row.get('ok')
+            or not row.get('scan_local')
+            or row.get('timeout')
+            or row.get('uid') != record['uid']
+            or row.get('user') != record['user']
+        ):
+            return None
+        home = row.get('system_home')
+        if home is None:
+            continue
+        if home.get('timed_out') or type(home.get('bytes')) is not int or home['bytes'] < 0:
+            return None
+        sizes[node] = home['bytes']
+    return dict(at=data['scanned_at'], homes=sizes)
+
+
+def remember_disk(data):
+    """Persist counts only, never paths, filenames, usage by others or scan errors."""
+    try:
+        owner, members = data['primary_user'], data['bound_map']
+        snapshot = _summary(data, owner, members)
+        return bool(snapshot and _save_disk(owner, members, snapshot))
+    except BAD_DATA:
+        return False
+
+
+def _save_disk(owner, members, snapshot):
+    tmp = None
+    try:
+        DISK_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if (
+            DISK_DIR.is_symlink()
+            or DISK_DIR.stat().st_uid != os.geteuid()
+            or DISK_DIR.stat().st_mode & 0o077
+        ):
+            return False
+        with tempfile.NamedTemporaryFile(mode='w', dir=DISK_DIR, delete=False) as out:
+            tmp = out.name
+            json.dump(snapshot, out, separators=(',', ':'))
+        os.replace(tmp, _disk_path(owner, members))
+        tmp = None
+        return True
+    except BAD_DATA:
+        return False
+    finally:
+        if tmp:
+            with suppress(OSError):
+                os.unlink(tmp)
+
+
+def _read_disk(api, owner, members):
+    live = api['get_cached_user_disk'](owner)
+    if live is not None:
+        snapshot = _summary(live, owner, members)
+    else:
+        path = _disk_path(owner, members)
+        if not path.is_file() or path.is_symlink() or path.stat().st_size > 2048:
+            return {}
+        snapshot = json.loads(path.read_text())
+    if not snapshot:
+        return {}
+    # Independent sample times prevent refreshing a node's age after an
+    # unrelated node recovers. The key includes all bound usernames and UIDs.
+    samples = {}
+    for n, size in snapshot['homes'].items():
+        at = snapshot.get('sampled', {}).get(n, snapshot.get('at'))
+        if n in members and n in NODES and type(size) is int and size >= 0 and _fresh(at, DISK_TTL):
+            samples[n] = (at, size)
+    return samples
+
+
+def _disk(api, owner, members, uids=None):
+    samples = _read_disk(api, owner, members)
+    result = []
+    for n, (_, size) in samples.items():
+        if uids is not None and not _verified(uids.get(n, {}), members[n]):
+            continue
+        if size < HOME_WARNING:
+            continue
+        result.append(
+            dict(
+                id='disk-home-' + n,
+                kind='error' if size >= HOME_HIGH else 'warn',
+                title=NAMES[n] + ' 系统盘个人占用偏高',
+                detail=f'最近一次扫描时，你的主目录至少占用 {size / GIB:.1f} GiB。请及时清理缓存或迁移大文件。',
+                href='/account/disk',
+                cta='查看占用',
+            )
+        )
+    return result
+
+
+def _verified(mapping, member):
+    uid = member['uid']
+    return (
+        type(uid) is int
+        and 1000 <= uid < 60000
+        and mapping.get(member['user']) == uid
+        and list(mapping.values()).count(uid) == 1
+    )
+
+
+def _email(mail, sess, bindings, uids):
+    # A missing controller snapshot must not silently turn a canonical identity
+    # into a per-node one. Reuse exactly the key of the email settings page.
+    owner = sess['primary_user']
+    main = bindings.get(owner, {}).get('@@HEAD@@')
+    if main and uids.get('@@HEAD@@', {}).get(owner) != main.get('uid'):
+        return []
+    key = mail.identity(sess['login_node'], sess['uid'], sess['login_user'], bindings, uids)
+    if not key:
+        return []
+    # lab_email.rpc('get') writes nonces and purges expired data. Use a
+    # noncreating read-only query. Neither email addresses nor codes are read.
+    with closing(sqlite3.connect(Path(mail.DB).as_uri() + '?mode=ro', uri=True, timeout=0.04)) as db:
+        bound, pending = db.execute(
+            'SELECT EXISTS(SELECT 1 FROM subscriptions WHERE owner=?),'
+            ' EXISTS(SELECT 1 FROM codes WHERE owner=? AND created>?)',
+            (key, key, int(time.time()) - 600),
+        ).fetchone()
+    if bound:
+        return []
+    return [
+        dict(
+            id='email-pending' if pending else 'email-unbound',
+            kind='info',
+            title='邮箱待验证' if pending else '尚未绑定提醒邮箱',
+            detail=(
+                '请输入邮件中的验证码，完成绑定。'
+                if pending
+                else '绑定后可选择接收作业开始、完成或失败等邮件提醒。'
+            ),
+            href=mail.ROUTE,
+            cta='继续验证' if pending else '绑定邮箱',
+        )
+    ]
+
+
+def _servers(sess, bdata, uids):
+    bound = bdata['users'].get(sess['primary_user'], {})
+    missing = [n for n in NODES if n not in bound and n != sess['login_node'] and uids.get(n)]
+    if not missing:
+        return []
+    names = '、'.join(NAMES[n] for n in missing)
+    return [
+        dict(
+            id='servers-link-' + '-'.join(missing),
+            kind='info',
+            title=names + ' 尚未绑定',
+            detail='有账号可直接验证绑定。缺少账号请联系管理员注册。',
+            href='/account/servers',
+            cta='管理绑定',
+        )
+    ]
+
+
+def build(sess, api):
+    if not sess or not sess.get('is_personal'):
+        return []
+    try:
+        owner, node, user, uid = (sess[k] for k in ('primary_user', 'login_node', 'login_user', 'uid'))
+        if (
+            not owner
+            or not user
+            or node not in NODES
+            or type(uid) is not int
+            or not 1000 <= uid < 60000
+        ):
+            return []
+        accounts, mail = api['accounts'], api['lab_email']
+        try:
+            bdata = accounts.config()
+        except accounts.Denied:
+            return []
+        bindings = bdata['users']
+        uids = {}
+        for n in NODES:
+            try:
+                row = json.loads((Path(api['STATE_DIR']) / (n + '.json')).read_text())
+                if (
+                    row.get('node') == n
+                    and _fresh(row.get('timestamp'), 120)
+                    and isinstance(row.get('user_uids'), dict)
+                ):
+                    uids[n] = row['user_uids']
+            except BAD_DATA:
+                continue
+        if not _verified(uids.get(node, {}), dict(user=user, uid=uid)):
+            return []
+        bound = bindings.get(owner, {})
+        matched = [
+            k
+            for k, rows in bindings.items()
+            if node in rows and (rows[node].get('user') == user or rows[node].get('uid') == uid)
+        ]
+        if bound or matched:
+            if matched != [owner] or bound.get(node) != dict(user=user, uid=uid, gid=sess.get('gid')):
+                return []
+        elif owner != user:
+            return []
+        members = {n: dict(user=v['user'], uid=v['uid']) for n, v in bound.items()}
+        members.setdefault(node, dict(user=user, uid=uid))
+    except (*BAD_DATA, RuntimeError):
+        return []
+    notices = []
+    with suppress(*BAD_DATA, sqlite3.Error):
+        notices.extend(_email(mail, sess, bindings, uids))
+    with suppress(*BAD_DATA):
+        notices.extend(_servers(sess, bdata, uids))
+    with suppress(*BAD_DATA):
+        notices.extend(_disk(api, owner, members, uids))
+    return notices

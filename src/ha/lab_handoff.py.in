@@ -1,0 +1,293 @@
+"""Planned primary handoff. One durable transaction, never an instruction to reboot.
+
+The primary alone advances the journal. The backup endpoint is the existing
+restricted root SSH channel. In any uncertain state keep the previous writer
+fenced until the peer has proved ownership or the transfer can be retried.
+"""
+
+import json
+import os
+import secrets
+import time
+from pathlib import Path
+
+import lab_drain as drain
+
+PRIMARY = '@@HEAD@@'
+BACKUP = '@@STANDBY@@'
+PLAN = Path('/etc/slurm/lab-controller-plan.json')
+DELEGATED = Path('/etc/slurm/lab-controller-delegated.json')
+WINDOW = Path('/etc/slurm/uid-window.json')
+AWAY = drain.AWAY
+RECEIVING = drain.RECEIVING
+STABLE = 30
+
+
+def need(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def read(path):
+    try:
+        value = json.loads(path.read_bytes())
+    except FileNotFoundError:
+        return {}
+    need(isinstance(value, dict) and value.get('tx'), 'invalid controller journal')
+    return value
+
+
+def persist(path, row):
+    import lab_ha_role as role
+
+    role.write(path, json.dumps(row, sort_keys=True, separators=(',', ':')))
+
+
+def unlink(path):
+    path.unlink(missing_ok=True)
+    fd = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def trigger(nodes):
+    return drain.is_reboot(*nodes[PRIMARY])
+
+
+def available(nodes, node):
+    flags, _ = nodes[node]
+    return bool(flags & {'MIXED', 'IDLE', 'ALLOCATED', 'COMPLETING'}) and not flags.intersection(
+        {
+            'FAIL',
+            'FAILING',
+            'FUTURE',
+            'POWER_DOWN',
+            'POWERED_DOWN',
+            'DOWN',
+            'NO_RESPOND',
+            'UNKNOWN',
+            'INVALID_REG',
+            'DRAIN',
+            'REBOOT_REQUESTED',
+            'REBOOT_ISSUED',
+        }
+    )
+
+
+def step(runtime, *, restore=False):
+    """Run on @@HEAD@@. No real steps are taken without authoritative Slurm evidence."""
+    need(runtime.local == PRIMARY, 'handoff only runs on primary')
+    need(not WINDOW.exists(), 'UID maintenance in progress')
+    record = read(PLAN)
+    if not record:
+        need(not AWAY.exists(), 'incomplete previous transaction')
+        if restore or not trigger(runtime.nodes()):
+            return 'idle'
+        runtime.preflight()
+        record = dict(
+            phase='prepare', tx=secrets.token_hex(20), boot=runtime.boot(), created=int(time.time())
+        )
+        persist(PLAN, record)
+    tx = record['tx']
+
+    def advance(phase, **values):
+        record.update(phase=phase, **values)
+        persist(PLAN, record)
+        print('planned handoff', phase, flush=True)
+
+    def peer(action, **options):
+        result = runtime.remote(action, tx, **options)
+        need(result.get('tx') == tx and result.get('ok') is True, 'peer declined ' + action)
+        return result
+
+    if record['phase'] == 'prepare':
+        if not trigger(runtime.nodes()):
+            peer('abandon')
+            unlink(PLAN)
+            return 'cancelled'
+        runtime.ready_to_leave()
+        peer('prepare', config=runtime.config())
+        # All normal admissions complete before changing the source role.
+        with runtime.pause():
+            nodes = runtime.nodes()
+            if not trigger(nodes) or not available(nodes, BACKUP):
+                peer('abandon')
+                unlink(PLAN)
+                return 'cancelled'
+            advance('send')
+            persist(AWAY, dict(tx=tx, boot=record['boot']))
+    if record['phase'] == 'send':
+        if not AWAY.exists():
+            # A power loss between journal and fence writes cannot authorize
+            # promotion. Resume only after observing the original trigger.
+            if not trigger(runtime.nodes()):
+                runtime.primary_up()
+                need(peer('state')['stage'] == 'prepared', 'peer transfer may have progressed')
+                peer('abandon')
+                unlink(PLAN)
+                return 'cancelled'
+            persist(AWAY, dict(tx=tx, boot=record['boot']))
+        need(read(AWAY).get('tx') == tx, 'wrong primary fence')
+        status = peer('state')
+        if status['stage'] == 'prepared':
+            with runtime.pause():
+                runtime.stop()
+                runtime.stopped()
+                data = runtime.export()
+                advance('send', outgoing=runtime.receipt(data))
+                reply = peer('install', payload=data)
+                need(reply['receipt'] == runtime.receipt(data), 'backup receipt mismatch')
+        else:
+            need(status['stage'] in ('accepted', 'active'), 'backup preparation missing')
+            runtime.stopped()
+            need(
+                record.get('outgoing') and record['outgoing'] == status.get('receipt'),
+                'unverified previous receipt',
+            )
+        peer('promote')
+        advance('delegated')
+    if record['phase'] == 'delegated':
+        runtime.stopped()
+        need(read(AWAY).get('tx') == tx, 'primary fence missing')
+        if not restore and runtime.boot() == record['boot']:
+            return 'delegated'
+        if not runtime.recovered():
+            if record.get('stable_since'):
+                advance('delegated', stable_since=0)
+            return 'waiting-for-health'
+        if not restore:
+            if not record.get('stable_since') or record.get('recovery_boot') != runtime.boot():
+                advance('delegated', recovery_boot=runtime.boot(), stable_since=time.monotonic())
+                return 'checking-health'
+            if time.monotonic() - record['stable_since'] < STABLE:
+                return 'checking-health'
+        peer('check_return', config=runtime.config())
+        advance('return')
+    if record['phase'] == 'return':
+        runtime.stopped()
+        need(read(AWAY).get('tx') == tx, 'primary fence missing')
+        with runtime.pause():
+            data = peer('export')['payload']
+            expected = runtime.receipt(data)
+            need(runtime.install(data) == expected, 'primary receipt mismatch')
+            advance('verified', receipt=expected)
+    if record['phase'] == 'verified':
+        runtime.stopped()
+        need(read(AWAY).get('tx') == tx, 'missing primary fence')
+        runtime.check_installed(record['receipt'])
+        peer('confirm', receipt=record['receipt'])
+        advance('home')
+    if record['phase'] == 'home':
+        if AWAY.exists():
+            need(read(AWAY).get('tx') == tx, 'wrong primary fence')
+            unlink(AWAY)
+        runtime.start_primary()
+        peer('finish')
+        runtime.validate_pair()
+        runtime.release_drain()
+        unlink(PLAN)
+        return 'restored'
+    raise RuntimeError('unknown journal phase')
+
+
+def receive(runtime, action, tx, request):
+    """Only called by an authenticated primary. No caller-provided commands or paths."""
+    import re
+
+    need(runtime.local == BACKUP and re.fullmatch('[a-f0-9]{40}', tx), 'invalid peer transaction')
+    need(not WINDOW.exists(), 'UID maintenance in progress')
+    pending = read(RECEIVING)
+    active = read(DELEGATED)
+    need(all(x['tx'] == tx for x in (pending, active) if x), 'another transfer owns backup')
+
+    def reply(**payload):
+        return dict(ok=True, tx=tx, **payload)
+
+    if action == 'probe':
+        need(not pending and not active, 'transfer already underway')
+        runtime.standby_ready(request['config'])
+        return reply()
+    if action == 'prepare':
+        need(not active, 'already delegated')
+        if not pending:
+            runtime.standby_ready(request['config'])
+            persist(RECEIVING, dict(tx=tx, stage='prepared'))
+        else:
+            need(pending['stage'] == 'prepared', 'wrong phase')
+        with runtime.pause():
+            runtime.stop()
+            runtime.stopped()
+        return reply()
+    if action == 'abandon':
+        need(not active and pending.get('stage', 'prepared') == 'prepared', 'handoff progressed')
+        runtime.primary_up()
+        if pending:
+            unlink(RECEIVING)
+        runtime.start_standby()
+        return reply()
+    if action == 'state':
+        return reply(
+            stage=active.get('stage') or pending.get('stage', 'none'), receipt=active.get('receipt')
+        )
+    if action == 'install':
+        need(not active and pending.get('stage') == 'prepared', 'unexpected install')
+        runtime.stopped()
+        with runtime.pause():
+            receipt = runtime.install(request['payload'])
+            persist(DELEGATED, dict(tx=tx, stage='accepted', receipt=receipt))
+        return reply(receipt=receipt)
+    if action == 'promote':
+        need(
+            active.get('stage') in ('accepted', 'active')
+            and pending.get('stage', 'prepared') == 'prepared',
+            'unexpected promotion',
+        )
+        if pending:
+            runtime.stopped()
+            runtime.check_installed(active['receipt'])
+            unlink(RECEIVING)
+        runtime.promote()
+        persist(DELEGATED, dict(active, stage='active'))
+        return reply()
+    if action == 'check_return':
+        need(active.get('stage') == 'active' and not pending, 'not active')
+        runtime.return_ready(request['config'])
+        return reply()
+    if action == 'export':
+        need(active.get('stage') == 'active', 'no backup authority')
+        if not pending:
+            runtime.return_ready(runtime.config())
+            persist(RECEIVING, dict(tx=tx, stage='returning'))
+        else:
+            need(pending['stage'] == 'returning', 'wrong export phase')
+        with runtime.pause():
+            runtime.stop()
+            runtime.stopped()
+            payload = runtime.export()
+            persist(RECEIVING, dict(tx=tx, stage='returning', receipt=runtime.receipt(payload)))
+        return reply(payload=payload)
+    if action == 'confirm':
+        need(active and pending.get('stage') in ('returning', 'confirmed'), 'no backup fence')
+        runtime.stopped()
+        need(
+            pending.get('receipt') == request.get('receipt') and pending.get('receipt'),
+            'wrong acknowledgement',
+        )
+        runtime.check_installed(pending['receipt'])
+        persist(RECEIVING, dict(pending, stage='confirmed'))
+        persist(DELEGATED, dict(active, stage='confirmed'))
+        runtime.release_promotion()
+        return reply()
+    if action == 'finish':
+        need(not pending or pending.get('stage') == 'confirmed', 'unverified failback')
+        need(not active or active.get('stage') == 'confirmed', 'unconfirmed ownership')
+        runtime.primary_up()
+        if pending:
+            unlink(RECEIVING)
+        runtime.start_standby()
+        if active:
+            unlink(DELEGATED)
+        return reply()
+    raise ValueError('invalid transfer action')

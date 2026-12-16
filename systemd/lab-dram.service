@@ -1,0 +1,14 @@
+[Unit]
+Description=GPU GPM DRAM bandwidth samples
+[Service]
+User=slurm
+RuntimeDirectory=lab-dram
+UMask=0022
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+Restart=on-failure
+RestartSec=10
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab_dram.py
+[Install]
+WantedBy=multi-user.target

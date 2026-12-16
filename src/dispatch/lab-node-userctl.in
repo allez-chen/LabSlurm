@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+"""Restricted cluster node account & bindings controller (invoked via forced SSH command)."""
+import json, os, pwd, re, socket, stat, subprocess, sys, tempfile, time
+from pathlib import Path
+
+BINDINGS_PATH = Path("/etc/slurm/user_bindings.json")
+VALID_USER_RE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,31}")
+RESERVED_DATA_DIRS = {
+    "slurm_shared",
+    "slurm_shared_pool",
+    "opt",
+    "public",
+    "lost+found",
+    "models",
+    "ollama",
+    "seafile-caddy",
+    "seafile-data",
+    "seafile-mysql",
+    "seadoc-data",
+    "logs",
+    "swapfile",
+}
+LOCAL_POOL_INFO = @@LOCAL_POOLS@@
+HOST_ALIASES = @@HOST_ALIASES@@
+USER_ROOTS = @@USER_ROOTS@@
+DATA_MOUNTS = @@MOUNTS@@
+POOL_ALIASES = @@POOL_ALIASES@@
+WALKER = "/usr/libexec/lab-disk-walk"
+SHARED_ROOT = LOCAL_POOL_INFO["@@HEAD@@"][1]
+
+
+def _local_node_name():
+    return HOST_ALIASES.get(socket.gethostname().split(".")[0])
+
+
+def _statvfs_info(path_str, mount_label=None):
+    try:
+        st = os.statvfs(path_str)
+        total = int(st.f_frsize * st.f_blocks)
+        avail = int(st.f_frsize * st.f_bavail)
+        free_raw = int(st.f_frsize * st.f_bfree)
+        used = max(0, total - free_raw)
+        used_pct = round((used * 100.0) / max(1, used + avail), 1)
+        return {
+            "mount": mount_label or path_str,
+            "total_bytes": total,
+            "used_bytes": used,
+            "avail_bytes": avail,
+            "used_pct": used_pct,
+        }
+    except Exception:
+        return None
+
+
+def _rewrite_prefix(path_str, display_prefix):
+    if not display_prefix:
+        return path_str
+    src_p, dst_p = display_prefix
+    if path_str == src_p:
+        return dst_p
+    if path_str.startswith(src_p + "/"):
+        return dst_p + path_str[len(src_p) :]
+    return path_str
+
+
+def _du_dir(target_path, max_depth=1, top_n=12, timeout=25, display_prefix=None):
+    target_path = os.path.normpath(str(target_path))
+    disp_root = _rewrite_prefix(target_path, display_prefix)
+    # Follow only a root-managed view entry, never links inside user content.
+    tp = Path(target_path)
+    if (
+        tp.parent.name == "users"
+        and tp.is_symlink()
+        and os.readlink(tp) == ".access/" + tp.name + "/files"
+        and tp.lstat().st_uid == 0
+    ):
+        target_path = str(tp.parent / ".access" / tp.name / "files")
+        display_prefix = (target_path, disp_root)
+    try:
+        lst = os.lstat(target_path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return {"scan_failed": True}
+    if stat.S_ISLNK(lst.st_mode):
+        try:
+            lnk = os.readlink(target_path)
+        except Exception:
+            lnk = ""
+        return {
+            "path": disp_root,
+            "name": os.path.basename(disp_root) or disp_root,
+            "is_symlink": True,
+            "target": lnk,
+            "bytes": 0,
+            "mtime": int(lst.st_mtime),
+            "children": [],
+            "depth2": {},
+        }
+    if not stat.S_ISDIR(lst.st_mode):
+        return {
+            "path": disp_root,
+            "name": os.path.basename(disp_root) or disp_root,
+            "is_symlink": False,
+            "bytes": int(lst.st_blocks) * 512,
+            "mtime": int(lst.st_mtime),
+            "children": [],
+            "depth2": {},
+        }
+
+    try:
+        # Idle-class I/O can starve forever on busy rotational pools.
+        # Keep the lowest best-effort priority and a single serial walk.
+        res = subprocess.run(
+            [
+                "/usr/bin/ionice",
+                "-c2",
+                "-n7",
+                "/usr/bin/nice",
+                "-n",
+                "15",
+                WALKER,
+                str(int(max_depth)),
+                target_path,
+                "--mtime",
+            ],
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        if res.returncode != 0 or not os.path.samestat(lst, os.lstat(target_path)):
+            return {"scan_failed": True}
+        out = res.stdout.decode("utf-8", errors="replace")
+    except subprocess.TimeoutExpired:
+        return {"timed_out": True}
+    except OSError:
+        return {"scan_failed": True}
+
+    total_bytes = None
+    depth1 = []
+    depth2_map = {}
+    prefix_slash = target_path.rstrip("/") + "/"
+    # Native metadata comes from the opened directories. Do not look up
+    # untrusted child names again after traversal has finished.
+    for line in out.split("\0"):
+        if not line:
+            continue
+        fields = line.split("\t", 2)
+        if (
+            len(fields) != 3
+            or not re.fullmatch("[0-9]{1,20}", fields[0])
+            or not re.fullmatch("-?[0-9]{1,20}", fields[1])
+        ):
+            return {"scan_failed": True}
+        sz, mtime, p_s = fields
+        if p_s == target_path:
+            total_bytes = int(sz)
+            continue
+        if not p_s.startswith(prefix_slash):
+            return {"scan_failed": True}
+        rel = p_s[len(prefix_slash) :]
+        parts = rel.split("/")
+        if len(parts) > max_depth or any(part in ("", ".", "..") for part in parts):
+            return {"scan_failed": True}
+        item = {
+            "name": parts[-1],
+            "rel": rel,
+            "path": _rewrite_prefix(p_s, display_prefix),
+            "bytes": int(sz),
+            "mtime": int(mtime),
+            "is_symlink": False,
+        }
+        if len(parts) == 1:
+            depth1.append(item)
+        elif len(parts) == 2:
+            depth2_map.setdefault(parts[0], []).append(item)
+
+    depth1.sort(key=lambda x: x["bytes"], reverse=True)
+    top_d1 = depth1[:top_n]
+    kept_d2 = {}
+    if max_depth >= 2:
+        for d1_name, d2_list in depth2_map.items():
+            d2_list.sort(key=lambda x: x["bytes"], reverse=True)
+            kept_d2[d1_name] = d2_list[:10]
+
+    return {
+        "path": disp_root,
+        "name": os.path.basename(disp_root) or disp_root,
+        "is_symlink": False,
+        "bytes": total_bytes or 0,
+        "scan_failed": total_bytes is None,
+        "mtime": int(lst.st_mtime),
+        "children": top_d1,
+        "depth2": kept_d2,
+        "timed_out": False,
+    }
+
+
+def _filesystems(node, root_dev, include_shared):
+    """Use the configured capacity mount, independently of user-directory lookup."""
+    mount = DATA_MOUNTS[node]
+    info = {}
+    root = _statvfs_info("/", "/")
+    if root:
+        info["system"] = root
+    try:
+        device = os.stat(mount).st_dev
+    except OSError:
+        device = None
+    try:
+        shared_device = os.stat(SHARED_ROOT).st_dev if node == "@@HEAD@@" else None
+    except OSError:
+        shared_device = None
+    if device is not None and device != root_dev:
+        submount = mount != USER_ROOTS[node]
+        label = USER_ROOTS[node].rstrip("/") + "/<用户>" if submount else mount
+        data = _statvfs_info(mount, label)
+        if data:
+            if submount:
+                data["is_submount"] = True
+            if device == shared_device:
+                data["same_as_shared"] = True
+            info["data"] = data
+    if include_shared and shared_device is not None:
+        shared = _statvfs_info(SHARED_ROOT, "/shared")
+        if shared:
+            info["shared"] = shared
+    return info
+
+
+def _handle_query_user_disk(req):
+    node = _local_node_name()
+    if node is None or (req.get("node") and req["node"] != node):
+        return {"ok": False, "error": "node mismatch"}
+
+    # Keep this below the web RPC timeout even when several roots match.
+    deadline = time.monotonic() + 600
+
+    def measure(path, **kwargs):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return {"timed_out": True}
+        return _du_dir(path, timeout=left, **kwargs)
+
+    scan_local = bool(req.get("scan_local", True))
+    include_shared = bool(req.get("include_shared", False))
+    user = str(req.get("user") or "").strip()
+    primary_user = str(req.get("primary_user") or user).strip()
+    uid_raw = req.get("uid")
+    uid = int(uid_raw) if isinstance(uid_raw, int) else (int(uid_raw) if str(uid_raw).isdigit() else -1)
+
+    if not VALID_USER_RE.fullmatch(primary_user):
+        return {"ok": False, "error": "invalid primary_user"}
+    if not VALID_USER_RE.fullmatch(user):
+        return {"ok": False, "error": "invalid user"}
+    if scan_local and not (1000 <= uid < 60000):
+        return {"ok": False, "error": "uid out of allowed range"}
+
+    # A UID can belong to someone else on a second host. Scan only the
+    # authenticated owner's exact storage namespace and configured aliases.
+    try:
+        users = json.loads(BINDINGS_PATH.read_bytes())["users"]
+        members = users.get(primary_user, {})
+        local = members.get(node)
+        if scan_local and (
+            (members and (not local or local["uid"] != uid or local["user"] != user))
+            or (not members and user != primary_user)
+            or any(
+                owner != primary_user
+                and node in records
+                and (records[node]["uid"] == uid or records[node]["user"] == user)
+                for owner, records in users.items()
+            )
+        ):
+            return {"ok": False, "error": "binding mismatch"}
+        if not scan_local and (
+            (members and user not in {record["user"] for record in members.values()})
+            or (not members and user != primary_user)
+        ):
+            return {"ok": False, "error": "binding mismatch"}
+    except (KeyError, OSError, TypeError, ValueError, AttributeError):
+        return {"ok": False, "error": "account verification unavailable"}
+
+    data_root = USER_ROOTS[node]
+    root_dev = os.stat("/").st_dev
+    fs_info = _filesystems(node, root_dev, include_shared)
+
+    system_home = None
+    data_dirs = []
+
+    if scan_local:
+        try:
+            pw = pwd.getpwuid(uid)
+            if pw.pw_name != user or pwd.getpwnam(user).pw_uid != uid:
+                return {"ok": False, "error": "local identity changed"}
+        except KeyError:
+            return {"ok": False, "error": "missing local identity"}
+        hdir = pw.pw_dir
+        if hdir and hdir == os.path.join("/home", user):
+            try:
+                home_stat = os.lstat(hdir)
+                if (
+                    stat.S_ISDIR(home_stat.st_mode)
+                    and home_stat.st_dev == root_dev
+                    and home_stat.st_uid == uid
+                ):
+                    system_home = measure(hdir, max_depth=1, top_n=12)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                return {"ok": False, "error": "home metadata unavailable"}
+
+        name_matches = {x.lower() for x in (user, primary_user) if x}
+        if os.path.isdir(data_root):
+            matched_paths = []
+            try:
+                with os.scandir(data_root) as it:
+                    for entry in it:
+                        en = entry.name
+                        if not en or en.startswith(".") or en.lower() in RESERVED_DATA_DIRS:
+                            continue
+                        try:
+                            lst = entry.stat(follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        is_dir_like = entry.is_dir(follow_symlinks=False) or entry.is_symlink()
+                        if not is_dir_like:
+                            continue
+                        if lst.st_uid == uid or (lst.st_uid == 0 and en.lower() in name_matches):
+                            matched_paths.append(entry.path)
+            except OSError:
+                return {"ok": False, "error": "data metadata unavailable"}
+            for mp in sorted(set(matched_paths)):
+                d_res = measure(mp, max_depth=1, top_n=12)
+                if d_res:
+                    try:
+                        d_res["on_root_fs"] = os.lstat(mp).st_dev == root_dev
+                    except Exception:
+                        d_res["on_root_fs"] = False
+                    data_dirs.append(d_res)
+            data_dirs.sort(key=lambda x: x.get("bytes", 0), reverse=True)
+
+    # On the primary /shared and p_5090 are the very same tree.
+    shared_dirs = []
+    pool_shared = None
+    if node in LOCAL_POOL_INFO and req.get("scan_pool", True):
+        pool_id, pool_root = LOCAL_POOL_INFO[node]
+        pool_users_root = os.path.join(pool_root, "users")
+        p_fs = (
+            _statvfs_info(pool_root, f"/shared_pools/{pool_id}") if os.path.isdir(pool_root) else None
+        )
+        p_dirs = []
+        if os.path.isdir(pool_users_root):
+            names = {primary_user}
+            if node == "@@HEAD@@":
+                names.update(
+                    alias
+                    for alias, owner in POOL_ALIASES.items()
+                    if owner == primary_user and alias not in users
+                )
+            for directory_name in sorted(names):
+                sp = os.path.join(pool_users_root, directory_name)
+                s_res = measure(
+                    sp,
+                    max_depth=2,
+                    top_n=16,
+                    display_prefix=(pool_root, "/shared"),
+                )
+                if s_res:
+                    s_res["pool"] = pool_id
+                    p_dirs.append(s_res)
+            p_dirs.sort(key=lambda x: x.get("bytes", 0), reverse=True)
+        else:
+            p_dirs.append({"scan_failed": True})
+        pool_shared = {"pool": pool_id, "node": node, "fs": p_fs, "dirs": p_dirs}
+        if include_shared and pool_id == "p_5090":
+            shared_dirs = p_dirs
+
+    return {
+        "ok": True,
+        "node": node,
+        "user": user,
+        "uid": uid if scan_local else None,
+        "scan_local": scan_local,
+        "fs": fs_info,
+        "system_home": system_home,
+        "data_dirs": data_dirs,
+        "shared_dirs": shared_dirs,
+        "pool_shared": pool_shared,
+        "scanned_at": time.time(),
+    }
+
+
+def _handle_check_path_busy(req):
+    paths = [os.path.normpath(str(p)) for p in (req.get("paths") or []) if str(p).startswith("/")]
+    if not paths:
+        return {"ok": True, "busy": []}
+    busy = set()
+    try:
+        for pid_name in os.listdir("/proc"):
+            if not pid_name.isdigit():
+                continue
+            pdir = f"/proc/{pid_name}"
+            try:
+                cwd = os.readlink(f"{pdir}/cwd")
+                for tgt in paths:
+                    if cwd == tgt or cwd.startswith(tgt + "/"):
+                        busy.add(tgt)
+            except Exception:
+                pass
+            if len(busy) == len(paths):
+                break
+            try:
+                fd_dir = f"{pdir}/fd"
+                for fd_name in os.listdir(fd_dir):
+                    try:
+                        fdest = os.readlink(f"{fd_dir}/{fd_name}")
+                        for tgt in paths:
+                            if fdest == tgt or fdest.startswith(tgt + "/"):
+                                busy.add(tgt)
+                    except Exception:
+                        continue
+            except Exception:
+                pass
+            if len(busy) == len(paths):
+                break
+    except Exception:
+        pass
+    return {"ok": True, "busy": sorted(busy)}
+
+
+def pool_worker():
+    if os.getuid() != 0 or os.geteuid() != 0:
+        raise PermissionError("privileged node receiver required")
+    if _local_node_name() not in LOCAL_POOL_INFO:
+        raise PermissionError("not a pool node")
+    sys.path.insert(0, "/usr/libexec")
+    import lab_pool_worker
+
+    return lab_pool_worker
+
+
+def handle(req):
+    if req.get("action") == "pool_transfer_v2":
+        return {"ok": True, "data": pool_worker().handle(req)}
+    action = req.get("action")
+    if action == "check_candidate_v1":
+        sys.path.insert(0, "/usr/libexec")
+        import lab_candidate
+
+        return lab_candidate.receive(req)
+    if action == "mps_storage_acl":
+        if _local_node_name() not in LOCAL_POOL_INFO:
+            return {"ok": False, "error": "not a pool node"}
+        if os.geteuid() != 0:
+            raise PermissionError("root receiver required")
+        sys.path.insert(0, "/usr/libexec")
+        import lab_storage_acl
+
+        return lab_storage_acl.call(req)
+    if action in (
+        "link_status",
+        "link_pool",
+        "link_refresh",
+        "sync_bindings",
+        "check_new_user",
+        "create_user",
+    ):
+        if os.getuid() != 0 or os.geteuid() != 0:
+            return {"ok": False, "error": "privileged node receiver required"}
+        sys.path.insert(0, "/opt/lab-slurm/bin")
+        import lab_enrollment
+
+        return lab_enrollment.receive(req, BINDINGS_PATH, _local_node_name(), LOCAL_POOL_INFO)
+    if action == "notice_home_summary":
+        if os.geteuid() != 0:
+            raise PermissionError("root receiver required")
+        sys.path.insert(0, "/opt/lab-slurm/bin")
+        import lab_notice_disk
+
+        return lab_notice_disk.home_summary(req)
+    if action == "query_user_disk":
+        return _handle_query_user_disk(req)
+    if action == "check_path_busy":
+        return _handle_check_path_busy(req)
+
+    if action == "sync_profile":
+        sys.path.insert(0, "/opt/lab-slurm/bin")
+        import lab_profile
+
+        return lab_profile.update_node(req)
+
+    if action == "read_slurm_configs":
+        import hashlib
+
+        sc_p, gc_p = Path("/etc/slurm/slurm.conf"), Path("/etc/slurm/gres.conf")
+        sc = sc_p.read_text(encoding="utf-8", errors="ignore") if sc_p.exists() else ""
+        gc = gc_p.read_text(encoding="utf-8", errors="ignore") if gc_p.exists() else ""
+        return {
+            "ok": True,
+            "slurm_conf": sc,
+            "gres_conf": gc,
+            "slurm_sha256": hashlib.sha256(sc.encode("utf-8")).hexdigest(),
+            "gres_sha256": hashlib.sha256(gc.encode("utf-8")).hexdigest(),
+        }
+
+    if action in ("apply_slurm_configs", "apply_4gb_shards", "restore_slurm_configs"):
+        gres_txt = str(req.get("gres_conf", ""))
+        slurm_txt = str(req.get("slurm_conf", ""))
+        if "ClusterName=lab-gpu" not in slurm_txt or "AutoDetect=nvml" not in gres_txt:
+            return {"ok": False, "error": "invalid slurm/gres config payload"}
+        for target_p, content in (
+            (Path("/etc/slurm/gres.conf"), gres_txt),
+            (Path("/etc/slurm/slurm.conf"), slurm_txt),
+        ):
+            fd, tmp = tempfile.mkstemp(dir="/etc/slurm", prefix=".cfg.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    f.write(content)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, target_p)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        restart_slurmd = bool(req.get("restart_slurmd", True))
+        restart_slurmctld = bool(req.get("restart_slurmctld", action != "apply_slurm_configs"))
+        if restart_slurmd:
+            subprocess.run(["systemctl", "restart", "slurmd"], check=True)
+        if restart_slurmctld:
+            subprocess.run(["systemctl", "try-restart", "slurmctld"], check=False)
+        return {"ok": True}
+
+    return {"ok": False, "error": f"unknown action: {action}"}
+
+
+def main():
+    channel = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    if channel == "lab-reboot-ha-v1":
+        if (
+            _local_node_name() != "@@STANDBY@@"
+            or os.geteuid() != 0
+            or os.environ.get("SSH_CONNECTION", "").split(" ")[0] != "@@HEAD_IP@@"
+        ):
+            raise PermissionError("invalid handoff peer")
+        entry = "/opt/lab-slurm/sbin/lab-reboot-drain"
+        os.execv(entry, [entry, "peer"])
+    if channel.startswith("lab-uid-"):
+        raise PermissionError("unsupported account migration operation")
+    if channel.startswith("lab-pool-v2:"):
+        pool_worker().stream(channel.split(":", 1)[1])
+        raise RuntimeError("invalid transfer")
+    try:
+        raw = sys.stdin.read()
+        req = json.loads(raw)
+        resp = handle(req)
+    except Exception as e:
+        resp = {"ok": False, "error": "node request failed", "reason": type(e).__name__}
+    sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
+
+
+if __name__ == "__main__":
+    main()

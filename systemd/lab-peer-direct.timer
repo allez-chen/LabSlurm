@@ -1,0 +1,8 @@
+[Unit]
+Description=Recheck lab peer paths after route changes
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=60s
+AccuracySec=3s
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,19 @@
+[Unit]
+Description=Verify fixed Slurm peer routes on the physical LAN
+After=network-online.target
+Wants=network-online.target
+Before=lab-mdns-float.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab_peer_direct.py install
+TimeoutStartSec=15
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_NETLINK
+[Install]
+WantedBy=multi-user.target

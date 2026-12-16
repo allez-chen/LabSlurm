@@ -1,0 +1,177 @@
+import concurrent.futures
+import json
+import os
+from pathlib import Path
+import sys
+import time
+import tempfile
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch
+
+here = Path(__file__).resolve().parent
+sys.path[:0] = [str(here / "source")]
+import lab_candidate as c
+import lab_dashboard as d
+import lab_route
+
+
+class Access(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(os.chdir, os.getcwd())
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.base = Path(t.name)
+        self.fields = dict(
+            cwd=t.name,
+            path="/bin",
+            exe="/bin/true",
+            script="",
+            output="slurm-%j.out",
+            dirs=[],
+            inputs=[],
+        )
+
+    def run_probe(self, **kw):
+        return c.paths(dict(self.fields, **kw), "original", str(self.base), "gpua", "test")
+
+    def test_file_modes_and_noncreation(self):
+        self.assertEqual(self.run_probe(dirs=["new/output"]), "ok")
+        self.assertEqual(self.run_probe(cwd="/home/original"), "ok")
+        for key, val, code in (
+            ("cwd", "/not-here", "cwd"),
+            ("exe", "/missing", "executable"),
+            ("script", "missing.py", "script"),
+            ("inputs", ["missing"], "input"),
+            ("output", "/dev/null/bad", "log"),
+            ("dirs", ["/bin/true"], "output"),
+        ):
+            self.assertEqual(self.run_probe(**{key: val}), code)
+        self.assertEqual(list(self.base.iterdir()), [])
+        os.symlink("dangling", "alias")
+        self.assertEqual(self.run_probe(output="alias"), "log")
+        self.assertEqual(self.run_probe(output="/dev/null"), "ok")
+
+    def test_no_shell(self):
+        self.assertEqual(c.entry(["bash", "-c", "touch a"]), "")
+        self.assertEqual(c.entry(["python", "-m", "app"]), "")
+        self.assertEqual(c.entry(["python3.11", "-u", "app.py"]), "app.py")
+
+    def test_binding(self):
+        with patch.object(c.route, "local", return_value="gpua"), patch.object(c, "paths") as paths:
+            data = c.receive(dict(node="gpua", target=dict(user="wrong", uid=os.getuid())))
+            self.assertEqual(data["check"], "binding")
+            paths.assert_not_called()
+        db = self.base / "db"
+        db.write_text(json.dumps(dict(users={"alice": {"gpua": {"user": "alice", "uid": 1234}}})))
+        self.assertRaises(ValueError, lab_route.resolve, "gpua", "other", 1234, db)
+
+    def test_allowlist(self):
+        with patch.object(
+            c.route, "resolve", return_value=("a", {"gpua": dict(user="a", uid=1201)})
+        ), patch.object(c, "relay") as relay:
+            for nodes in ([], ["gpua"] * 2, ["gpuc"], ["proxy"]):
+                self.assertRaises(
+                    ValueError, c.inspect_nodes, "gpua", "a", 1201, json.dumps(dict(nodes=nodes))
+                )
+            relay.assert_not_called()
+
+    def test_timeout(self):
+        with patch.object(c.route, "local", return_value="gpua"), patch.object(
+            c.subprocess, "run", side_effect=c.subprocess.TimeoutExpired("check", 6)
+        ):
+            self.assertEqual(c.relay("gpua", {}), "timeout")
+
+
+class Web(unittest.TestCase):
+    def test_isolated(self):
+        cache = d.StatusSnapshot()
+        calls = []
+
+        def sample():
+            calls.append(1)
+            time.sleep(0.02)
+            return dict(slurm_nodes={"a": {}}, nodes={"a": {"user_uids": [1]}})
+
+        with concurrent.futures.ThreadPoolExecutor(24) as pool:
+            rows = list(pool.map(lambda i: cache.read(sample), range(24)))
+        self.assertEqual(len(calls), 1)
+        rows[0]["nodes"]["a"].clear()
+        self.assertIn("user_uids", cache.read(sample)["nodes"]["a"])
+        cache._deadline = 0
+        cache.read(sample)
+        self.assertEqual(len(calls), 2)
+
+    def test_no_errors_cached(self):
+        s = d.StatusSnapshot()
+        self.assertTrue(s.read(lambda: dict(queue_error=True, slurm_nodes={"a": {}}))["queue_error"])
+        self.assertFalse(s.read(lambda: dict(queue_error=False, slurm_nodes={"a": {}}))["queue_error"])
+
+    def test_storage_reading(self):
+        import lab_metrics as metrics
+
+        disk = dict(path='/data', used=800, available=200)
+        reading = dict(path='/data', level='warn', available_bytes=190)
+        guard = dict(timestamp=time.time(), disks=dict(data=reading))
+        node = dict(storage=guard)
+        self.assertEqual(metrics._disk_usage(node, 'data', disk), (810, 190))
+        self.assertEqual(metrics.fmt_bytes(155420000000), '144.75 GiB')
+        reading['path'] = '/other'
+        self.assertEqual(metrics._disk_usage(node, 'data', disk), (800, 200))
+        reading['path'] = '/data'
+        guard['timestamp'] -= 180
+        self.assertEqual(metrics._disk_usage(node, 'data', disk), (800, 200))
+
+    def test_no_native_sources_on_nodes(self):
+        for role in ('head', 'standby', 'worker', 'edge'):
+            self.assertFalse(list((here / 'render' / role / 'opt/lab-slurm').glob('*.c')))
+
+    def test_content(self):
+        source = here / "source"
+        self.assertIn(
+            (source / "AGENTS.md").read_text().strip(), (source / "install-ai-rule.sh").read_text()
+        )
+        for name in (
+            "AGENTS.md",
+            "AGENT_SLURM_GUIDE.md",
+            "README_SLURM.md",
+            "nvidia-smi",
+            "lab_cuda_hook.c",
+        ):
+            directory = here / 'render/build-input/src/native' if name.endswith('.c') else source
+            body = (directory / name).read_text()
+            self.assertIn(d.VERSION, body)
+            self.assertNotIn("V0.1", body)
+            if name.startswith("AGENT"):
+                self.assertTrue(body.isascii())
+        self.assertNotIn("<script", d.sections("## <script>\nText", {}))
+
+
+class Queue(unittest.TestCase):
+    def test_single_query(self):
+        ctx = {"__file__": str(here / "source/lab-auto-learn.py"), "__name__": "test"}
+        with patch.dict(
+            sys.modules,
+            lab_slurm_gres=NS(query_slurm_gres_allocations=None),
+            lab_gpu_admit=NS(blocked=None),
+        ):
+            exec(Path(ctx["__file__"]).read_text(), ctx)
+        tag = "LAB_OWNER=alice;LAB_TARGET=auto;LAB_AUTO=1;LAB_KEY=" + "a" * 32 + ";LAB_MPS=1;"
+        line = (
+            "112|PD||N/A|4096M|u_alice|2|gres/shard:3|Resources|rtx5090|931|2023-12-14T12:00:00|25|7-00:00:00|"
+            + tag
+            + "|name"
+        )
+        with patch.dict(ctx, call=lambda *args: [line, line.replace("112|PD", "113|R")]):
+            rows, audit, pending = ctx["queue_snapshot"]()
+        self.assertEqual(set(rows), {"112", "113"})
+        self.assertEqual(set(audit), {"112"})
+        self.assertEqual(
+            pending,
+            "112|931|PD|u_alice|2023-12-14T12:00:00|rtx5090|gres/shard:3|25|7-00:00:00|N/A|Resources|"
+            + tag,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

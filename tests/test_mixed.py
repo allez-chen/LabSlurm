@@ -1,0 +1,73 @@
+import ast, math, time, tempfile, unittest, sys, json
+from unittest.mock import patch
+from pathlib import Path
+from types import SimpleNamespace
+src=Path(__file__).resolve().parent/'source'
+sys.path.insert(0,str(src))
+import lab_plan as plan
+import lab_auto as auto
+from lab_auto import signature
+def legacy_blocked(g):return g.get('legacy',False)
+WINDOW=300
+MAX_AGE=25
+WARMUP=120
+for item in ast.parse((src/'lab-dispatch-feed.py').read_text()).body:
+    if isinstance(item,ast.FunctionDef) and item.name in ('card','admission','qualify','summarize','reading'):
+        exec(compile(ast.Module(body=[item],type_ignores=[]),'feed','exec'))
+
+class Test(unittest.TestCase):
+    def sample(self,procs,ids=('5','6'),**opts):
+        gpu=dict(slurm_idx=0,slurm_pids=[dict(job_id=j,pid=1,type=t) for j,t in procs],
+                 mem_total_mib=32000,mem_used_mib=3000,power_w=70,power_limit_w=300,util_gpu=35)
+        slot=dict(used_shards=len(ids),user_jobs=[dict(id=j) for j in ids],**opts)
+        return card(gpu,slot,False)[3]
+    def test_modes(self):
+        self.assertEqual(self.sample([('5','C'),('6','M+C')]),3)
+        self.assertEqual(self.sample([('5','M+C'),('5','M+C+G'),('6','C+G')]),3)
+        self.assertEqual(self.sample([('5','M+C'),('6','M+C+G')]),1)
+        self.assertEqual(self.sample([('5','C'),('6','C+G')]),2)
+        self.assertEqual(self.sample([],()),0)
+    def test_unverified(self):
+        self.assertEqual(self.sample([('5','C'),('5','M+C')],('5',)),-1)
+        self.assertEqual(self.sample([('5','C')]),-1)
+        self.assertEqual(self.sample([('5','M+C'),('6','??')]),-1)
+        self.assertEqual(self.sample([('5','C'),('6','M+C')],exclusive=True),-1)
+        self.assertEqual(self.sample([('5','C'),('6','M+C')],hold_jids=[3]),-1)
+    def test_mixed_load(self):
+        g=dict(slurm_idx=0,uuid="x",util_gpu=50,mem_total_mib=32000,mem_used_mib=6000)
+        d=dict(gpus=[g],host_metrics=dict(cpu_pct=42, interval_s=15),mem_avail_gib=110,mem_total_gib=120)
+        r=(0,4,2,3,26000,80,300,50,33,60,50)
+        old={}
+        for i in range(21):
+            t=i*15
+            d['host_metrics']['sampled_at']=t
+            rows,old=qualify(d,[r],t,t,old,(1024,8,{}))
+            self.assertEqual(next(iter(old.values()))['status'],2 if i<8 else 1)
+            self.assertEqual(rows[0][-1],int(i==20))
+        self.assertEqual(admission([[i*15,10,80,70,30] for i in range(21)])[0],4)
+    def test_fit(self):
+        with tempfile.TemporaryDirectory() as root,patch.object(plan,'STATE',Path(root)):
+            def fit(mode,default=1,load=1,mps=True):
+                (Path(root)/'gpua.slots').write_text(f'v1 101 100 1\n0 2 2 {mode} 26000 100 300 20 32 100 20 0 10 15 32000 0 0 1 {load} 128000 89000 0 {default}\n')
+                return plan.read_fit('gpua',2,4,mps,102)
+            self.assertEqual(fit(1),1)
+            self.assertEqual(fit(2),.5)
+            self.assertEqual(fit(1,mps=False),.5)
+            self.assertEqual(fit(3),.5)
+            self.assertEqual(fit(2,default=0),0)
+            self.assertEqual(fit(3,load=2),0)
+            self.assertEqual(fit(3,load=4),0)
+            self.assertEqual(fit(-1),0)
+    def test_widen(self):
+        a,b='gpua','gpub'
+        q=dict(prefer='',wait=0,widths={a:3,b:3},unit=4,whole=False,mps=True)
+        f=lambda site,*rest: .5 if site==a else 1
+        self.assertEqual(plan.first_pass([a,b],q,100,f),[b])
+        self.assertEqual(plan.first_pass([a],q,100,f),[a])
+        self.assertEqual(plan.select(q,100,1,current=3,fit=f),([a,b],3))
+        q['widths'][b]=5
+        self.assertEqual(plan.select(q,100,1,current=3,fit=f,pressure={b:1}),([b],5))
+        self.assertEqual(plan.select(q,100,1,current=3,fit=f,disabled={b}),([a],3))
+        q.update(prefer=a,wait=120)
+        self.assertEqual(plan.select(q,100,1,current=3,fit=f),([a],3))
+if __name__=='__main__':unittest.main()

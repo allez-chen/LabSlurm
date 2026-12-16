@@ -1,0 +1,19 @@
+[Unit]
+Description=Read-only GPU process activity window for Slurm admission
+After=slurmd.service
+
+[Service]
+User=slurm
+Group=slurm
+RuntimeDirectory=lab-gpu-activity
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab_gpu_activity.py
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

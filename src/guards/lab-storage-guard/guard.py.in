@@ -1,0 +1,119 @@
+#!/usr/bin/python3
+"""Local disk policy. No changes without --apply. Units are decimal GB."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+
+GB = 10**9
+POOL_HOSTS = frozenset(("@@HEAD@@", "@@STANDBY@@", "@@WORKER@@"))
+MIGRATE_GB = 100
+NODES = @@DISKS@@
+SCTL = "/opt/lab-slurm/25.11.9/bin/scontrol"
+REPORT = Path("/run/lab-storage-guard/status.json")
+TAG = "lab_storage_low_"
+
+
+def policy(node):
+    n, data = NODES[node]
+    warn, stop = (200, 20) if node in POOL_HOSTS else (10 * n, 2 * n)
+    return {"system": ("/", 10, 2), "data": (data, warn, stop), "shared": ("/shared", 50, 10)}
+
+
+def level(available, warn, stop, *, inclusive_warning=False):
+    if available < stop * GB:
+        return "block"
+    return "warn" if available < warn * GB or (inclusive_warning and available == warn * GB) else "ok"
+
+
+def measure(node):
+    mounts = {line.split()[4] for line in Path("/proc/self/mountinfo").read_text().splitlines()}
+    disks = {}
+    for label, (path, warn, stop) in policy(node).items():
+        rec = dict(path=path, warn_gb=warn, stop_gb=stop)
+        try:
+            if path not in mounts:
+                raise OSError("mount missing")
+            fs = os.statvfs(path)
+            avail = fs.f_bavail * fs.f_frsize
+            pool_disk = label == "data" and node in POOL_HOSTS
+            rec.update(
+                available_bytes=avail, level=level(avail, warn, stop, inclusive_warning=pool_disk)
+            )
+            if pool_disk:
+                rec.update(migrate_gb=MIGRATE_GB, migration_due=avail < MIGRATE_GB * GB)
+        except OSError as e:
+            rec.update(level="unknown", error=str(e))
+        disks[label] = rec
+    return dict(node=node, timestamp=time.time(), disks=disks)
+
+
+def ctl(*args):
+    return subprocess.check_output([SCTL, *args], text=True, timeout=8)
+
+
+def current(node):
+    line = ctl("show", "node", node, "-o")
+    if not line.startswith("NodeName=" + node + " "):
+        raise ValueError("wrong node")
+    state = re.search(r"\bState=(\S+)", line).group(1)
+    reason = line.partition(" Reason=")[2].split(" [")[0].strip()
+    return state, reason
+
+
+def action(disks, state, reason):
+    flags = set(state.split("+"))
+    if flags - {"IDLE", "MIXED", "ALLOCATED", "COMPLETING", "DRAIN"}:
+        return ()
+    if not flags.intersection({"IDLE", "MIXED", "ALLOCATED"}):
+        return ()
+    blocked = [k for k, v in disks.items() if v["level"] == "block"]
+    if blocked:
+        if "DRAIN" in flags or reason not in ("", "None", "(null)"):
+            return ()
+        return ("State=DRAIN", "Reason=" + TAG + "_".join(blocked))
+    if (
+        "DRAIN" in flags
+        and re.fullmatch(TAG + r"(system|data|shared)(_(system|data|shared))*", reason)
+        and all(x["level"] in ("ok", "warn") for x in disks.values())
+    ):
+        return ("State=UNDRAIN",)
+    return ()
+
+
+def apply(report):
+    node = report["node"]
+    disks = report["disks"]
+    try:
+        prev = json.loads(REPORT.read_text())["disks"]
+    except (OSError, ValueError, KeyError):
+        prev = {}
+    tmp = REPORT.with_suffix(".new")
+    tmp.write_text(json.dumps(report))
+    os.chmod(tmp, 0o644)
+    tmp.replace(REPORT)
+    for key, d in disks.items():
+        if d["level"] != prev.get(key, {}).get("level"):
+            print(node, key, d, flush=True)
+    cmd = action(disks, *current(node))
+    if cmd and cmd == action(disks, *current(node)):
+        print(node, cmd, flush=True)
+        ctl("update", "NodeName=" + node, *cmd)
+        state, reason = current(node)
+        if ("DRAIN" in state.split("+")) != (cmd[0] == "State=DRAIN"):
+            raise RuntimeError("state change not confirmed: " + state + " " + reason)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("node", choices=NODES)
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args()
+    report = measure(args.node)
+    if args.apply:
+        apply(report)
+    else:
+        print(json.dumps(report))

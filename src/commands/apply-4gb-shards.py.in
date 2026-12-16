@@ -1,0 +1,461 @@
+#!/usr/bin/env python3
+"""Update drained nodes to the current inventory's 4 GiB shard layout.
+The historical two-model partition is split only when its second node is ready.
+Each server upgrades independently as soon as IT has 0 allocated non-root Slurm jobs:
+  - Running jobs on OTHER busy servers are never cancelled and their slurmd is NOT restarted.
+  - Only the idle server(s) being upgraded have their legacy-gpu-hold cancelled, slurmd restarted,
+    and legacy-gpu-hold immediately restored.
+  - Full cluster config backup + automatic rollback if any node or post-check fails.
+"""
+import hashlib, json, re, subprocess, sys, time
+from pathlib import Path
+
+sys.path.insert(0, "/opt/lab-slurm/web")
+import server
+
+SLURM_BIN = "/opt/lab-slurm/25.11.9/bin"
+NODES = @@NODE_ORDER@@
+FREEZE_FILE = Path("/run/lab-upgrade-freeze")
+
+TARGET_NODES = @@SHARD_MAP@@
+
+
+def read_current_shards_map():
+    cur = {}
+    txt = Path("/etc/slurm/slurm.conf").read_text(encoding="utf-8", errors="ignore")
+    for ln in txt.splitlines():
+        if not ln.startswith("NodeName="):
+            continue
+        mn = re.match(r"NodeName=(\S+)", ln)
+        ms = re.search(r"shard(?::[^:,\s]+)?:(\d+)", ln)
+        if mn and ms and mn.group(1) in TARGET_NODES:
+            cur[mn.group(1)] = int(ms.group(1))
+    return cur
+
+
+def all_nodes_at_4gb_and_synced(cur_shards):
+    if any(cur_shards.get(n) != TARGET_NODES[n]["shards"] for n in NODES):
+        return False
+    hashes = set()
+    for n in NODES:
+        r = server.call_node_userctl(n, {"action": "read_slurm_configs"})
+        if not r.get("ok"):
+            return False
+        hashes.add((r.get("slurm_sha256"), r.get("gres_sha256")))
+    return len(hashes) == 1
+
+
+def get_busy_user_nodes():
+    """Return {node: [job_desc, ...]} for every node currently holding allocations, including STOPPED non-root user jobs.
+    Pending (PD) jobs have no allocations on slurmd and must NOT deadlock a drained node from upgrading;
+    any PD jobs targeting upgraded nodes are rescaled cleanly after slurmctld reloads.
+    """
+    busy = {n: [] for n in NODES}
+    try:
+        sq_bin = (
+            "/opt/lab-slurm/wrappers/squeue"
+            if Path("/opt/lab-slurm/wrappers/squeue").exists()
+            else f"{SLURM_BIN}/squeue"
+        )
+        out = subprocess.check_output(
+            [sq_bin, "-h", "-o", "%i|%u|%j|%t|%N|%P|%R"],
+            text=True,
+            timeout=10,
+        )
+    except Exception:
+        return {n: ["squeue_error"] for n in NODES}
+
+    for ln in out.splitlines():
+        if not ln.strip():
+            continue
+        parts = ln.split("|")
+        if len(parts) < 6:
+            continue
+        jid, user, jname, st, nodelist, _part = parts[:6]
+        if user == "root" or jname.startswith("legacy-gpu-hold-"):
+            continue
+        if st in ("R", "CG", "S", "ST", "CF") or (st != "PD" and nodelist in NODES):
+            desc = f"{jid}({user}:{jname}:{st})"
+            for n in NODES:
+                if n in nodelist:
+                    busy[n].append(desc)
+
+    return {n: v for n, v in busy.items() if v}
+
+
+def get_node_states_map():
+    res = {}
+    try:
+        out = subprocess.check_output(
+            [f"{SLURM_BIN}/sinfo", "-h", "-N", "-o", "%N|%t"],
+            text=True,
+            timeout=8,
+        )
+        for ln in out.splitlines():
+            if "|" not in ln:
+                continue
+            n, st = ln.split("|", 1)
+            res[n.strip()] = st.strip().lower()
+    except Exception:
+        pass
+    return res
+
+
+def rescale_pending_jobs_for_ready_nodes(cur_shards, ready_nodes):
+    """If any PD job targets exclusively node(s) in ready_nodes with old coarse shard counts,
+    proportionally rescale its TresPerNode shard count to match the new 4 GiB shard scale.
+    """
+    ready_set = set(ready_nodes)
+    part_nodes = {"gpu-all": list(NODES), **@@PART_NODES@@}
+    try:
+        sc_out = subprocess.check_output(
+            [f"{SLURM_BIN}/scontrol", "show", "job", "-o"], text=True, timeout=10
+        )
+    except Exception:
+        return
+    for line in sc_out.splitlines():
+        if "JobState=PENDING" not in line:
+            continue
+        mu = re.search(r"\bUserId=([^\s(]+)", line)
+        if mu and mu.group(1) == "root":
+            continue
+        mj = re.search(r"\bJobId=(\d+)", line)
+        if not mj:
+            continue
+        jid = mj.group(1)
+        m_sh = re.search(r"\bTresPerNode=[^\s]*shard(?::[^:,\s]+)?:(\d+)", line)
+        if not m_sh:
+            m_sh = re.search(r"\bGRES=[^\s]*shard(?::[^:,\s]+)?:(\d+)", line)
+        if not m_sh:
+            continue
+        old_k = int(m_sh.group(1))
+        mr = re.search(r"\bReqNodeList=(\S+)", line)
+        mp = re.search(r"\bPartition=(\S+)", line)
+        req_nl = mr.group(1) if mr else ""
+        part_s = mp.group(1) if mp else ""
+        targets = {n for n in NODES if n in req_nl}
+        if not targets and part_s:
+            for p in part_s.split(","):
+                targets.update(part_nodes.get(p.strip(), []))
+        if not targets or not targets.issubset(ready_set):
+            continue
+        n0 = sorted(targets)[0]
+        t0 = TARGET_NODES[n0]
+        old_spg = max(1, cur_shards.get(n0, t0["shards"]) // t0["gpus"])
+        new_spg = t0["shards"] // t0["gpus"]
+        if new_spg > old_spg and 0 < old_k < old_spg:
+            scale = new_spg // old_spg
+            new_k = min(new_spg - 1, old_k * scale)
+            if new_k != old_k:
+                subprocess.run(
+                    [
+                        f"{SLURM_BIN}/scontrol",
+                        "update",
+                        f"JobId={jid}",
+                        f"TresPerNode=gres:shard:{new_k}",
+                    ],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=8,
+                )
+
+
+def existing_partitions():
+    txt = Path("/etc/slurm/slurm.conf").read_text(encoding="utf-8", errors="ignore")
+    return set(re.findall(r"^PartitionName=(\S+)", txt, flags=re.M))
+
+
+def get_partition_states():
+    out = subprocess.check_output(
+        [f"{SLURM_BIN}/scontrol", "show", "partition", "-o"],
+        text=True,
+        timeout=8,
+    )
+    res = {}
+    for ln in out.splitlines():
+        mp = re.search(r"\bPartitionName=(\S+)", ln)
+        ms = re.search(r"\bState=(\S+)", ln)
+        if mp and ms:
+            res[mp.group(1)] = ms.group(1)
+    return res
+
+
+def set_and_verify_partition_state(part, desired_state):
+    subprocess.run(
+        [f"{SLURM_BIN}/scontrol", "update", f"PartitionName={part}", f"State={desired_state}"],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=8,
+    )
+    actual = get_partition_states().get(part, "")
+    if actual.upper() != desired_state.upper():
+        raise RuntimeError(
+            f"partition {part} state verification failed: expected {desired_state}, got {actual!r}"
+        )
+
+
+def set_partitions_state(parts, state):
+    for p in parts:
+        subprocess.run(
+            [f"{SLURM_BIN}/scontrol", "update", f"PartitionName={p}", f"State={state}"],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+        )
+
+
+def build_incremental_configs(cur_shards, ready_nodes):
+    new_shards = dict(cur_shards)
+    for n in ready_nodes:
+        new_shards[n] = TARGET_NODES[n]["shards"]
+    upgraded_set = {n for n in NODES if new_shards.get(n) == TARGET_NODES[n]["shards"]}
+
+    prices = {TARGET_NODES[n]['partition']: TARGET_NODES[n]['shard_w'] for n in upgraded_set}
+    if len(upgraded_set) == len(NODES):
+        prices['gpu-all'] = '@@GLOBAL_SHARD_PRICE@@'
+
+    # Build gres.conf keeping GPU Type unchanged
+    gres_lines = ["AutoDetect=nvml"]
+    for n in NODES:
+        t = TARGET_NODES[n]
+        gres_lines.append(f"NodeName={n} Name=gpu Type={t['type']} File={t['devs']}")
+        gres_lines.append(f"NodeName={n} Name=shard Count={new_shards[n]} File={t['devs']}")
+    new_gres = "\n".join(gres_lines) + "\n"
+
+    # Build slurm.conf modifying ONLY upgraded_set nodes/partitions
+    lines = Path("/etc/slurm/slurm.conf").read_text(encoding="utf-8").splitlines()
+    out = []
+    has_rtx5090d_part = False
+    for ln in lines:
+        if ln.startswith("NodeName="):
+            m = re.match(r"NodeName=(\S+)", ln)
+            if m and m.group(1) in ready_nodes:
+                n = m.group(1)
+                ln = re.sub(r",shard:\d+", f",shard:{new_shards[n]}", ln)
+        elif ln.startswith("PartitionName="):
+            m = re.match(r"PartitionName=(\S+)", ln)
+            pname = m.group(1) if m else ""
+            if pname == TARGET_NODES["@@EDGE@@"]["partition"]:
+                has_rtx5090d_part = True
+            if (
+                pname == TARGET_NODES["@@HEAD@@"]["partition"]
+                and "@@EDGE@@" in upgraded_set
+            ):
+                ln = re.sub(
+                    r"\bNodes=(?:@@HEAD@@,@@EDGE@@|@@EDGE@@,@@HEAD@@)\b",
+                    "Nodes=@@HEAD@@",
+                    ln,
+                )
+            if pname in prices:
+                ln = re.sub(r"GRES/shard=[0-9.]+", f"GRES/shard={prices[pname]}", ln)
+        out.append(ln)
+
+    if "@@EDGE@@" in upgraded_set and not has_rtx5090d_part:
+        out.append('@@EDGE_PARTITION_LINE@@')
+    new_slurm = "\n".join(out) + "\n"
+    return new_slurm, new_gres, upgraded_set
+
+
+def main():
+    status_only = "--status" in sys.argv
+    cur_shards = read_current_shards_map()
+
+    if all_nodes_at_4gb_and_synced(cur_shards):
+        print("ALL_NODES_4GB_SHARDS=YES")
+        if not status_only:
+            subprocess.run(
+                ["systemctl", "disable", "--now", "lab-4gb-shard-upgrade.timer"], check=False
+            )
+        return
+
+    busy = get_busy_user_nodes()
+    pending = [n for n in NODES if cur_shards.get(n) != TARGET_NODES[n]["shards"]]
+    ready = [n for n in pending if n not in busy]
+
+    if status_only:
+        nst = get_node_states_map()
+        print(f"ALL_NODES_4GB_SHARDS=NO | PENDING={pending} | READY_NOW={ready}")
+        for n in NODES:
+            t = TARGET_NODES[n]
+            c_per = cur_shards.get(n, 0) // t["gpus"]
+            t_per = t["shards"] // t["gpus"]
+            d_tag = " [DRAINING]" if ("drain" in nst.get(n, "") or "drng" in nst.get(n, "")) else ""
+            if cur_shards.get(n) == t["shards"]:
+                print(f"  {n:18s}: UPGRADED ({t_per} shards/card, total {t['shards']}){d_tag}")
+            elif n in ready:
+                print(f"  {n:18s}: READY_NOW ({c_per} -> {t_per} shards/card){d_tag}")
+            else:
+                print(
+                    f"  {n:18s}: WAITING_ON_JOBS{d_tag} ({c_per} -> {t_per} shards/card) | {', '.join(busy.get(n, []))}"
+                )
+        return
+
+    if not ready:
+        return
+
+    # Phase 1: Snapshot all configured nodes' current configs before mutating anything
+    backups = {}
+    for n in NODES:
+        r = server.call_node_userctl(n, {"action": "read_slurm_configs"})
+        if not r.get("ok") or not r.get("slurm_conf") or not r.get("gres_conf"):
+            sys.stderr.write(f"[4gb-upgrade] preflight read_slurm_configs failed on {n}: {r}\n")
+            sys.exit(1)
+        backups[n] = {"slurm_conf": r["slurm_conf"], "gres_conf": r["gres_conf"]}
+    bdir = Path("/var/backups")
+    bdir.mkdir(parents=True, exist_ok=True)
+    (bdir / f"lab-slurm-pre4gb-{int(time.time())}.json").write_text(
+        json.dumps({"ts": time.time(), "ready_nodes": ready, "nodes": backups}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    ex_parts = existing_partitions()
+    orig_part_states = get_partition_states()
+    freeze_parts = sorted(
+        {TARGET_NODES[n]["partition"] for n in ready if TARGET_NODES[n]["partition"] in ex_parts}
+    )
+    modified_nodes = []
+    upgraded_ok = False
+    try:
+        # Phase 2: Freeze submission & drain ready_nodes with strict verification & re-check 0 running user jobs
+        FREEZE_FILE.write_text(f"{int(time.time())}\n", encoding="utf-8")
+        FREEZE_FILE.chmod(0o644)
+        for n in ready:
+            subprocess.run(
+                [
+                    f"{SLURM_BIN}/scontrol",
+                    "update",
+                    f"NodeName={n}",
+                    "State=DRAIN",
+                    "Reason=applying_4gb_shards",
+                ],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=8,
+            )
+        for p in freeze_parts:
+            set_and_verify_partition_state(p, "INACTIVE")
+
+        busy_now = get_busy_user_nodes()
+        ready = [n for n in ready if n not in busy_now]
+        if not ready:
+            sys.stderr.write(
+                "[4gb-upgrade] ready node(s) became busy during freeze; aborting cleanly.\n"
+            )
+            return
+
+        # Cancel ONLY legacy-gpu-hold placeholders on the idle ready_nodes being upgraded
+        hold_out = subprocess.check_output(
+            [f"{SLURM_BIN}/squeue", "-h", "-o", "%i|%j"], text=True, timeout=10
+        ).splitlines()
+        ready_hold_names = {f"legacy-gpu-hold-{n}" for n in ready}
+        to_cancel = [
+            ln.split("|")[0]
+            for ln in hold_out
+            if "|" in ln and ln.split("|")[1].strip() in ready_hold_names
+        ]
+        if to_cancel:
+            subprocess.run([f"{SLURM_BIN}/scancel", *to_cancel], check=False)
+            time.sleep(0.5)
+
+        # Phase 3: Build & push incremental configs (register BEFORE mutating so mid-node failures roll back!)
+        new_slurm, new_gres, upgraded_set = build_incremental_configs(cur_shards, ready)
+        exp_slurm_sha = hashlib.sha256(new_slurm.encode("utf-8")).hexdigest()
+        exp_gres_sha = hashlib.sha256(new_gres.encode("utf-8")).hexdigest()
+
+        for n in NODES:
+            modified_nodes.append(n)
+            r = server.call_node_userctl(
+                n,
+                {
+                    "action": "apply_slurm_configs",
+                    "gres_conf": new_gres,
+                    "slurm_conf": new_slurm,
+                    "restart_slurmd": (n in ready),
+                    "restart_slurmctld": (n == "@@STANDBY@@"),
+                },
+            )
+            if not r.get("ok"):
+                raise RuntimeError(f"apply_slurm_configs failed on {n}: {r}")
+
+        # Restart primary slurmctld so new shard counts for ready_nodes take effect (never disturbs busy nodes)
+        subprocess.run(["systemctl", "restart", "slurmctld"], check=True)
+        time.sleep(1.5)
+        subprocess.run([f"{SLURM_BIN}/scontrol", "reconfigure"], check=False, timeout=10)
+        rescale_pending_jobs_for_ready_nodes(cur_shards, ready)
+
+        # Phase 4: Verify cluster config parity & ready_nodes health (always RESUME upgraded ready_nodes)
+        for n in NODES:
+            vr = server.call_node_userctl(n, {"action": "read_slurm_configs"})
+            if vr.get("slurm_sha256") != exp_slurm_sha or vr.get("gres_sha256") != exp_gres_sha:
+                raise RuntimeError(f"post-upgrade hash mismatch on {n}")
+
+        for n in ready:
+            subprocess.run(
+                [f"{SLURM_BIN}/scontrol", "update", f"NodeName={n}", "State=RESUME"],
+                check=False,
+                timeout=8,
+            )
+            time.sleep(0.5)
+            st_out = (
+                subprocess.check_output(
+                    [f"{SLURM_BIN}/sinfo", "-h", "-n", n, "-o", "%t"], text=True, timeout=8
+                )
+                .strip()
+                .lower()
+            )
+            if "inval" in st_out or "drain" in st_out or "drng" in st_out or "down" in st_out:
+                raise RuntimeError(f"upgraded node {n} stuck in state {st_out!r}")
+
+        upgraded_ok = True
+        print(
+            f"UPGRADED_NODES_TO_4GB_OK: {','.join(ready)} | TOTAL_UPGRADED={len(upgraded_set)}/{len(NODES)}"
+        )
+        if len(upgraded_set) == len(NODES):
+            subprocess.run(
+                ["systemctl", "disable", "--now", "lab-4gb-shard-upgrade.timer"], check=False
+            )
+            print("ALL_NODES_4GB_SHARDS=YES")
+    except Exception as e:
+        sys.stderr.write(
+            f"[4gb-upgrade] ERROR: {e}; rolling back {len(modified_nodes)} modified node(s)...\n"
+        )
+        for n in reversed(modified_nodes):
+            rb = server.call_node_userctl(
+                n,
+                {
+                    "action": "restore_slurm_configs",
+                    "slurm_conf": backups[n]["slurm_conf"],
+                    "gres_conf": backups[n]["gres_conf"],
+                    "restart_slurmd": (n in ready),
+                    "restart_slurmctld": (n == "@@STANDBY@@"),
+                },
+            )
+            sys.stderr.write(f"[4gb-upgrade] rollback {n}: {rb}\n")
+        if modified_nodes:
+            subprocess.run(["systemctl", "restart", "slurmctld"], check=False)
+            for n in modified_nodes:
+                vr = server.call_node_userctl(n, {"action": "read_slurm_configs"})
+                exp_s = hashlib.sha256(backups[n]["slurm_conf"].encode("utf-8")).hexdigest()
+                exp_g = hashlib.sha256(backups[n]["gres_conf"].encode("utf-8")).hexdigest()
+                ok_rb = vr.get("slurm_sha256") == exp_s and vr.get("gres_sha256") == exp_g
+                sys.stderr.write(
+                    f"[4gb-upgrade] rollback verify {n}: {'OK' if ok_rb else 'MISMATCH'}\n"
+                )
+        sys.exit(1)
+    finally:
+        for p in sorted(existing_partitions() | set(orig_part_states)):
+            if upgraded_ok and p in freeze_parts:
+                target_st = "UP"
+            else:
+                target_st = orig_part_states.get(p, "UP")
+            set_partitions_state([p], target_st)
+        FREEZE_FILE.unlink(missing_ok=True)
+        subprocess.run(["/opt/lab-slurm/lab-legacy-gpu-guard.py"], check=False)
+
+
+if __name__ == "__main__":
+    main()

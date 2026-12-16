@@ -1,0 +1,11 @@
+[Unit]
+Description=Report local GPU telemetry and sync across cluster controllers
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=slurm
+Group=slurm
+ExecStartPre=+/usr/bin/python3 /opt/lab-slurm/bin/lab-gpu-probe.py --sync-gres-map
+ExecStart=/usr/bin/python3 /opt/lab-slurm/bin/lab-gpu-probe.py @@LOCAL_NODE@@
+ExecStartPost=+/usr/bin/python3 /opt/lab-slurm/bin/lab-gpu-probe.py --sync-cluster @@LOCAL_NODE@@

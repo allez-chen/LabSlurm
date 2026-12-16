@@ -1,0 +1,15 @@
+[Unit]
+Description=Slurm personal notifications mirror
+After=network-online.target
+[Service]
+Type=oneshot
+User=slurm
+Group=slurm
+WorkingDirectory=/var/lib/lab-job-mail
+LoadCredential=mirror:/etc/lab-slurm-email/mirror
+ExecStart=/usr/bin/python3 -I -B /opt/lab-slurm/bin/mirror.py
+ProtectSystem=full
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+TimeoutStartSec=120

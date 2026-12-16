@@ -1,0 +1,10 @@
+[Unit]
+Description=Run Slurm HA state sync every 15s
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=15s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Minimal RFC 5905 NTPv4 LAN-only responder on @@HEAD_IP@@:123.
+Allows peer lab servers behind proxies/TUN to stay sub-millisecond synchronized
+to @@HEAD@@'s upstream-synced system clock via standard systemd-timesyncd.
+Dynamically checks upstream sync status and signals LI=3/Stratum=16 if unsynced.
+"""
+import os, socket, struct, subprocess, sys, time
+
+NTP_DELTA = 2208988800
+BIND_IP = "@@HEAD_IP@@"
+BIND_PORT = 123
+REF_ID_SYNCED = socket.inet_aton(BIND_IP)
+REF_ID_INIT = b"INIT"
+ROOT_DELAY = int(0.004 * 65536)
+ROOT_DISP = int(0.008 * 65536)
+
+_SYNC_CACHE = {"ts": 0.0, "synced": True}
+
+
+def is_upstream_synced(now_ts):
+    if now_ts - _SYNC_CACHE["ts"] < 15.0:
+        return _SYNC_CACHE["synced"]
+    synced = os.path.exists("/run/systemd/timesync/synchronized")
+    if not synced:
+        try:
+            out = (
+                subprocess.check_output(
+                    ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+                    text=True,
+                    timeout=2,
+                    stderr=subprocess.DEVNULL,
+                )
+                .strip()
+                .lower()
+            )
+            synced = out == "yes"
+        except Exception:
+            synced = False
+    _SYNC_CACHE["ts"] = now_ts
+    _SYNC_CACHE["synced"] = synced
+    return synced
+
+
+def to_ntp_parts(unix_ts):
+    ntp_ts = unix_ts + NTP_DELTA
+    sec = int(ntp_ts) & 0xFFFFFFFF
+    frac = int((ntp_ts - int(ntp_ts)) * (1 << 32)) & 0xFFFFFFFF
+    return sec, frac
+
+
+def main():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((BIND_IP, BIND_PORT))
+    while True:
+        try:
+            req, addr = sock.recvfrom(1024)
+            rx_ts = time.time()
+            src_ip = addr[0]
+            if not (src_ip.startswith("@@LAN_PREFIX@@") or src_ip == "127.0.0.1"):
+                continue
+            if len(req) < 48:
+                continue
+            vn = (req[0] >> 3) & 0x7
+            if vn not in (3, 4):
+                vn = 4
+            synced = is_upstream_synced(rx_ts)
+            li = 0 if synced else 3
+            stratum = 3 if synced else 16
+            ref_id = REF_ID_SYNCED if synced else REF_ID_INIT
+            first_byte = (li << 6) | (vn << 3) | 4  # Mode=4 (server)
+            poll = req[2]
+            ref_sec, ref_frac = to_ntp_parts(rx_ts - 1.0)
+            rx_sec, rx_frac = to_ntp_parts(rx_ts)
+            tx_sec, tx_frac = to_ntp_parts(time.time())
+            hdr = struct.pack(
+                "!BBBbII4s", first_byte, stratum, poll, -20, ROOT_DELAY, ROOT_DISP, ref_id
+            )
+            ref_b = struct.pack("!II", ref_sec, ref_frac)
+            orig_b = req[40:48]
+            rx_b = struct.pack("!II", rx_sec, rx_frac)
+            tx_b = struct.pack("!II", tx_sec, tx_frac)
+            sock.sendto(hdr + ref_b + orig_b + rx_b + tx_b, addr)
+        except Exception as e:
+            sys.stderr.write(f"[lab-lan-ntp] error: {e}\n")
+            time.sleep(0.05)
+
+
+if __name__ == "__main__":
+    main()

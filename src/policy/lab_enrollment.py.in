@@ -1,0 +1,253 @@
+"""Node-local account operations for the authenticated, forced-command receiver.
+
+Only a new login can be provisioned. Binding two existing logins never invokes
+useradd, groupadd, chpasswd or any other account mutation command.
+"""
+
+import fcntl
+import grp
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import tempfile
+from pathlib import Path
+
+import lab_account_links as links
+
+LOCK = Path('/run/lab-node-create.lock')
+LOCAL = Path('/var/lib/lab-share-local')
+HOME = Path('/home')
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+NEW_FILE = os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW
+PASSWORD_HASH = re.compile(r'\$6\$(?:rounds=[0-9]+\$)?[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}')
+
+
+def _lookup(getter, key):
+    try:
+        return getter(key)
+    except KeyError:
+        return None
+
+
+def _pool_path(node, pools):
+    if node not in pools:
+        return None
+    raw = Path('/run/lab-share-guard') / pools[node][0] / 'raw'
+    mounts = Path('/proc/self/mountinfo').read_text().splitlines()
+    if not any(line.split()[4] == str(raw) and ' - ext4 ' in line for line in mounts):
+        raise ValueError('shared storage guard unavailable')
+    return raw
+
+
+def check_name(req, node, pools):
+    name = req.get('username')
+    if not isinstance(name, str) or not links.NAME.fullmatch(name):
+        return dict(ok=False, error='invalid login name')
+    account = _lookup(pwd.getpwnam, name)
+    exists = account is not None or _lookup(grp.getgrnam, name) is not None
+    used = {i for record in pwd.getpwall() for i in (record.pw_uid, record.pw_gid)}
+    used.update(group.gr_gid for group in grp.getgrall())
+    result = dict(ok=True, exists=exists, used_ids=sorted(i for i in used if i >= 2000))
+    if req.get('registry'):
+        pool = _pool_path(node, pools)
+        result.update(
+            registry=1,
+            local=(
+                dict(user=account.pw_name, uid=account.pw_uid, gid=account.pw_gid) if account else None
+            ),
+            home_exists=os.path.lexists(HOME / name),
+            storage_exists=bool(pool and os.path.lexists(pool / name)),
+        )
+    return result
+
+
+def check_registration(req, node, users):
+    """Repeat the controller's checks while the node writer lock is held."""
+    name, uid, purpose = req.get('username'), req.get('uid'), req.get('purpose')
+    if purpose not in ('new', 'register_local') or not links.valid_new_name(name):
+        raise ValueError('invalid account request')
+    if type(uid) is not int or not links.FIRST_UID <= uid < links.UID_LIMIT:
+        raise ValueError('invalid account number')
+    if type(req.get('grant_sudo', False)) is not bool:
+        raise ValueError('invalid sudo flag')
+    if not isinstance(req.get('pw_hash'), str) or not PASSWORD_HASH.fullmatch(req['pw_hash']):
+        raise ValueError('invalid password hash')
+    keys = links.authorized_keys(req.get('ssh_key', ''))
+    if os.path.lexists(HOME / name):
+        raise ValueError('home already exists')
+    for owner, members in users.items():
+        if any(uid in (v['uid'], v['gid']) for v in members.values()):
+            raise ValueError('allocated identity')
+        names = {owner.lower()} | {v['user'].lower() for v in members.values()}
+        if name.lower() in names and (purpose != 'register_local' or owner != name or node in members):
+            raise ValueError('existing login')
+    # NSS lookup and enumeration can return different results, e.g. with LDAP.
+    if any(
+        _lookup(fn, val) is not None
+        for fn, val in (
+            (pwd.getpwnam, name),
+            (pwd.getpwuid, uid),
+            (grp.getgrnam, name),
+            (grp.getgrgid, uid),
+        )
+    ) or any(u.pw_gid == uid for u in pwd.getpwall()):
+        raise ValueError('login or account number is in use')
+    return name, uid, keys
+
+
+def _owned_dir(path, uid, parent=None):
+    fd = os.open(path, DIR_FLAGS, dir_fd=parent)
+    if os.fstat(fd).st_uid != uid:
+        os.close(fd)
+        raise ValueError('unexpected directory owner')
+    return fd
+
+
+def _prepare_home(name, uid, ssh_keys):
+    """Operate on the freshly created home by descriptor, before password activation."""
+    home = _owned_dir(HOME / name, uid)
+    try:
+        os.fchmod(home, 0o750)
+        if not ssh_keys:
+            return
+        created = False
+        try:
+            os.mkdir('.ssh', mode=0o700, dir_fd=home)
+            created = True
+        except FileExistsError:
+            pass
+        ssh = _owned_dir('.ssh', 0 if created else uid, home)
+        try:
+            os.fchmod(ssh, 0o700)
+            with os.fdopen(os.open('authorized_keys', NEW_FILE, 0o600, dir_fd=ssh), 'w') as keys:
+                keys.write(ssh_keys + '\n')
+                keys.flush()
+                os.fchmod(keys.fileno(), 0o600)
+                os.fchown(keys.fileno(), uid, uid)
+            if created:
+                os.fchown(ssh, uid, uid)
+        finally:
+            os.close(ssh)
+    finally:
+        os.close(home)
+
+
+def _mark_local(name, uid):
+    LOCAL.mkdir(mode=0o700, exist_ok=True)
+    st = LOCAL.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        raise ValueError('unsafe local account directory')
+    with tempfile.NamedTemporaryFile(dir=LOCAL, mode='w', delete=False) as fp:
+        try:
+            fp.write(str(uid))
+            fp.flush()
+            os.replace(fp.name, LOCAL / (name + '.uid'))
+        finally:
+            Path(fp.name).unlink(missing_ok=True)
+
+
+def create(req, node, path):
+    name, uid, keys = check_registration(req, node, links.read_users(path))
+    subprocess.run(['/usr/sbin/groupadd', '-g', str(uid), name], check=True)
+    try:
+        subprocess.run(
+            [
+                '/usr/sbin/useradd',
+                '-m',
+                '-d',
+                str(HOME / name),
+                '-u',
+                str(uid),
+                '-g',
+                str(uid),
+                '-s',
+                '/bin/bash',
+                name,
+            ],
+            check=True,
+        )
+    except subprocess.CalledProcessError:
+        group = _lookup(grp.getgrnam, name)
+        if (
+            group
+            and group.gr_gid == uid
+            and not group.gr_mem
+            and _lookup(pwd.getpwnam, name) is None
+            and not any(u.pw_gid == uid for u in pwd.getpwall())
+        ):
+            subprocess.run(['/usr/sbin/groupdel', name], check=False)
+        raise
+
+    account = pwd.getpwnam(name)
+    if account.pw_uid != uid or account.pw_gid != uid or account.pw_dir != str(HOME / name):
+        raise ValueError('unexpected new identity')
+    _prepare_home(name, uid, keys)
+    if req.get('grant_sudo'):
+        subprocess.run(['/usr/sbin/usermod', '-aG', 'sudo', name], check=True)
+    # Avoid placing credential data in process arguments or subprocess diagnostics.
+    subprocess.run(
+        ['/usr/sbin/chpasswd', '-e'], input=f"{name}:{req['pw_hash']}\n", text=True, check=True
+    )
+    if req['purpose'] == 'new':
+        _mark_local(name, uid)
+    subprocess.run(
+        ['/usr/bin/systemctl', 'start', 'lab-gpu-probe.service'],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return dict(ok=True, username=name, uid=uid)
+
+
+def _sync(req, path, node):
+    if not links.verify_update(req, path, node):
+        return dict(ok=False, error='invalid binding or stale revision')
+    # Replicate only the validated membership change. Hosts may have independent metadata.
+    data = json.loads(path.read_bytes())
+    if links.digest(data['users']) != req['expected']:
+        return dict(ok=False, error='stale revision')
+    data['users'] = req['data']['users']
+    if 'updated_at' in req['data']:
+        data['updated_at'] = req['data']['updated_at']
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode='w', encoding='utf8', delete=False) as fp:
+        try:
+            json.dump(data, fp, ensure_ascii=False, indent=2)
+            fp.flush()
+            os.fchmod(fp.fileno(), 0o644)
+            os.fsync(fp.fileno())
+            os.replace(fp.name, path)
+        finally:
+            Path(fp.name).unlink(missing_ok=True)
+    directory = os.open(path.parent, DIR_FLAGS)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+    return dict(ok=True)
+
+
+def receive(req, path, node, pools):
+    if os.getuid() or os.geteuid() or node not in links.NODES or links.WINDOW.exists():
+        return dict(ok=False, error='receiver unavailable')
+    action = req.get('action')
+    if action == 'link_status':
+        return links.node_status(path, node, req)
+    if action == 'check_new_user':
+        return check_name(req, node, pools)
+    if action == 'link_refresh':
+        res = subprocess.run(['/usr/bin/systemctl', 'start', 'lab-share-guard.service'], timeout=15)
+        return dict(ok=res.returncode == 0)
+    with LOCK.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if links.WINDOW.exists():
+            return dict(ok=False, error='maintenance')
+        if action == 'sync_bindings':
+            return _sync(req, path, node)
+        if action == 'link_pool':
+            return links.pool_update(req, path, node, pools)
+        if action == 'create_user':
+            return create(req, node, path)
+    return dict(ok=False, error='unsupported account operation')

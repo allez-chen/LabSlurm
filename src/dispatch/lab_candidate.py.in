@@ -1,0 +1,442 @@
+"""Per-node credential checks, with non-persistent directory probes for declared MPS outputs."""
+
+import concurrent.futures
+import time
+import sys
+import json
+import os
+import pwd
+import re
+import shutil
+import stat
+import subprocess
+
+import lab_route as route
+import lab_output_check as outputs
+import lab_input_check as inputs
+
+HOST = @@NODE_IPS@@
+DEFAULT_PATH = "/opt/lab-slurm/wrappers:/opt/lab-slurm/25.11.9/bin:/opt/lab-slurm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+MPS_OK = {'paired', 'deferred', 'mps_local'}
+REASONS = {
+    "paired": "account + MPS checks passed",
+    "deferred": "new or templated output: creation test deferred to routed destination at launch",
+    "storage": "output storage full, read-only or quota exhausted",
+    "io": "output probe I/O or cleanup failure",
+    "mps_local": "MPS runtime access pending launch-time grants; check local inputs",
+    "preview_output": "MPS output not currently writable; run --preflight-only for shared ACL preparation",
+    "mps_output": "MPS cannot create in a declared output directory; check --out-dir ownership and ACLs",
+    "ok": "ready",
+    "binding": "verify the linked account at /bind",
+    "cwd": "cannot enter working directory",
+    "executable": "executable unavailable or not executable",
+    "script": "entry script missing or unreadable",
+    "log": "log path not writable",
+    "output": "output directory not writable",
+    "input": "declared input not accessible",
+    "input_changed": "required input changed between account and MPS checks; retry preflight",
+    "timeout": "permission check timed out",
+    "offline": "permission service unavailable",
+}
+for _i in range(1, inputs.MAX_FILES + 1):
+    for _kind, _reason in (
+        ('input_missing', 'required input missing or unresolved'),
+        ('input_type', 'expected a regular file, not a directory or special file'),
+        ('input_read', 'bound account cannot open input for reading'),
+        (
+            'mps_input',
+            'account can open input but MPS cannot; check parent traversal and file read ACLs',
+        ),
+    ):
+        REASONS[f'{_kind}:{_i}'] = _reason
+
+
+def entry(args):
+    # Do not interpret shell strings, expand variables or forward arbitrary arguments.
+    if len(args) > 1 and re.fullmatch(r"python[0-9.mt]*|bash|sh|zsh", os.path.basename(args[0])):
+        for arg in args[1:]:
+            if arg in {"-u", "-B", "-I", "-O", "-E", "-s", "-S", "-x", "-e", "--"}:
+                continue
+            return "" if arg.startswith("-") else arg
+    return ""
+
+
+def request_check(broker, data):
+    """Retry only an explicit controller refusal, never an ambiguous response or sbatch."""
+    payload = json.dumps(data)
+    for delay in (1, 2, 3, 0):
+        try:
+            return subprocess.run(
+                [broker, "--check-nodes"],
+                input=payload,
+                text=True,
+                capture_output=True,
+                timeout=14,
+                check=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            refused = "当前没有可接单的主控制器，未提交新作业" in (exc.stderr or "")
+            if not refused or not delay or exc.stdout:
+                if exc.stderr:
+                    print(exc.stderr.strip(), file=sys.stderr)
+                raise
+            print(
+                "[lab-submit] Waiting for the active controller before checking access.",
+                file=sys.stderr,
+                flush=True,
+            )
+            time.sleep(delay)
+
+
+def eligible(broker, nodes, args, outputs, cmd, mps_nodes=()):
+    extra = (args.extra_dirs or "") + ":" + os.environ.get("LAB_MPS_EXTRA_DIRS", "")
+    data = dict(
+        nodes=nodes,
+        mps_nodes=list(mps_nodes),
+        probe='preview' if args.dry_run else 'check',
+        cwd=os.getcwd(),
+        exe=cmd[0],
+        script=entry(cmd),
+        output=args.output or "slurm-%j.out",
+        dirs=outputs,
+        inputs=list(dict.fromkeys(os.path.abspath(s.strip()) for s in extra.split(":") if s.strip())),
+        files=getattr(args, 'required_files', []),
+        environment={"PATH": os.environ.get("PATH", "")},
+    )
+    try:
+        res = request_check(broker, data)
+        report = json.loads(res.stdout)
+        if (
+            not isinstance(report, dict)
+            or set(report) != set(nodes)
+            or any(not isinstance(reason, str) or reason not in REASONS for reason in report.values())
+        ):
+            raise ValueError
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit("[lab-submit] Candidate checks unavailable. No submission.") from exc
+    for node in nodes:
+        code = report[node]
+        label = ''
+        if ':' in code:
+            index = int(code.rsplit(':', 1)[1])
+            labels = getattr(args, 'file_labels', [])
+            label = labels[index - 1] if index <= len(labels) else f'input #{index}'
+        print("[lab-submit] Check", node, (label + ' · ' if label else '') + REASONS[code], flush=True)
+    accepted = set(MPS_OK)
+    if args.dry_run:
+        accepted.add("preview_output")
+    return [
+        node
+        for node in nodes
+        if (report[node] in accepted if node in mps_nodes else report[node] == 'ok')
+    ]
+
+
+def relay(node, request):
+    local = ["/usr/bin/python3", "-ISB", "/usr/libexec/lab-node-userctl"]
+    ssh = [
+        "/usr/bin/ssh",
+        "-T",
+        "-i",
+        "/etc/slurm/cluster_admin_ed25519",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "UserKnownHostsFile=/etc/slurm/cluster_known_hosts",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=3",
+        "root@" + HOST[node],
+    ]
+    try:
+        reply = subprocess.run(
+            local if node == route.local() else ssh,
+            input=json.dumps(request),
+            text=True,
+            capture_output=True,
+            timeout=6,
+            check=True,
+        )
+        data = json.loads(reply.stdout)
+        code = data.get("check")
+        if data.get("node") == node and data.get("ok") is True and code in REASONS:
+            return code
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except (AttributeError, KeyError, TypeError, ValueError, OSError, subprocess.SubprocessError):
+        pass
+    return "offline"
+
+
+def inspect_nodes(origin, login, uid, text):
+    if len(text) > 48000:
+        raise ValueError
+    owner, allowed = route.resolve(origin, login, uid)
+    data = json.loads(text)
+    nodes = data["nodes"]
+    if (
+        not isinstance(nodes, list)
+        or not 1 <= len(nodes) <= len(HOST)
+        or len(set(nodes)) != len(nodes)
+        or any(n not in allowed for n in nodes)
+    ):
+        raise ValueError
+    mps_nodes = data.get("mps_nodes", [])
+    probe = data.get("probe", "preview")
+    if (
+        not isinstance(mps_nodes, list)
+        or len(mps_nodes) > len(nodes)
+        or any(n not in nodes for n in mps_nodes)
+        or probe not in ("preview", "check")
+    ):
+        raise ValueError
+    # Only relay the defined schema to forced-command receivers.
+    fields = {k: data[k] for k in ("exe", "script", "cwd", "output", "inputs", "dirs")}
+    fields['files'] = inputs.validate(data.get('files', []))
+    fields["path"] = data["environment"]["PATH"]
+    for key in ("inputs", "dirs"):
+        if not isinstance(fields[key], list) or len(fields[key]) > 64:
+            raise ValueError
+    for v in (
+        [fields[k] for k in ("exe", "script", "cwd", "output", "path")]
+        + fields["inputs"]
+        + fields["dirs"]
+    ):
+        if not isinstance(v, str) or "\x00" in v or len(v) > 16384:
+            raise ValueError
+    if not fields["exe"] or not os.path.isabs(fields["cwd"]):
+        raise ValueError
+    if any(not os.path.isabs(p) for p in fields['dirs']):
+        raise ValueError
+    request = dict(
+        action="check_candidate_v1",
+        primary_user=owner,
+        origin=dict(node=origin, user=login, uid=uid),
+        fields=fields,
+    )
+
+    def probe_node(n):
+        return relay(
+            n,
+            dict(
+                request,
+                target=allowed[n],
+                node=n,
+                fields=dict(fields, probe=probe if n in mps_nodes else "off"),
+            ),
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(nodes)) as pool:
+        return dict(zip(nodes, pool.map(probe_node, nodes)))
+
+
+def writable(path, directory):
+    # No file creation, symlink repair or ACL changes. For new paths, require
+    # search and write on the nearest existing parent, as for mkdir -p.
+    path = os.path.join(os.getcwd(), path)
+    while True:
+        try:
+            mode = os.stat(path).st_mode
+        except FileNotFoundError:
+            parent = os.path.dirname(path)
+            if parent == path or os.path.islink(path):
+                return False
+            path = parent
+            directory = True
+            continue
+        if directory:
+            return stat.S_ISDIR(mode) and os.access(path, os.W_OK | os.X_OK)
+        return (stat.S_ISREG(mode) or path == "/dev/null") and os.access(path, os.W_OK)
+
+
+def paths(fields, login, home, node, user, mps=False):
+    old = "/home/" + login
+
+    def translate(p):
+        return home + p[len(old) :] if p == old or p.startswith(old + "/") else p
+
+    stage = "cwd"
+    try:
+        os.chdir(translate(fields["cwd"]))
+        stage = "executable"
+        path = ":".join(translate(x) for x in fields["path"].split(":")) if fields["path"] else ""
+        exe = shutil.which(fields["exe"], path=(path + ":" if path else "") + DEFAULT_PATH)
+        if not exe or not stat.S_ISREG(os.stat(exe).st_mode):
+            return stage
+        stage = "script"
+        script = fields["script"]
+        if script and not (stat.S_ISREG(os.stat(script).st_mode) and os.access(script, os.R_OK)):
+            return stage
+        stage = "input"
+        for p in fields["inputs"]:
+            if not os.access(p, os.R_OK | (os.X_OK if os.path.isdir(p) else 0)):
+                return stage
+        if mps:
+            return "ok"
+        stage = "log"
+        log = translate(fields["output"]).replace("%u", user).replace("%N", node)
+        if not writable(log, False):
+            return stage
+        stage = "output"
+        if not all(writable(p, True) for p in fields["dirs"]):
+            return stage
+        return "ok"
+    except (ValueError, OSError):
+        return stage
+
+
+def switch(pw, mps):
+    """Match lab-dispatch-exec and lab-mps-suid group construction on THIS node."""
+    uid = pw.pw_uid
+    if mps:
+        service = pwd.getpwnam('_labmps')
+        if service.pw_uid != outputs.MPS_UID:
+            raise ValueError('unexpected service UID')
+        groups = os.getgrouplist(pw.pw_name, pw.pw_gid)
+        if len(groups) > 64:
+            groups = [pw.pw_gid]
+        if service.pw_gid not in groups:
+            groups.append(service.pw_gid)
+        os.setgroups(groups)
+        uid = service.pw_uid
+    else:
+        os.initgroups(pw.pw_name, pw.pw_gid)
+    os.setresgid(pw.pw_gid, pw.pw_gid, pw.pw_gid)
+    os.setresuid(uid, uid, uid)
+    if os.getresuid() != (uid,) * 3 or os.getresgid() != (pw.pw_gid,) * 3:
+        raise PermissionError('identity transition failed')
+
+
+def sync_output_metadata(paths):
+    """Refresh a bounded set of NFS attributes as the account, never as root.
+
+    A denied preview can leave a negative ACCESS result cached on the client.
+    Only stat the declared path and ancestors, never walk a directory.
+    A fresh result never substitutes for a real access check.
+    """
+    if os.geteuid() < 1000:
+        return
+    targets = set()
+    for name in paths:
+        if not name.startswith(('/shared/users/', '/shared_pools/')) or '%' in name:
+            continue
+        current = os.path.normpath(name)
+        for _ in range(12):
+            if len(targets) >= 64 or current in targets or current.count('/') < 3:
+                break
+            targets.add(current)
+            current = os.path.dirname(current)
+    if not targets:
+        return
+    import ctypes
+
+    # Linux fcntl.h/stat.h, use libc's statx wrapper when present.
+    statx = getattr(ctypes.CDLL(None), 'statx', None)
+    if statx is None:
+        return
+    buf = ctypes.create_string_buffer(256)
+    at_fdcwd, force_sync, basic_stats = -100, 0x2000, 0x7FF
+    for path in sorted(targets, key=len):
+        statx(at_fdcwd, os.fsencode(path), force_sync, basic_stats, buf)
+
+
+def owner_probe(req, pw):
+    # No privileged path lookups. Return only status and kernel device/inode pairs.
+    fields = req['fields']
+    if fields['probe'] == 'check':
+        sync_output_metadata(fields.get('files', []) + fields['dirs'])
+    code = paths(fields, req['origin']['user'], pw.pw_dir, req['node'], pw.pw_name)
+    if code != 'ok':
+        return code, []
+    code, fingerprint = inputs.probe(fields.get('files', []))
+    if code != 'ok':
+        return code, []
+    stamps = []
+    for directory in fields['dirs']:
+        if '%' in directory:
+            stamps.append(None)
+            continue
+        try:
+            status, stamp = outputs.output_status(directory, fields['probe'] == 'check')
+        except OSError:
+            return 'output', []
+        if status not in ('ok', 'defer'):
+            return status, []
+        stamps.append(stamp)
+    return 'ok', [fingerprint, stamps]
+
+
+def dual_probe(req, pw):
+    # The single-request receiver forks before any identity transition. Neither
+    # worker can regain root. The second sees only paths the first could access.
+    rd, wr = os.pipe()
+    pid = os.fork()
+    if not pid:
+        os.close(rd)
+        try:
+            switch(pw, False)
+            data = json.dumps(owner_probe(req, pw), separators=(',', ':')).encode()
+            if len(data) <= 4096 and os.write(wr, data) == len(data):
+                os._exit(0)
+        finally:
+            os._exit(1)
+    os.close(wr)
+    with os.fdopen(rd, 'rb') as f:
+        value = f.read(4097)
+    if os.waitpid(pid, 0)[1] != 0:
+        return 'binding'
+    code, checked = json.loads(value)
+    if code != 'ok':
+        return code
+    fields = req['fields']
+    fingerprint, stamps = checked
+    if len(stamps) != len(fields['dirs']):
+        return 'binding'
+    switch(pw, True)
+    code, _ = inputs.probe(fields.get('files', []), mps=True, expected=fingerprint)
+    if code != 'ok':
+        return code
+    preview = fields['probe'] == 'preview'
+    pending = any(s is None for s in stamps)
+    for directory, stamp in zip(fields['dirs'], stamps):
+        if stamp is None:
+            continue
+        try:
+            status, _ = outputs.output_status(directory, not preview, stamp)
+        except OSError:
+            status = 'output'
+        if status != 'ok':
+            if status == 'output':
+                return 'preview_output' if preview else 'mps_output'
+            return status
+    # The bound user opens stdout before changing UID. No MPS write access
+    # to that file is required. Local runtime grants occur only at launch.
+    code = paths(fields, req['origin']['user'], pw.pw_dir, req['node'], pw.pw_name, mps=True)
+    if code != 'ok':
+        return 'mps_local'
+    return 'deferred' if pending else 'paired'
+
+
+def receive(req):
+    node = route.local()
+    reply = dict(node=node, ok=True, check='binding')
+    try:
+        target = req['target']
+        pw = pwd.getpwuid(target['uid'])
+        if os.geteuid() != 0 or req['node'] != node or pw.pw_name != target['user']:
+            return reply
+        route.verify_target(req, node, pw)
+        mode = req['fields'].get('probe', 'off')
+        if mode in ('check', 'preview'):
+            reply['check'] = dual_probe(req, pw)
+        elif mode == 'off':
+            switch(pw, False)
+            reply['check'] = paths(req['fields'], req['origin']['user'], pw.pw_dir, node, pw.pw_name)
+            if reply['check'] == 'ok':
+                reply['check'], _ = inputs.probe(req['fields'].get('files', []))
+    except (ValueError, TypeError, KeyError, OSError):
+        pass
+    return reply

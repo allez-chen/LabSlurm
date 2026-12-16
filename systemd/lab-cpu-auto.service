@@ -1,0 +1,29 @@
+[Unit]
+Description=Lab CPU Auto signed batch allocations
+After=slurmd.service network-online.target
+StartLimitIntervalSec=90
+StartLimitBurst=6
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab_cpu_agent.py --apply
+Restart=on-failure
+RestartSec=6
+User=root
+RuntimeDirectory=lab-cpu
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectControlGroups=no
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+PrivateTmp=yes
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+RestrictSUIDSGID=yes
+LimitCORE=0
+TimeoutStopSec=12
+MemoryMax=160M
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,157 @@
+"""Synthetic owners and the production GPU splitter. No service calls, mail or real sessions."""
+
+from pathlib import Path
+import sys, unittest
+from unittest.mock import patch
+
+root = Path(__file__).resolve().parent
+sys.path[:0] = [str(root / 'source')]
+import lab_direct_warning as direct
+import lab_notices as notices
+import lab_notice_ui as ui
+
+from lab_metrics import split_gpu_procs
+A, B = 'gpua', 'gpub'
+NOW = 1702625150
+
+
+def client(user, mb=8000, pid=1):
+    return dict(user=user, mem_mib=mb, pid=pid, type='C', proc='python', job_id='')
+
+
+def gpu(index, *procs):
+    return dict(index=index, util_gpu=78, legacy_pids=procs, slurm_pids=[])
+
+
+def nd(node, users, cards):
+    return dict(
+        node=node,
+        data_timestamp=NOW,
+        probe_ok=True,
+        apps_query_ok=True,
+        telemetry_healthy=True,
+        user_uids=users,
+        gpus=cards,
+    )
+
+
+def member(name, uid):
+    return dict(user=name, uid=uid, gid=uid)
+
+
+class WarningTests(unittest.TestCase):
+    def setUp(self):
+        self.users = {
+            'alice': {A: member('alice', 1011), B: member('remote', 1020)},
+            'bob': {B: member('bob', 1011)},
+        }
+        self.session = dict(
+            primary_user='alice',
+            uid=1011,
+            gid=1011,
+            login_user='alice',
+            login_node=A,
+            is_personal=True,
+            csrf='only-alice',
+        )
+        self.nodes = {
+            A: nd(
+                A,
+                dict(alice=1011),
+                [gpu(2, client('alice'), client('alice', pid=2)), gpu(1, client('alice'))],
+            ),
+            B: nd(B, dict(bob=1011, remote=1020), [gpu(0, client('remote'))]),
+        }
+        self.states = {n: dict(state='mix', reason='none') for n in (A, B)}
+        self.status = dict(queue_error=False, nodes=self.nodes, slurm_nodes=self.states)
+        self.api = dict(
+            NODES=[A, B],
+            load_bindings=lambda: dict(users=self.users),
+            read_node_state_json=self.nodes.get,
+            collect_status=lambda: self.status,
+            split_gpu_procs=split_gpu_procs,
+        )
+
+    def check(self):
+        return list(direct.cards(self.session, self.api, NOW))
+
+    def test_one_per_card(self):
+        self.assertEqual(self.check(), [(A, [1, 2]), (B, [0])])
+        html = ui.render(self.session, '/', [], direct=self.check())
+        self.assertEqual(html.count('role="alert" class="direct-alert"'), 1)
+        self.assertIn('GPU 1、2', html)
+        self.assertNotIn('仅本人可见', html)
+        self.assertNotIn('当前不在允许', html)
+        self.assertNotIn('发现未通过', ui.render(None, '/', [], direct=self.check()))
+
+    def test_privacy(self):
+        other = dict(self.session, primary_user='bob', login_node=B, login_user='bob', is_root=True)
+        with patch.object(notices.state, 'snapshot', return_value={}), patch.object(
+            notices.jobs, 'build', return_value=[]
+        ), patch.object(notices.settings, 'build', return_value=[]), patch.object(
+            notices.disk, 'schedule'
+        ), patch.object(
+            direct.time, 'time', return_value=NOW
+        ):
+            for sess in (
+                None,
+                other,
+                dict(self.session, is_personal=False),
+                dict(self.session, uid=1010),
+            ):
+                self.assertNotIn('发现未通过', notices.render(sess, '/jobs?user=alice', self.api))
+            self.assertIn('发现未通过', notices.render(self.session, '/jobs?user=bob', self.api))
+        self.nodes[B]['user_uids']['remote'] = 1011
+        self.assertEqual(self.check(), [(A, [1, 2])])
+
+    def test_exemptions(self):
+        for reason in (
+            'waiting_4gb_shard_upgrade',
+            'applying_4gb_shards',
+            'partition_upgrade [root@now]',
+        ):
+            self.states[A] = dict(state='drng', reason=reason)
+            self.assertEqual(self.check(), [(B, [0])])
+        for reason in (
+            'driver upgrade',
+            'reboot',
+            'reboot: partition_upgrade',
+            'disk',
+            'low_memory',
+            'maintenance',
+        ):
+            self.states[A] = dict(state='drain', reason=reason)
+            self.assertEqual(len(self.check()), 2)
+        self.states[A] = dict(state='mix', reason='waiting_4gb_shard_upgrade')
+        self.assertEqual(len(self.check()), 2)
+
+    def test_no_ambiguous_context(self):
+        card = gpu(1, client('alice', 500))
+        card['slurm_pids'] = [dict(job_id='1', pid=22)]
+        idle = gpu(0, client('alice', 500))
+        idle['util_gpu'] = 0
+        mixed = gpu(2, client('alice', 500), client('bob', 9000))
+        managed = gpu(3, dict(client('alice'), job_id='55'))
+        self.nodes[A]['gpus'] = [card, idle, mixed, managed]
+        self.nodes[B]['gpus'] = []
+        self.assertEqual(self.check(), [])
+        self.nodes[A]['gpus'] = [gpu(1, client('alice'))]
+        self.assertEqual(self.check(), [(A, [1])])
+        self.nodes[A]['gpus'] = []
+        self.assertEqual(self.check(), [])
+
+    def test_missing_evidence(self):
+        for key, val in [
+            ('probe_ok', False),
+            ('apps_query_ok', False),
+            ('data_timestamp', NOW - 61),
+            ('telemetry_healthy', False),
+        ]:
+            with patch.dict(self.nodes[A], {key: val}):
+                self.assertEqual(self.check(), [(B, [0])])
+        self.status['queue_error'] = True
+        self.assertFalse(self.check())
+
+
+if __name__ == '__main__':
+    unittest.main()

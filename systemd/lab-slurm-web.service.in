@@ -1,0 +1,15 @@
+[Unit]
+Description=Lab Slurm Live Web Dashboard and Prometheus Exporter (ports 80 & 8765)
+After=network-online.target slurmctld.service
+
+[Service]
+Type=simple
+Environment=LAB_WEB_PORTS=80,8765
+ExecStart=/usr/bin/python3 /opt/lab-slurm/web/server.py
+Restart=always
+RestartSec=3
+IPAddressDeny=any
+IPAddressAllow=127.0.0.0/8 ::1/128 @@LAN@@
+
+[Install]
+WantedBy=multi-user.target

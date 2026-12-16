@@ -1,0 +1,326 @@
+"""Cluster-local personal subscriptions, codes and outbox."""
+
+import time, secrets, re, hashlib, hmac, json, datetime
+
+EVENTS = {
+    'start': '开始运行',
+    'done': '运行完成',
+    'error': '运行失败',
+    'timeout': '超时',
+    'oom': '内存不足',
+    'cancel': '已取消',
+    'idle': '作业活动异常',
+}
+NODES = frozenset(@@NODE_NAMES@@)
+TZ = datetime.timezone(datetime.timedelta(hours=8))
+DEFAULT_MODES = ('done', 'error', 'timeout', 'oom', 'idle')
+TOTAL_LIMIT = 300
+PERSONAL_LIMIT = 50
+
+
+def usage(db, now):
+    return dict(
+        db.execute(
+            "SELECT owner,count(*) FROM notices WHERE sent>? AND data!='merged' GROUP BY owner",
+            (now - 86400,),
+        )
+    )
+
+
+def init(db):
+    db.executescript(
+        """
+    CREATE TABLE IF NOT EXISTS subscriptions(owner TEXT PRIMARY KEY, address TEXT, modes TEXT, since INTEGER);
+    CREATE TABLE IF NOT EXISTS codes(owner TEXT PRIMARY KEY, address TEXT, digest TEXT, tries INTEGER, created INTEGER, modes TEXT);
+    CREATE TABLE IF NOT EXISTS limits(owner TEXT, destination TEXT, ts INTEGER);
+    CREATE TABLE IF NOT EXISTS notices(ticket TEXT PRIMARY KEY, owner TEXT, kind TEXT, data TEXT, created INTEGER, attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0, sent INTEGER);
+    CREATE TABLE IF NOT EXISTS nonces(id TEXT PRIMARY KEY,ts INTEGER);
+    CREATE TABLE IF NOT EXISTS replica(epoch INTEGER);
+    """
+    )
+    for table in ('subscriptions', 'codes', 'limits', 'notices'):
+        for verb in ('INSERT', 'UPDATE', 'DELETE'):
+            db.execute(
+                f"""CREATE TRIGGER IF NOT EXISTS mark_{table}_{verb} AFTER {verb} ON {table}
+             BEGIN DELETE FROM replica; INSERT INTO replica VALUES(CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)); END"""
+            )
+
+
+def require(ok):
+    if not ok:
+        raise ValueError('invalid')
+
+
+def masked(addr):
+    name, domain = addr.rsplit('@', 1)
+    return name[0] + '***@' + domain
+
+
+def digest(owner, code):
+    return hashlib.sha256((owner + ':' + code).encode()).hexdigest()
+
+
+def valid(addr):
+    return (
+        isinstance(addr, str)
+        and len(addr) <= 254
+        and '..' not in addr
+        and not addr.startswith('.')
+        and '.@' not in addr
+        and re.fullmatch(r"[A-Za-z0-9_+.%=-]{1,64}@[A-Za-z0-9-]+(?:[.][A-Za-z0-9-]+)+", addr)
+    )
+
+
+def api(db, d, now):
+    init(db)
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        nonce = d['nonce']
+        require(re.fullmatch('[a-f0-9]{32}', nonce))
+        db.execute('DELETE FROM nonces WHERE ts<?', (now - 420,))
+        require(db.execute('INSERT OR IGNORE INTO nonces VALUES(?,?)', (nonce, now)).rowcount)
+        db.execute('DELETE FROM limits WHERE ts<?', (now - 86400,))
+        db.execute('DELETE FROM codes WHERE created<=?', (now - 600,))
+        db.execute(
+            'DELETE FROM notices WHERE kind="code" AND created<=? AND sent IS NULL', (now - 600,)
+        )
+        db.execute('DELETE FROM notices WHERE COALESCE(sent,created)<?', (now - 7 * 86400,))
+        if d['op'] == 'watch':
+            return {'watch': dict(db.execute("SELECT owner,since FROM subscriptions WHERE modes!=''"))}
+        uid = d['owner']
+        require(re.fullmatch('[a-f0-9]{64}', uid))
+
+        def run(q, *a):
+            return db.execute(q, (uid, *a))
+
+        def info(msg=''):
+            cur = run('SELECT address,modes FROM subscriptions WHERE owner=?').fetchone()
+            waiting = run('SELECT address,modes,created FROM codes WHERE owner=?').fetchone()
+            return dict(
+                address=masked(cur[0]) if cur else '',
+                modes=cur[1].split() if cur else list(DEFAULT_MODES),
+                pending=masked(waiting[0]) if waiting else '',
+                pending_modes=waiting[1].split() if waiting else [],
+                msg=msg,
+            )
+
+        op = d['op']
+        if op == 'get':
+            return info()
+        if op == 'event':
+            ev, jid, ts, node = d['event'], d['job'], d['when'], d['node']
+            require(
+                ev in EVENTS
+                and re.fullmatch('[0-9_+]{1,40}', jid)
+                and node in NODES
+                and type(ts) == int
+                and now - 2 * 86400 < ts <= now + 60
+            )
+            cur = run('SELECT modes,since FROM subscriptions WHERE owner=?').fetchone()
+            if cur and ts >= cur[1] and ev in cur[0].split():
+                db.execute(
+                    'INSERT OR IGNORE INTO notices(ticket,owner,kind,data,created) VALUES(?,?,?,?,?)',
+                    (f'{uid}:{jid}:{ts}:{ev}', uid, ev, json.dumps([jid, ts, node]), now),
+                )
+            return {'ok': True}
+        if op in ('cancel_code', 'unbind'):
+            run('DELETE FROM codes WHERE owner=?')
+            run('DELETE FROM notices WHERE owner=? AND kind="code" AND sent IS NULL')
+            if op == 'unbind':
+                run('DELETE FROM subscriptions WHERE owner=?')
+                run('DELETE FROM notices WHERE owner=? AND sent IS NULL')
+            return info('已解除绑定' if op == 'unbind' else '已取消验证')
+        modes = d.get('modes', [])
+        require(isinstance(modes, list) and set(modes) <= set(EVENTS))
+        modes = ' '.join(sorted(set(modes)))
+        if op == 'save':
+            require(run('SELECT 1 FROM subscriptions WHERE owner=?').fetchone())
+            db.execute('UPDATE subscriptions SET modes=?,since=? WHERE owner=?', (modes, now, uid))
+            return info('提醒设置已保存' if modes else '已暂停所有任务提醒')
+        if op == 'request':
+            counts = usage(db, now)
+            if counts.get(uid, 0) >= PERSONAL_LIMIT:
+                return info('过去 24 小时已达到个人 50 封上限，请稍后再试')
+            if sum(counts.values()) >= TOTAL_LIMIT:
+                return info('集群发件额度已用尽，请稍后再试')
+            a = d['address'].strip()
+            require(valid(a))
+            dest = hashlib.sha256(a.lower().encode()).hexdigest()
+            count, last = db.execute(
+                'SELECT count(*),max(ts) FROM limits WHERE owner=? OR destination=?', (uid, dest)
+            ).fetchone()
+            if count >= 6 or last and now - last < 60:
+                return info('请至少间隔 60 秒，每天最多申请 6 次')
+            if db.execute('SELECT count(*) FROM limits').fetchone()[0] >= 30:
+                return info('验证码额度已用尽，请稍后再试')
+            db.execute('INSERT INTO limits VALUES(?,?,?)', (uid, dest, now))
+            code = '%06d' % secrets.randbelow(1000000)
+            run('INSERT OR REPLACE INTO codes VALUES(?,?,?,0,?,?)', a, digest(uid, code), now, modes)
+            run('DELETE FROM notices WHERE owner=? AND kind="code" AND sent IS NULL')
+            db.execute(
+                'INSERT INTO notices(ticket,owner,kind,data,created) VALUES(?,?,?,?,?)',
+                (nonce, uid, 'code', code, now),
+            )
+            return info('6 位验证码已发送（10 分钟内有效），若收件箱未收到请检查垃圾邮件文件夹。')
+        if op == 'verify':
+            row = run('SELECT address,digest,tries,created FROM codes WHERE owner=?').fetchone()
+            if not row:
+                return info('验证已失效，请重新申请')
+            if not hmac.compare_digest(row[1], digest(uid, d['code'].strip())):
+                if row[2] >= 4:
+                    run('DELETE FROM codes WHERE owner=?')
+                    run('DELETE FROM notices WHERE owner=? AND kind="code" AND sent IS NULL')
+                    return info('错误次数已达上限，请重新申请')
+                run('UPDATE codes SET tries=tries+1 WHERE owner=?')
+                return info('验证码不正确，请重试')
+            run('INSERT OR REPLACE INTO subscriptions VALUES(?,?,?,?)', row[0], modes, now)
+            run('DELETE FROM codes WHERE owner=?')
+            run('DELETE FROM notices WHERE owner=? AND sent IS NULL')
+            return info('邮箱已验证，提醒设置已保存')
+        raise ValueError()
+
+
+QUIET_WINDOW = 300
+MAX_BATCH_ITEMS = 200
+
+
+def deliver(db, send, now=None):
+    init(db)
+    now = int(time.time()) if now is None else int(now)
+    with db:
+        db.execute("DELETE FROM codes WHERE created<=?", (now - 600,))
+        db.execute(
+            "DELETE FROM notices WHERE kind='code' AND created<=? AND sent IS NULL", (now - 600,)
+        )
+        db.execute("DELETE FROM notices WHERE COALESCE(sent,created)<?", (now - 604800,))
+        db.execute("DELETE FROM limits WHERE ts<?", (now - 86400,))
+    counts = usage(db, now)
+    remaining = TOTAL_LIMIT - sum(counts.values())
+    if remaining <= 0:
+        return
+    sent_this_run = 0
+    # Phase 1: verification codes always deliver immediately (0s debounce)
+    for ticket, uid, raw, created, tries in db.execute(
+        "SELECT ticket,owner,data,created,attempts FROM notices WHERE sent IS NULL AND kind='code' AND due<=? ORDER BY created",
+        (now,),
+    ).fetchall():
+        if remaining <= 0 or sent_this_run >= 3:
+            break
+        if counts.get(uid, 0) >= PERSONAL_LIMIT:
+            continue
+        row = db.execute(
+            'SELECT address FROM codes WHERE owner=? AND digest=? AND created>?',
+            (uid, digest(uid, raw), now - 600),
+        ).fetchone()
+        if not row:
+            with db:
+                db.execute('DELETE FROM notices WHERE ticket=?', (ticket,))
+            continue
+        try:
+            send(ticket, row[0], 'code', created, raw)
+        except Exception as exc:
+            with db:
+                db.execute(
+                    'UPDATE notices SET attempts=attempts+1,due=? WHERE ticket=?',
+                    (now + min(900, 30 * 2 ** min(tries, 5)), ticket),
+                )
+            print('personal mail retry', type(exc).__name__)
+            continue
+        with db:
+            db.execute("UPDATE notices SET data='',sent=? WHERE ticket=?", (now, ticket))
+        print('personal mail accepted code')
+        counts[uid] = counts.get(uid, 0) + 1
+        remaining -= 1
+        sent_this_run += 1
+    if remaining <= 0 or sent_this_run >= 3:
+        return
+    # Phase 2: per-owner 5-minute (300s) sliding-window debounced job notifications
+    owners = [
+        r[0]
+        for r in db.execute(
+            "SELECT owner FROM notices WHERE sent IS NULL AND kind!='code' GROUP BY owner ORDER BY MAX(created) ASC"
+        ).fetchall()
+    ]
+    for uid in owners:
+        if remaining <= 0 or sent_this_run >= 3:
+            break
+        if counts.get(uid, 0) >= PERSONAL_LIMIT:
+            continue
+        sub = db.execute('SELECT address,modes FROM subscriptions WHERE owner=?', (uid,)).fetchone()
+        active_modes = set(sub[1].split()) if sub else set()
+        pending = db.execute(
+            "SELECT ticket,kind,data,created,attempts,due FROM notices WHERE sent IS NULL AND kind!='code' AND owner=? ORDER BY created ASC, ticket ASC",
+            (uid,),
+        ).fetchall()
+        valid_rows = []
+        stale_tickets = []
+        for row in pending:
+            if not sub or row[1] not in active_modes:
+                stale_tickets.append(row[0])
+            else:
+                valid_rows.append(row)
+        if stale_tickets:
+            with db:
+                db.executemany('DELETE FROM notices WHERE ticket=?', [(t,) for t in stale_tickets])
+        if not valid_rows:
+            continue
+        urgent = [r for r in valid_rows if r[1] == 'idle' and r[5] <= now]
+        if urgent:
+            valid_rows = urgent
+        latest_created = max(r[3] for r in valid_rows)
+        max_due = max(r[5] for r in valid_rows)
+        if max_due > now:
+            continue
+        if not urgent and (now - latest_created) < QUIET_WINDOW and len(valid_rows) < MAX_BATCH_ITEMS:
+            continue
+        chunk = valid_rows[:MAX_BATCH_ITEMS]
+        parsed = []
+        bad_tickets = []
+        for r in chunk:
+            try:
+                jid, ts, node = json.loads(r[2])
+                parsed.append((r, jid, ts, node))
+            except Exception:
+                bad_tickets.append(r[0])
+        if bad_tickets:
+            with db:
+                db.executemany('DELETE FROM notices WHERE ticket=?', [(t,) for t in bad_tickets])
+        if not parsed:
+            continue
+        parsed.sort(key=lambda x: (x[2], x[0][3], x[1]))
+        tickets = [x[0][0] for x in parsed]
+        max_tries = max(x[0][4] for x in parsed)
+        addr = sub[0]
+        try:
+            if len(parsed) == 1:
+                r, jid, ts, node = parsed[0]
+                send(r[0], addr, r[1], r[3], [jid, ts, node])
+                log_kind = r[1]
+            else:
+                batch_ticket = (
+                    'batch:' + hashlib.sha256('\n'.join(sorted(tickets)).encode()).hexdigest()
+                )
+                items = [[x[0][1], x[1], x[2], x[3]] for x in parsed]
+                batch_created = max(x[0][3] for x in parsed)
+                send(batch_ticket, addr, 'batch', batch_created, items)
+                log_kind = f'batch({len(parsed)})'
+        except Exception as exc:
+            next_due = now + min(900, 30 * 2 ** min(max_tries, 5))
+            with db:
+                db.executemany(
+                    'UPDATE notices SET attempts=attempts+1,due=? WHERE ticket=?',
+                    [(next_due, t) for t in tickets],
+                )
+            print('personal mail retry', type(exc).__name__)
+            continue
+        with db:
+            db.execute("UPDATE notices SET data='',sent=? WHERE ticket=?", (now, tickets[0]))
+            if len(tickets) > 1:
+                db.executemany(
+                    "UPDATE notices SET data='merged',sent=? WHERE ticket=?",
+                    [(now, t) for t in tickets[1:]],
+                )
+        print('personal mail accepted', log_kind)
+        counts[uid] = counts.get(uid, 0) + 1
+        remaining -= 1
+        sent_this_run += 1

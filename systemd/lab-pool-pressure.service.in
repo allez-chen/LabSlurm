@@ -1,0 +1,15 @@
+[Unit]
+Description=Check live data-pool free space and evacuate eligible cold data
+ConditionHost=@@HEAD@@
+After=network-online.target slurmctld.service lab-share-guard.service lab-pool-balancer.timer
+Requisite=lab-pool-balancer.timer
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /opt/lab-slurm/bin/lab-pool-balancer.py --pressure-only --max-moves 3
+Nice=19
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=infinity
+TimeoutStopSec=90s
+UMask=0077

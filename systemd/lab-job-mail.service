@@ -1,0 +1,15 @@
+[Unit]
+Description=Slurm personal notifications sender
+After=network-online.target
+[Service]
+Type=oneshot
+User=slurm
+Group=slurm
+WorkingDirectory=/var/lib/lab-job-mail
+LoadCredential=secret:/etc/lab-slurm-email/secret
+ExecStart=/usr/bin/python3 -I -B /opt/lab-slurm/bin/sender.py
+ProtectSystem=full
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+TimeoutStartSec=120

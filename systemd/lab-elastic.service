@@ -1,0 +1,17 @@
+[Unit]
+Description=Lab Slurm elastic host memory guard
+After=network-online.target slurmd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I -B /opt/lab-slurm/bin/lab_elastic.py
+RuntimeDirectory=lab-reserve
+RuntimeDirectoryMode=0700
+UMask=0077
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+Environment=PATH=/opt/lab-slurm/25.11.9/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,5 @@
+#!/bin/sh
+case "$2" in
+  up|dhcp4-change|reapply|vpn-up|vpn-down|connectivity-change)
+    /usr/bin/systemctl --no-block start lab-peer-direct.service ;;
+esac

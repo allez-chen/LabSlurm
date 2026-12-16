@@ -1,0 +1,295 @@
+#!/usr/bin/python3 -I
+"""Floating dashboard address. Only the actual Slurm controller can advertise."""
+import json, signal, socket, struct, subprocess, sys, time, threading, tempfile, os, http.client
+from pathlib import Path
+
+sys.path.insert(0, '/opt/lab-slurm/bin')
+import lab_controller_health as health
+import lab_drain as drain
+
+DOMAIN = "@@DOMAIN@@"
+VIP = drain.VIP
+PRIMARY_IP, BACKUP_IP = health.HOSTS
+_pub_proc = None
+
+
+def _send_gratuitous_arp(iface, ip_str, count=3):
+    try:
+        mac_str = Path(f"/sys/class/net/{iface}/address").read_text(encoding="utf-8").strip()
+        mac_bytes = bytes(int(x, 16) for x in mac_str.split(":"))
+        ip_bytes = socket.inet_aton(ip_str)
+        bcast = b"\xff\xff\xff\xff\xff\xff"
+        eth_hdr = bcast + mac_bytes + struct.pack("!H", 0x0806)
+        arp_req = struct.pack(
+            "!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, 1, mac_bytes, ip_bytes, b"\x00" * 6, ip_bytes
+        )
+        arp_rep = struct.pack(
+            "!HHBBH6s4s6s4s", 1, 0x0800, 6, 4, 2, mac_bytes, ip_bytes, bcast, ip_bytes
+        )
+        s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+        try:
+            s.bind((iface, 0))
+            for i in range(count):
+                s.send(eth_hdr + arp_req)
+                s.send(eth_hdr + arp_rep)
+                if i + 1 < count:
+                    time.sleep(0.1)
+        finally:
+            s.close()
+    except Exception:
+        pass
+
+
+def _stop_publisher():
+    global _pub_proc
+    if _pub_proc is not None:
+        if _pub_proc.poll() is None:
+            try:
+                _pub_proc.terminate()
+                _pub_proc.wait(timeout=3)
+            except Exception:
+                try:
+                    _pub_proc.kill()
+                except Exception:
+                    pass
+        _pub_proc = None
+
+
+def _ensure_publishing(ip):
+    global _pub_proc
+    if _pub_proc is not None and _pub_proc.poll() is None:
+        return
+    _pub_proc = subprocess.Popen(
+        ["/usr/bin/avahi-publish", "-a", "-R", DOMAIN, ip],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+# The local health loop never blocks on the remote controller when on @@HEAD@@.
+STATE = Path('/run/lab-controller-health.json')
+INTERVAL = 2.5
+_STOP = threading.Event()
+
+
+def _detect_lan_iface():
+    local = health.HOSTS[0 if socket.gethostname().split('.')[0] == '@@HEAD@@' else 1]
+    text = subprocess.check_output(['/usr/sbin/ip', '-o', '-4', 'addr', 'show'], text=True, timeout=1)
+    names = [
+        line.split()[1].split('@')[0] for line in text.splitlines() if ' inet ' + local + '/' in line
+    ]
+    if len(names) != 1:
+        raise RuntimeError('lan_address_unavailable')
+    return names[0]
+
+
+def _handle_sig(*args):
+    _STOP.set()
+
+
+def _emit(event, **fields):
+    print(json.dumps(dict(ts=time.time(), event=event, **fields), separators=(',', ':')), flush=True)
+
+
+def _state(row):
+    try:
+        with tempfile.NamedTemporaryFile(dir=STATE.parent, mode='w', delete=False) as f:
+            json.dump(row, f, separators=(',', ':'))
+        os.replace(f.name, STATE)
+    except OSError as e:
+        _emit('snapshot_error', errno=e.errno)
+
+
+def _promotion():
+    try:
+        if drain._promoted():
+            return drain.PROMOTION.stat().st_ino
+    except (OSError, KeyError, ValueError):
+        pass
+    return 0
+
+
+def _fenced():
+    return any(drain._marked(path) for path in (drain.AWAY, drain.RECEIVING))
+
+
+def _web(primary):
+    start = time.monotonic()
+    conn = http.client.HTTPConnection('127.0.0.1', 80, timeout=0.85)
+    ok = False
+    try:
+        conn.request("GET", "/llms.txt", headers={"Host": VIP, "Connection": "close"})
+        response = conn.getresponse()
+        if response.status == 200 and response.read(65536).startswith(b"# lab-gpu | VERSION:"):
+            ok = health.tcp("127.0.0.1", 8765 if primary else 8766, 0.5) == "up"
+    except (OSError, http.client.HTTPException):
+        pass
+    finally:
+        conn.close()
+    return ok, round(1000 * (time.monotonic() - start), 3)
+
+
+def _dns(ip):
+    start = time.monotonic()
+    try:
+        name = socket.getnameinfo((ip, 6817), socket.NI_NAMEREQD | socket.NI_NUMERICSERV)[0]
+        ok = name == ('@@HEAD@@' if ip == PRIMARY_IP else '@@STANDBY_HOST@@')
+    except OSError:
+        ok = False
+    return ok, round(1000 * (time.monotonic() - start), 3)
+
+
+def _sample(result, key, fn, *args):
+    while not _STOP.is_set():
+        try:
+            result[key] = (time.monotonic(), fn(*args))
+        except Exception as exc:
+            _emit('telemetry_error', probe=key, error=type(exc).__name__)
+        _STOP.wait(INTERVAL)
+
+
+def _read(result, key, fallback):
+    ts, value = result.get(key, (None, fallback))
+    if ts is None or time.monotonic() - ts > 8:
+        return fallback
+    return value
+
+
+def _location():
+    text = subprocess.check_output(['/usr/sbin/ip', '-o', '-4', 'addr', 'show'], text=True, timeout=1)
+    devs = [l.split()[1].split('@')[0] for l in text.splitlines() if ' inet ' + VIP + '/32 ' in l]
+    if len(devs) > 1:
+        raise RuntimeError('duplicate_local_vip')
+    return devs[0] if devs else ''
+
+
+def _set_vip(action, dev):
+    subprocess.run(
+        ['/usr/sbin/ip', 'addr', action, VIP + '/32', 'dev', dev],
+        check=True,
+        timeout=2,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def _release(dev):
+    _stop_publisher()
+    if dev:
+        _set_vip('del', dev)
+        if _location():
+            raise RuntimeError('vip_release_failed')
+
+
+def monitor(primary):
+    local_idx = 0 if primary else 1
+    controller = health.HOSTS[local_idx]
+    gate = health.Gate(primary)
+    result = {}
+    # DNS and peer telemetry on the primary are diagnostic only.
+    for key, fn, arg in [('dns', _dns, health.HOSTS[1 - local_idx])] + (
+        [('peer', health.probe, 1)] if primary else []
+    ):
+        threading.Thread(target=_sample, args=(result, key, fn, arg), daemon=True).start()
+    prev = None
+    heartbeat = 0
+    before = None
+    while not _STOP.is_set():
+        start = time.monotonic()
+        try:
+            dev = _location()
+            if primary:
+                local = health.probe(0)
+                peer = _read(result, 'peer', health.Result('pending', -1))
+            else:
+                peer, local = health.pair()
+            try:
+                service = (
+                    subprocess.run(
+                        ['/usr/bin/systemctl', 'is-active', '--quiet', 'slurmctld'], timeout=1
+                    ).returncode
+                    == 0
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                service = False
+            web, web_ms = _web(primary)
+            dns, dns_ms = _read(result, 'dns', (None, -1))
+            fenced = _fenced()
+            promotion = 0 if primary else _promotion()
+            want, why = gate.decide(bool(dev), local.state, peer.state, service, web, fenced, promotion)
+            if _STOP.is_set():
+                break
+            event = 'health'
+            if dev and before is False:
+                event = 'vip_appeared_outside_loop'
+            if not dev and before is True:
+                event = 'vip_lost_outside_loop'
+            if want:
+                if not dev:
+                    iface = _detect_lan_iface()
+                    if _fenced() or (not primary and (not promotion or promotion != _promotion())):
+                        raise RuntimeError('role_changed_before_claim')
+                    _set_vip('add', iface)
+                    if _location() != iface:
+                        raise RuntimeError('vip_claim_failed')
+                    _send_gratuitous_arp(iface, VIP)
+                    event = 'vip_acquired'
+                    dev = iface
+                _ensure_publishing(controller)
+            else:
+                _release(dev)
+                if dev:
+                    event = 'vip_released'
+                dev = ''
+            before = bool(dev)
+            r0, r1 = (local, peer) if primary else (peer, local)
+            row = dict(
+                host='@@HEAD@@' if primary else '@@STANDBY@@',
+                vip=before,
+                interface=dev,
+                reason=why,
+                primary=r0.state,
+                backup=r1.state,
+                primary_ms=r0.ms,
+                backup_ms=r1.ms,
+                service=service,
+                web=web,
+                web_ms=web_ms,
+                dns_ok=dns,
+                dns_ms=dns_ms,
+                native_promotion=bool(promotion),
+                fenced=fenced,
+                failures=gate.failed,
+                successes=gate.healthy,
+                peer_failures=gate.missing,
+                loop_ms=round((time.monotonic() - start) * 1000, 3),
+            )
+            key = (why, r0.state, r1.state, web, service, bool(promotion), fenced, before, dns)
+            if event != 'health' or key != prev or start - heartbeat >= 60 or gate.failed in (2, 3):
+                _emit(event, **row)
+                heartbeat = start
+                prev = key
+            _state(dict(ts=time.time(), **row))
+        except Exception as e:
+            gate.healthy = 0
+            gate.missing = 0
+            _emit('monitor_error', error=type(e).__name__, errno=getattr(e, 'errno', None))
+        _STOP.wait(max(0.15, INTERVAL - (time.monotonic() - start)))
+
+
+def main():
+    name = socket.gethostname().split('.')[0]
+    if name not in ('@@HEAD@@', '@@STANDBY_HOST@@', '@@STANDBY@@'):
+        raise SystemExit('unexpected controller')
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
+    try:
+        monitor(name == '@@HEAD@@')
+    finally:
+        dev = _location()
+        _release(dev)
+        _emit('vip_released' if dev else 'monitor_stop', reason='service_stop', interface=dev)
+
+
+if __name__ == '__main__':
+    main()

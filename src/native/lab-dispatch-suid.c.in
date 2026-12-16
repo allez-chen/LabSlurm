@@ -1,0 +1,87 @@
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+extern char **environ;
+
+static int is_allowed_step_env(const char *e) {
+    if (!e) return 0;
+    if (strncmp(e, "SLURM_CONF=", 11) == 0) return 0;
+    if (strncmp(e, "SLURM_", 6) == 0) return 1;
+    if (strncmp(e, "SLURMD_", 7) == 0) return 1;
+    if (strncmp(e, "CUDA_VISIBLE_DEVICES=", 21) == 0) return 1;
+    if (strncmp(e, "NVIDIA_VISIBLE_DEVICES=", 23) == 0) return 1;
+    if (strncmp(e, "CUDA_DEVICE_ORDER=", 18) == 0) return 1;
+    if (strncmp(e, "GPU_DEVICE_ORDINAL=", 19) == 0) return 1;
+    return 0;
+}
+
+int main(int argc, char *argv[]) {
+    if (getuid() != @@DISPATCH_UID@@) {
+        fprintf(stderr, "lab-dispatch-suid: only _labdispatch (uid @@DISPATCH_UID@@) is permitted\n");
+        return 1;
+    }
+
+    size_t cap = 64;
+    size_t cnt = 0;
+    char **saved = calloc(cap, sizeof(char *));
+    if (!saved) {
+        return 1;
+    }
+    if (environ) {
+        for (char **ep = environ; *ep != NULL; ep++) {
+            if (!is_allowed_step_env(*ep)) {
+                continue;
+            }
+            if (cnt >= cap) {
+                size_t ncap = cap * 2;
+                char **nsaved = realloc(saved, ncap * sizeof(char *));
+                if (!nsaved) {
+                    return 1;
+                }
+                saved = nsaved;
+                cap = ncap;
+            }
+            char *dup = strdup(*ep);
+            if (!dup) {
+                return 1;
+            }
+            saved[cnt++] = dup;
+        }
+    }
+
+    if (clearenv() != 0) {
+        perror("clearenv");
+        return 1;
+    }
+    for (size_t i = 0; i < cnt; i++) {
+        if (putenv(saved[i]) != 0) {
+            perror("putenv");
+            return 1;
+        }
+    }
+    if (setenv("PATH", "/opt/lab-slurm/wrappers:/opt/lab-slurm/25.11.9/bin:/opt/lab-slurm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", 1) != 0 ||
+        setenv("HOME", "/nonexistent", 1) != 0 ||
+        setenv("LANG", "C.UTF-8", 1) != 0) {
+        perror("setenv");
+        return 1;
+    }
+
+    char **new_argv = calloc((size_t)argc + 4, sizeof(char *));
+    if (!new_argv) {
+        return 1;
+    }
+    new_argv[0] = "/usr/bin/python3";
+    new_argv[1] = "-I";
+    new_argv[2] = "/usr/libexec/lab-dispatch-exec.py";
+    for (int i = 1; i < argc; i++) {
+        new_argv[i + 2] = argv[i];
+    }
+    new_argv[argc + 2] = NULL;
+
+    execv("/usr/bin/python3", new_argv);
+    perror("execv");
+    return 127;
+}

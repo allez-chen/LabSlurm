@@ -1,0 +1,16 @@
+[Unit]
+Description=Learn Slurm resource requirements and estimate co-location gains
+After=slurmctld.service
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab-auto-learn.py
+RuntimeDirectory=lab-auto
+RuntimeDirectoryPreserve=yes
+RuntimeDirectoryMode=0755
+StateDirectory=lab-auto
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+PrivateTmp=yes
+TimeoutStartSec=22

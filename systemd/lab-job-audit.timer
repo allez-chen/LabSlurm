@@ -1,0 +1,8 @@
+[Unit]
+Description=Lab Slurm lab-job-audit
+[Timer]
+OnBootSec=25
+OnUnitInactiveSec=15
+AccuracySec=1
+[Install]
+WantedBy=timers.target

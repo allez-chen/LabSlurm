@@ -1,0 +1,597 @@
+"""Single GPU lab clusters. Only scheduling metadata and GPU probes, no application files."""
+
+import datetime, time, os, json, re, subprocess, sqlite3, tempfile, logging
+from pathlib import Path
+from collections import defaultdict, Counter
+from contextlib import closing
+import lab_billing_identity as billing_id
+
+BASE = Path('/var/lib/lab-billing')
+BIN = '/opt/lab-slurm/25.11.9/bin/'
+PART = @@NODE_PART@@
+LIVE = BASE / 'latest.json'
+
+
+def call(*cmd):
+    return subprocess.check_output([BIN + cmd[0], *cmd[1:]], text=True, timeout=10).strip()
+
+
+def fields(row):
+    return dict(p.split('=', 1) for p in row.split() if '=' in p)
+
+
+def tres(s):
+    return fields(s.replace(',', ' '))
+
+
+def gib(x):
+    m = re.fullmatch(r'([0-9.]+)([KMGTP]?)[cn]?', str(x), re.I)
+    return float(m[1]) * 1024 ** ('KMGTP'.index(m[2].upper() or 'M') - 2) if m else 0.0
+
+
+def epoch(s):
+    try:
+        return int(datetime.datetime.fromisoformat(s).timestamp())
+    except (ValueError, TypeError):
+        return 0
+
+
+def mps_processes(types):
+    # A graphics context does not negate confirmed MPS activity.
+    return bool(types) and all(
+        isinstance(t, str) and 'M' in t.split('+') and set(t.split('+')) <= {'C', 'G', 'M'}
+        for t in types
+    )
+
+
+def share(n, mps):
+    return ((1, 0.75, 0.60, 0.50, 0.45) if mps else (1, 0.85, 0.70, 0.60, 0.55))[max(1, min(5, n)) - 1]
+
+
+def idle(r):
+    return 1 if r <= 0 else 0.5 if r <= 0.25 else 0.25 if r <= 0.5 else 0.10
+
+
+def snapshot():
+    nodes = {}
+    for row in call('scontrol', 'show', 'node', '-o').splitlines():
+        f = fields(row)
+        n = f.get('NodeName')
+        if n not in PART:
+            continue
+        cfg = tres(f['CfgTRES'])
+        alloc = tres(f.get('AllocTRES', ''))
+        cards = int(cfg['gres/gpu'])
+        nodes[n] = dict(
+            total=cards,
+            spg=int(cfg['gres/shard']) // cards,
+            cpu=int(cfg['cpu']) - int(alloc.get('cpu', 0)),
+            mem=gib(cfg['mem']) - gib(alloc.get('mem', 0)),
+            active=f['State']
+            in ('IDLE', 'MIXED', 'ALLOCATED', 'MIXED+PLANNED', 'IDLE+PLANNED', 'ALLOCATED+PLANNED'),
+        )
+    if set(nodes) != set(PART):
+        raise ValueError('node list incomplete')
+    return nodes
+
+
+def congestion(nodes, pending):
+    blocked = Counter()
+    # Simulate fit without double-counting a multi-partition job or reusing a free slot.
+    left = {n: dict(v, slots=list(v.get('slots', [v['largest']]))) for n, v in nodes.items()}
+    for parts, reason, req, cpu, mem, gres, dep, features, exclude in pending:
+        if (
+            reason not in ('Resources', 'Priority', 'None', '(null)')
+            or dep not in ('(null)', 'N/A', 'None', '')
+            or features not in ('(null)', 'N/A', 'None', '')
+        ):
+            continue
+        if not cpu.isdigit() or not gib(mem):
+            continue
+        need = gib(mem) * (int(cpu) if mem.endswith('c') else 1)
+        candidates = []
+        for n, v in left.items():
+            if not v['active'] or n in exclude.split(','):
+                continue
+            if req not in ('', '(null)', 'N/A', 'None') and n not in req.split(','):
+                continue
+            if not set(parts.split(',')) & {PART[n], 'gpu-all'}:
+                continue
+            if v['cpu'] < int(cpu) or v['mem'] + 1e-6 < need:
+                continue
+            m = re.search(r'(gpu|shard)(?::[^:,]+)?:(\d+)', gres)
+            if not m:
+                continue
+            k = int(m[2]) if m[1] == 'shard' else v['spg'] * int(m[2])
+            if k > v['spg']:
+                continue
+            able = [(x, i) for i, x in enumerate(v['slots']) if x >= k]
+            remain, index = min(able) if able else (0, -1)
+            candidates.append((bool(able), sum(v['slots']) / v['spg'], n, k, index))
+        if candidates:
+            fits, _, n, k, index = max(candidates)
+            if not fits:
+                blocked[n] += 1
+            else:
+                left[n]['slots'][index] -= k
+                left[n]['cpu'] -= int(cpu)
+                left[n]['mem'] -= need
+    return blocked
+
+
+def stabilize(v, prev, ts, competition):
+    raw = idle(v['free'] / v['total']) if v['active'] and not competition else 1.0
+    if not prev or ts - prev.get('ts', 0) > 90:
+        prev = {}
+    since = prev['since'] if prev.get('raw') == raw else ts
+    prior = prev.get('factor', 1.0)
+    return dict(
+        v,
+        raw=raw,
+        since=since,
+        ts=ts,
+        blocked=competition,
+        factor=raw if raw >= prior or ts - since >= 180 else prior,
+    )
+
+
+def qos_targets(rows, actual):
+    sums = defaultdict(lambda: [0.0, 0.0])
+    for r in rows.values():
+        a = r['account']
+        q = r['qos']
+        if not a.startswith('u_') or q != 'q_' + a[2:] or not re.fullmatch(r'q_[a-z0-9_.-]+', q):
+            continue
+        sums[q][0] += r['base'] * r['factor']
+        sums[q][1] += r.get('native_base', r['base'])
+    result = {'normal': 1.0}
+    for q in actual:
+        if q in sums and sums[q][1]:
+            result[q] = round(max(0.02, sums[q][0] / sums[q][1]), 2)
+    return result
+
+
+def current_price(t, w):
+    # Single-node MAX_TRES based on the allocation, not live consumption.
+    gpu = float(t.get("gres/gpu", 0)) * w["gpu"] + float(t.get("gres/shard", 0)) * w["shard"]
+    pts = [
+        round(gpu, 6),
+        round(float(t.get("cpu", 0)) * w["cpu"], 6),
+        round(gib(t.get("mem", "0")) * w["mem"], 6),
+    ]
+    if not all(x >= 0 for x in pts) or not max(pts):
+        raise ValueError("invalid allocation")
+    return max(pts), pts
+
+
+def elastic_price(n, j, a, start, t, w, now, price, pts, cache):
+    try:
+        if n not in cache:
+            cache[n] = json.loads((Path('/run/lab-private-ram') / (n + '.json')).read_text())['items'][
+                '_elastic'
+            ]
+        d = cache[n]
+        x = d['jobs'][j]
+        if d['node'] != n or x['node'] != n or not -2 <= now - d['ts'] <= 45:
+            return price, pts
+        if x['start'] != start or x['account'] != a or x['req'] != round(gib(t['mem']) * 1024**3):
+            return price, pts
+        if not x['req'] < x['used'] <= x['hard'] + 1024**2 or (
+            x['hard'] > 2 * x['req'] and not x.get('stage')
+        ):
+            return price, pts
+        ram = round(min(x['used'], x['hard']) / 1024**3 * w['mem'], 6)
+        return max(price, ram), [pts[0], pts[1], max(pts[2], ram)]
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return price, pts
+
+
+def collect(ctx, now, alloc, prev):
+    import lab_cpu
+
+    cpu_cache = {}
+    samples = {}
+    nodes = snapshot()
+    pending = []
+    for x in call('squeue', '-h', '-t', 'PD', '-o', '%P|%r|%n|%C|%m|%b|%E|%f|%x|%j').splitlines():
+        cells = x.split('|', 9)
+        if len(cells) == 10 and not cells[9].startswith('legacy-gpu-hold-'):
+            pending.append(cells[:9])
+    df = call(
+        'sacct',
+        '-nXP',
+        '-a',
+        '-S',
+        'now-15minutes',
+        '-o',
+        'JobIDRaw,Start,End,State,AllocTRES,Account,QOS,NodeList,ElapsedRaw,Partition',
+    )
+    history = {}
+    for x in df.splitlines():
+        j, start, end, st, t, a, q, n, sec, part = x.split('|')
+        if n not in PART or not j.isdigit() or not epoch(start):
+            continue
+        history[j] = (epoch(start), epoch(end), st, tres(t), a, q, n, part)
+    current = {}
+    cards = {}
+    old = ctx['_load_json_dict']((ctx['COLOC_LEDGER_RUN'], ctx['COLOC_LEDGER_SHARED']))
+    for line in call(
+        'squeue', '-h', '-t', 'R,ST,S,CG,CF', '-o', '%i|%t|%a|%q|%N|%P|%b|%C|%m|%S|%j'
+    ).splitlines():
+        j, st, a, q, n, part, gres, cpu, mem, start, name = line.split('|', 10)
+        if not j.isdigit() or n not in nodes:
+            continue
+        hold = name.startswith('legacy-gpu-hold-')
+        rec = history.get(j)
+        if (
+            rec
+            and rec[0] == epoch(start)
+            and rec[1]
+            and rec[1] <= now
+            and rec[4] == a
+            and rec[6] == n
+            and rec[2].split()[0]
+            in ('COMPLETED', 'CANCELLED', 'TIMEOUT', 'FAILED', 'OUT_OF_MEMORY', 'NODE_FAIL')
+        ):
+            logging.error("ignoring stale Slurm allocation %s on %s after recorded end", j, n)
+            continue
+        current[j] = (a, q, n, st, hold)
+    if current and not alloc:
+        raise ValueError('missing allocation map')
+    for n, v in nodes.items():
+        d = ctx['read_state_file'](n) or {}
+        ok = bool(
+            d.get('probe_ok')
+            and d.get('apps_query_ok')
+            and -5 <= now - d.get('timestamp', 0) <= 120
+            and len(d.get('gpus', [])) == v['total']
+        )
+        v.update(healthy=ok, active=v['active'] and ok, free=0, largest=0, slots=[])
+        if not ok:
+            continue
+        for g in d['gpus']:
+            key = n, int(g.get('slurm_idx', g['index']))
+            slot = alloc.get(key, {})
+            active = [
+                str(u['id'])
+                for u in slot.get('user_jobs', [])
+                if str(u['id']) in current and current[str(u['id'])][3] == 'R'
+            ]
+            procs = defaultdict(list)
+            for p in g.get('slurm_pids', []):
+                if p.get('pid', 0) > 0:
+                    procs[str(p['job_id'])].append(p['type'])
+            users = {
+                billing_id.canonical(current[j][0])
+                for j in active
+                if j in procs and current[j][0].startswith('u_')
+            }
+            for j in active + list(map(str, slot.get('hold_jids', []))):
+                mps = mps_processes(procs[j])
+                count = (
+                    len(users)
+                    if procs[j] and j in current and billing_id.canonical(current[j][0]) in users
+                    else 1
+                )
+                cards[j] = (g['uuid'], max(1, count), mps)
+            legacy = g.get('legacy_pids', [])
+            taken = (
+                slot.get('exclusive')
+                or slot.get('hold_jids')
+                or (
+                    legacy
+                    and (sum(p.get('mem_mib', 0) for p in legacy) >= 2560 or g.get('util_gpu', 0) >= 5)
+                )
+            )
+            if taken:
+                continue
+            if not slot.get('user_jobs') and not g.get('slurm_pids'):
+                v['free'] += 1
+                v['largest'] = v['spg']
+                v['slots'].append(v['spg'])
+            else:
+                space = max(0, v['spg'] - max(slot.get('used_shards', 0), len(procs)))
+                v['slots'].append(space)
+                v['largest'] = max(v['largest'], space)
+    busy = congestion(nodes, pending)
+    pools = {n: stabilize(v, prev.get('pools', {}).get(n), now, busy[n]) for n, v in nodes.items()}
+    actual = {
+        q: float(f)
+        for q, f in (
+            r.split('|')
+            for r in call('sacctmgr', '-nP', 'show', 'qos', 'format=Name,UsageFactor').splitlines()
+        )
+    }
+    weights = ctx['_load_partition_billing_weights']()
+    for node in pools:
+        pools[node]['prices'] = weights[PART[node]]
+    rows = {}
+    for j, (a, q, n, st, hold) in current.items():
+        if st not in ('R', 'ST'):
+            continue
+        if j not in history:
+            continue
+        start, _, _, t, acct, _, node, part = history[j]
+        if n != node or acct != a or not t.get('billing'):
+            continue
+        gpu, count, mps = cards.get(j, ('', 1, False))
+        w = weights.get(part, weights[PART[n]])
+        price, pts = current_price(t, w)
+        if not hold and st == 'R':
+            price, pts = elastic_price(n, j, a, start, t, w, now, price, pts, samples)
+            if n not in cpu_cache:
+                cpu_cache[n] = lab_cpu.read(n, now)
+            cpu_row = lab_cpu.record(cpu_cache[n], j, a, start)
+            price, pts = lab_cpu.price(cpu_row, int(t.get('cpu', 0)), w, price, pts)
+        shared = 1.0 if hold or st != 'R' or 'gres/gpu' in t else share(count, mps)
+        pool = pools[n]['factor'] if st == 'R' else 1.0
+        rows[j] = dict(
+            account=a,
+            qos=q,
+            node=n,
+            job=j,
+            start=start,
+            uuid=gpu,
+            st=st,
+            hold=hold,
+            base=price,
+            native_base=float(t['billing']),
+            pts=pts,
+            users=count,
+            mps=mps,
+            share=shared,
+            idle=pool,
+            factor=round(pool * shared, 5),
+            before=actual.get(q, 1.0),
+            old=old.get(j, {}).get('cur', 1.0),
+        )
+    missing = [j for j, r in current.items() if r[3] in ('R', 'ST') and j not in rows]
+    return dict(ts=now, pools=pools, jobs=rows, pending=len(pending), missing=missing), history, actual
+
+
+def connect(base):
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db = sqlite3.connect(base / 'usage.db', timeout=3)
+    db.executescript(
+        """
+    CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, data TEXT);
+    CREATE TABLE IF NOT EXISTS samples(t INTEGER PRIMARY KEY,dt INTEGER,valid INTEGER,pending INTEGER,pools TEXT,errors TEXT);
+    CREATE TABLE IF NOT EXISTS spans(t INTEGER,j TEXT,start INTEGER,account TEXT,node TEXT,uuid TEXT,hold INTEGER,dt INTEGER,base REAL,users INTEGER,mps INTEGER,share REAL,idle REAL,factor REAL,actual REAL,qos TEXT,quality TEXT,PRIMARY KEY(t,j,start));
+    CREATE TABLE IF NOT EXISTS native_rates(t INTEGER,j TEXT,start INTEGER,native_base REAL,PRIMARY KEY(t,j,start));
+    CREATE VIEW IF NOT EXISTS priced_spans AS SELECT s.*,coalesce(n.native_base,s.base) AS native_base FROM spans s LEFT JOIN native_rates n USING(t,j,start);
+    CREATE INDEX IF NOT EXISTS by_job ON spans(j,start,t);
+    """
+    )
+    return db
+
+
+def atomic(path, d, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=str(path.parent), delete=False, mode='w') as f:
+        json.dump(d, f, separators=(',', ':'))
+        os.fchmod(f.fileno(), mode)
+    os.replace(f.name, path)
+
+
+def settle(db, prev, s, hist):
+    t = s['ts']
+    beg = prev.get('ts', t)
+    gap = t - beg
+    if gap <= 0:
+        return 0
+    valid = gap <= 100
+
+    def insert(j, r, left, right, quality):
+        dt = max(0, min(t, right) - max(beg if quality != 'short_estimate' else prev['since'], left))
+        if dt <= 0:
+            return
+        wrote = db.execute(
+            'INSERT OR IGNORE INTO spans VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (
+                t,
+                j,
+                r['start'],
+                r['account'],
+                r['node'],
+                r.get('uuid', ''),
+                int(r.get('hold', False)),
+                dt,
+                r['base'],
+                r.get('users', 1),
+                r.get('mps', False),
+                r['share'],
+                r['idle'],
+                r['factor'],
+                r['actual'],
+                r['qos'],
+                quality if valid else 'gap',
+            ),
+        )
+        if wrote.rowcount and r.get('native_base', r['base']) != r['base']:
+            db.execute('INSERT INTO native_rates VALUES(?,?,?,?)', (t, j, r['start'], r['native_base']))
+
+    for j, r in prev.get('jobs', {}).items():
+        h = hist.get(j)
+        end = h[1] if h and h[0] == r['start'] and h[1] else t
+        quality = 'observed' if r.get('uuid') else 'unmapped'
+        if j not in s['jobs'] and not (h and h[1]):
+            quality = 'uncertain_end'
+        insert(j, r, r['start'], end, quality)
+    for j, r in s['jobs'].items():
+        if prev['jobs'].get(j, {}).get('start') != r['start']:
+            h = hist.get(j)
+            end = h[1] if h and h[0] == r['start'] and h[1] else t
+            insert(j, dict(r, actual=r['before']), r['start'], end, 'first_sample')
+    # Jobs that both start and finish between samples. No invented sharing history.
+    for j, (start, end, st, tres_, a, q, n, part) in hist.items():
+        if (
+            j in prev['jobs']
+            or j in s['jobs']
+            or start < max(prev['since'], beg - 600)
+            or not end
+            or end > t
+            or not tres_.get('billing')
+        ):
+            continue
+        if db.execute('SELECT 1 FROM spans WHERE j=? AND start=? LIMIT 1', (j, start)).fetchone():
+            continue
+        factor = prev['pools'].get(n, {}).get('factor', 1)
+        w = s['pools'][n]['prices']
+        bp = current_price(tres_, w)[0] if start >= s['repriced'] else float(tres_['billing'])
+        insert(
+            j,
+            dict(
+                start=start,
+                account=a,
+                node=n,
+                base=bp,
+                native_base=float(tres_['billing']),
+                qos=q,
+                share=1.0,
+                idle=factor,
+                factor=factor,
+                actual=prev.get('qos', {}).get(q, 1.0),
+            ),
+            start,
+            end,
+            'short_estimate',
+        )
+    return gap
+
+
+def update(s, hist, q, base, apply=False):
+    now = s['ts']
+    rows = s['jobs']
+    with closing(connect(base)) as db:
+        item = db.execute('SELECT data FROM state WHERE id=1').fetchone()
+        prev = json.loads(item[0]) if item else {}
+        if prev.get('ts', 0) >= now:
+            return prev
+        s['since'] = prev.get('since', now)
+        s['repriced'] = prev.get('repriced', now)
+        s['errors'] = []
+        want = qos_targets(rows, q)
+        for name in q:
+            if re.fullmatch(r'q_[a-z0-9_.-]+', name) and name not in want:
+                want[name] = 1.0
+        if s['missing']:
+            s['errors'].append('missing accounting metadata')
+        if apply and not s['errors']:
+            changed = False
+            for name, rate in want.items():
+                if name in q and abs(q[name] - rate) > 0.0001:
+                    try:
+                        call(
+                            'sacctmgr',
+                            '-i',
+                            'modify',
+                            'qos',
+                            'where',
+                            'name=' + name,
+                            'set',
+                            'UsageFactor=%.2f' % rate,
+                        )
+                        changed = True
+                    except Exception:
+                        s['errors'].append('update ' + name)
+            if changed:
+                q = {
+                    k: float(v)
+                    for k, v in (
+                        line.split('|')
+                        for line in call(
+                            'sacctmgr', '-nP', 'show', 'qos', 'format=Name,UsageFactor'
+                        ).splitlines()
+                    )
+                }
+            for name, rate in want.items():
+                if abs(q.get(name, -1) - rate) > 0.0001:
+                    s['errors'].append('verify ' + name)
+        s['qos'] = q
+        s['desired'] = want
+        for j, r in rows.items():
+            r['actual'] = q.get(r['qos'], 1.0)
+            r['rate'] = round(r['base'] * r['factor'] / 100, 6)
+            r['personal'] = r['account'].startswith('u_') and r['qos'] == 'q_' + r['account'][2:]
+        with db:
+            gap = settle(db, prev, s, hist)
+            db.execute(
+                'INSERT OR REPLACE INTO samples VALUES(?,?,?,?,?,?)',
+                (
+                    now,
+                    gap,
+                    int(gap <= 100 and not s['errors']),
+                    s['pending'],
+                    json.dumps(s['pools']),
+                    json.dumps(s['errors']),
+                ),
+            )
+            db.execute('INSERT OR REPLACE INTO state VALUES(1,?)', (json.dumps(s),))
+            if now // 3600 != prev.get('ts', 0) // 3600:
+                for table in ('spans', 'samples', 'native_rates'):
+                    db.execute('DELETE FROM ' + table + ' WHERE t<?', (now - 30 * 86400,))
+        if 'repriced' not in prev:
+            atomic(base / 'repricing.json', s)
+        if not prev:
+            atomic(base / 'baseline.json', s)
+        atomic(base / 'latest.json', s)
+        if s['errors']:
+            logging.error('billing: %s', s['errors'])
+    return s
+
+
+def tick(ctx, now, alloc, base=BASE, apply=True):
+    try:
+        prev = json.loads((base / 'latest.json').read_text())
+    except FileNotFoundError:
+        prev = {}
+    return update(*collect(ctx, int(now), alloc, prev), base, apply)
+
+
+def latest():
+    try:
+        d = json.loads(LIVE.read_text())
+        if 0 <= time.time() - d['ts'] < 120:
+            return d
+    except (OSError, ValueError, KeyError):
+        pass
+    return {}
+
+
+def public(r):
+    return {
+        k: r[k]
+        for k in (
+            'base',
+            'factor',
+            'actual',
+            'personal',
+            'share',
+            'idle',
+            'rate',
+            'users',
+            'mps',
+            'start',
+            'native_base',
+        )
+        if k in r
+    }
+
+
+def history(acct):
+    return {j: v for a in billing_id.accounts(acct) for j, v in _single_history(a).items()}
+
+
+def _single_history(acct):
+    out = {}
+    try:
+        with closing(
+            sqlite3.connect('file:' + str(BASE / 'usage.db') + '?mode=ro', uri=True, timeout=1)
+        ) as db:
+            for j, dt_, cost, raw, actual in db.execute(
+                """SELECT j,sum(dt),sum(dt*base*factor)/360000.,sum(dt*base)/360000.,sum(dt*native_base*actual)/360000. FROM priced_spans WHERE account=? AND t>? GROUP BY j""",
+                (acct, int(time.time() - 604800)),
+            ):
+                out[j] = (dt_, cost, raw, actual)
+    except sqlite3.Error:
+        pass
+    return out

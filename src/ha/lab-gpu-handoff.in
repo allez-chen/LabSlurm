@@ -1,0 +1,47 @@
+#!/usr/bin/python3
+"""Record my own maintenance handoff without changing or stopping a workload."""
+
+import argparse
+import datetime as dt
+import json
+import os
+import pwd
+import tempfile
+from pathlib import Path
+
+p = argparse.ArgumentParser(description=__doc__)
+p.add_argument("window", choices=["gpu02-@@HEAD@@-isolation", "gpu02-pro6000-driver"])
+p.add_argument("--state", required=True, choices=["checkpointed", "finished", "cannot-release"])
+p.add_argument(
+    "--recovery", required=True, help="Checkpoint, completed output or reason the task must continue"
+)
+p.add_argument(
+    "--resume", required=True, help="Recovery recipe or location of the private instructions"
+)
+args = p.parse_args()
+uid = os.getuid()
+directory = Path("/var/lib/lab-gpu-maintenance") / args.window / str(uid)
+if not directory.is_dir() or directory.stat().st_uid != uid:
+    p.error("no handoff directory for this identity and window")
+if not args.recovery.strip() or not args.resume.strip():
+    p.error("enter the recovery reference and restart details")
+record = dict(
+    uid=uid,
+    user=pwd.getpwuid(uid).pw_name,
+    window=args.window,
+    state=args.state,
+    recovery=args.recovery,
+    resume=args.resume,
+    at=dt.datetime.now(dt.timezone.utc).isoformat(),
+)
+fd, name = tempfile.mkstemp(dir=directory, prefix=".handoff-")
+try:
+    with os.fdopen(fd, "w") as stream:
+        json.dump(record, stream, ensure_ascii=False, indent=2)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(name, directory / "handoff.json")
+finally:
+    Path(name).unlink(missing_ok=True)
+print("Recorded", args.state, "for", record["user"], "in", args.window)

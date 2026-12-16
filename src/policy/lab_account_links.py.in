@@ -1,0 +1,357 @@
+"""Restore verified cross-machine membership without changing Linux IDs."""
+
+import base64
+import binascii
+import hashlib
+import json
+import time
+import os
+import pwd
+import grp
+import re
+import stat
+import subprocess
+from pathlib import Path
+
+NAME = re.compile(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,31}')
+NODES = @@NODE_NAMES@@
+POOL_NODES = tuple(@@LOCAL_POOLS@@)
+FIRST_UID, UID_LIMIT = @@FIRST_UID@@, @@UID_LIMIT@@
+WINDOW = Path('/etc/slurm/uid-window.json')
+
+
+def valid_new_name(name):
+    return isinstance(name, str) and re.fullmatch(r'[a-z_][a-z0-9_-]{1,30}', name) is not None
+
+
+def authorized_keys(text):
+    """Accept plain OpenSSH public keys only. Keep comments and reject malformed entries."""
+    if not isinstance(text, str) or len(text) > 32768 or '\0' in text:
+        raise ValueError('SSH 公钥格式不正确。')
+    lines = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) < 2 or not parts[0].startswith(('ssh-', 'ecdsa-', 'sk-')):
+            raise ValueError('请填写 OpenSSH 公钥，每行一个。')
+        try:
+            blob = base64.b64decode(parts[1], validate=True)
+            label = parts[0].encode('ascii')
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError('SSH 公钥编码无效。') from exc
+        if len(blob) <= len(label) + 4 or not blob.startswith(len(label).to_bytes(4, 'big') + label):
+            raise ValueError('SSH 公钥类型与内容不符。')
+        lines.append(line.strip())
+    return '\n'.join(lines)
+
+
+def member_shape(row):
+    """Heterogeneous node-local UID/GID pairs are valid."""
+    return (
+        isinstance(row, dict)
+        and isinstance(row.get('user'), str)
+        and NAME.fullmatch(row['user']) is not None
+        and all(type(row.get(k)) is int and 1000 < row[k] < 60000 for k in ('uid', 'gid'))
+    )
+
+
+def read_users(path):
+    users = json.loads(path.read_bytes())['users']
+    if not isinstance(users, dict):
+        raise ValueError('Invalid bindings')
+    return users
+
+
+def digest(users):
+    return hashlib.sha256(json.dumps(users, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def local_member(row):
+    if not member_shape(row):
+        return False
+    try:
+        p = pwd.getpwnam(row['user'])
+        group = grp.getgrgid(p.pw_gid)
+    except KeyError:
+        return False
+    return (
+        1000 < p.pw_uid < 60000
+        and 1000 < p.pw_gid < 60000
+        and row == dict(user=p.pw_name, uid=p.pw_uid, gid=p.pw_gid)
+        and not set(group.gr_mem) - {p.pw_name}
+        and sum(u.pw_uid == p.pw_uid or u.pw_gid == p.pw_gid for u in pwd.getpwall()) == 1
+    )
+
+
+def node_status(path, node, req):
+    users = read_users(path)
+    row = req.get('member')
+    return {
+        'ok': True,
+        'node': node,
+        'revision': digest(users),
+        'valid': row is None or local_member(row),
+    }
+
+
+def verify_update(req, path, node):
+    """Compare the expected old map and only accept the declared account change."""
+    if WINDOW.exists() or node not in NODES:
+        return False
+    data = req.get('data')
+    owner = req.get('owner')
+    if not isinstance(data, dict) or not isinstance(owner, str) or not NAME.fullmatch(owner):
+        return False
+    old_data = json.loads(path.read_bytes())
+    old, new = old_data['users'], data.get('users')
+    if not isinstance(new, dict) or digest(old) != req.get('expected'):
+        return False
+    if 'updated_at' in data and type(data['updated_at']) is not int:
+        return False
+    if any(k != owner and old.get(k) != new.get(k) for k in set(old) | set(new)):
+        return False
+    entry = new.get(owner, {})
+    if not isinstance(entry, dict):
+        return False
+    try:
+        validate_owner(owner, entry, old)
+    except (ValueError, TypeError, KeyError):
+        return False
+    return node not in entry or local_member(entry[node])
+
+
+def pool_update(req, path, node, pools):
+    """Change only top-level entries for this identity. Preserve unrelated grants."""
+    if node not in pools or WINDOW.exists():
+        return dict(ok=False)
+    users = read_users(path)
+    owner = req['owner']
+    if not NAME.fullmatch(owner) or req['revision'] != digest(users):
+        return dict(ok=False)
+    current = users.get(owner, {})
+    ids = {row['uid'] for row in current.values()}
+    previous = {int(x) for x in req['previous']}
+    if any(not 1000 < x < 60000 for x in ids | previous):
+        return dict(ok=False)
+    parent = Path('/run/lab-share-guard') / pools[node][0] / 'raw'
+    if not any(
+        line.split()[4] == str(parent) and ' - ext4 ' in line
+        for line in Path('/proc/self/mountinfo').read_text().splitlines()
+    ):
+        return dict(ok=False)
+    target = parent / owner
+    if not target.exists() and not ids:
+        return dict(ok=True)
+    if ids:
+        target.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(target, os.O_NOFOLLOW | os.O_DIRECTORY | os.O_RDONLY)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != 0 or st.st_gid != 0 or st.st_dev != parent.stat().st_dev or st.st_mode & 0o007:
+            return dict(ok=False)
+        dest = '/proc/self/fd/' + str(fd)
+
+        def run(*args):
+            return subprocess.check_output(
+                [*args, dest], pass_fds=(fd,), text=True, timeout=6, stderr=subprocess.DEVNULL
+            )
+
+        before = run('/usr/bin/getfacl', '-cnp')
+        if any(
+            s.startswith(('mask::', 'default:mask::')) and not s.endswith('rwx')
+            for s in before.splitlines()
+        ):
+            if (
+                re.search(r'^(?:default:)?(?:user|group):[0-9]+:', before, re.M)
+                or stat.S_IMODE(st.st_mode) != 0o700
+            ):
+                return dict(ok=False)
+        remove = [
+            f'{prefix}u:{uid}'
+            for uid in previous - ids
+            for prefix in ('', 'd:')
+            if (('default:' if prefix else '') + f'user:{uid}:') in before
+        ]
+        grant = [
+            'u:@@MPS_UID@@:rx',
+            'm::rwx',
+            'd:u:@@MPS_UID@@:rx',
+            'd:m::rwx',
+            'd:o::---',
+        ]
+        for uid in sorted(ids):
+            grant.extend((f'u:{uid}:rwx', f'd:u:{uid}:rwx'))
+        if remove:
+            run('/usr/bin/setfacl', '-n', '-x', ','.join(remove))
+        if ids:
+            run('/usr/bin/setfacl', '-n', '-m', ','.join(grant))
+        after = run('/usr/bin/getfacl', '-cnp')
+        for uid in ids:
+            if any(prefix + f'user:{uid}:rwx' not in after.splitlines() for prefix in ('', 'default:')):
+                return dict(ok=False)
+        return dict(ok=True)
+    finally:
+        os.close(fd)
+
+
+def current_login(session, users):
+    if not session or not session.get('is_personal'):
+        return False
+    n = session.get('login_node')
+    if (
+        n not in NODES
+        or not isinstance(session.get('primary_user'), str)
+        or not NAME.fullmatch(session['primary_user'])
+    ):
+        return False
+    if not all(key in session for key in ('login_user', 'uid', 'gid')):
+        return False
+    if not isinstance(session['login_user'], str) or not NAME.fullmatch(session['login_user']):
+        return False
+    if any(type(session[k]) is not int or not 1000 <= session[k] < 60000 for k in ('uid', 'gid')):
+        return False
+    who = session['primary_user']
+    login = dict(user=session['login_user'], uid=session['uid'], gid=session['gid'])
+    hits = [
+        k
+        for k, v in users.items()
+        if n in v and (v[n]['user'] == login['user'] or v[n]['uid'] == login['uid'])
+    ]
+    if hits or who in users:
+        return hits == [who] and users[who][n] == login
+    return login['user'] == who
+
+
+def check_members(call, users, members):
+    revision = digest(users)
+    for n in NODES:
+        result = call(n, dict(action='link_status', member=members.get(n)))
+        if not (
+            result.get('ok')
+            and result.get('node') == n
+            and result.get('valid')
+            and result.get('revision') == revision
+        ):
+            raise ValueError('节点身份或映射不一致，请核对 ' + n)
+
+
+def publish(call, config, owner, members):
+    """Update a single group. Never replay a whole stale file over a changed node."""
+    previous = config['users']
+    updated = dict(previous)
+    if members:
+        updated[owner] = members
+    else:
+        updated.pop(owner, None)
+    changed = []
+    pools = []
+
+    def sync(n, old, new):
+        return call(
+            n,
+            dict(
+                action='sync_bindings',
+                expected=digest(old),
+                owner=owner,
+                data=dict(config, users=new, updated_at=int(time.time())),
+            ),
+        ).get('ok')
+
+    def access(n, old, new):
+        return call(
+            n,
+            dict(
+                action='link_pool',
+                revision=digest(new),
+                owner=owner,
+                previous=sorted({x['uid'] for x in old.get(owner, {}).values()}),
+            ),
+        ).get('ok')
+
+    try:
+        check_members(call, previous, members)
+        for n in NODES:
+            changed.append(n)
+            if not sync(n, previous, updated):
+                raise ValueError(n)
+        check_members(call, updated, members)
+        for n in POOL_NODES:
+            pools.append(n)
+            if not access(n, previous, updated):
+                raise ValueError(n)
+        for n in NODES:
+            if not call(n, dict(action='link_refresh')).get('ok'):
+                raise ValueError(n)
+    except Exception as exc:
+        if not changed:
+            raise
+        failed = []
+        for n in changed:
+            try:
+                got = call(n, dict(action='link_status')).get('revision')
+                if got != digest(previous) and not (
+                    got == digest(updated) and sync(n, updated, previous)
+                ):
+                    failed.append(n)
+            except Exception:
+                failed.append(n)
+        for n in pools:
+            try:
+                if not access(n, updated, previous):
+                    failed.append(n)
+            except Exception:
+                failed.append(n)
+        for n in changed:
+            try:
+                if not call(n, dict(action='link_refresh')).get('ok'):
+                    failed.append(n)
+            except Exception:
+                failed.append(n)
+        if failed:
+            raise ValueError('同步未完成，请管理员核对 ' + '、'.join(sorted(set(failed)))) from exc
+        raise ValueError('跨机同步未完成，已恢复原绑定。') from exc
+
+
+# Optional legacy conflict checks contain hashes of observed logins only.
+# No assigned numbers, grants or UID allocation decisions come from this file.
+ORIGINS = Path('/etc/slurm/lab-login-proofs.json')
+
+
+def proofs():
+    try:
+        result = json.loads(ORIGINS.read_bytes())
+        if not isinstance(result, dict) or not all(
+            isinstance(entry, dict) and all(isinstance(entry.get(k), list) for k in ('logins', 'names'))
+            for entry in result.values()
+        ):
+            raise ValueError('invalid identity proofs')
+        return result
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise ValueError('登录身份核验暂不可用。') from exc
+
+
+def original_login(owner, node, row):
+    origin = proofs().get(digest(['owner', owner.lower()]))
+    return origin is None or digest(['login', node, row]) in origin['logins']
+
+
+def validate_owner(owner, group, users):
+    if not isinstance(owner, str) or not NAME.fullmatch(owner):
+        raise ValueError('账号格式有误。')
+    owner_id = digest(['owner', owner.lower()])
+    conflict_names = {n for k, e in proofs().items() if k != owner_id for n in e['names']}
+    for node, row in group.items():
+        if node not in NODES or not member_shape(row):
+            raise ValueError('只能绑定普通个人账号。')
+        claims = {owner.lower(), row['user'].lower()}
+        for other, records in users.items():
+            if other == owner:
+                continue
+            names = {other.lower()} | {x['user'].lower() for x in records.values()}
+            if claims & names or records.get(node, {}).get('uid') == row['uid']:
+                raise ValueError('该账号已归属其他身份，不能重复绑定。')
+        if any(digest(['name', n]) in conflict_names for n in claims):
+            raise ValueError('登录名与其他现有身份冲突。')

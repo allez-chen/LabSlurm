@@ -1,0 +1,15 @@
+# Keep the existing proxy policy for unrelated destinations.
+_lab_add_peers() {
+    _lab_list=$1
+    for _lab_peer in @@PEERS@@ @@VIP@@ @@DOMAIN@@; do
+        case ",${_lab_list}," in
+            *,"$_lab_peer",*|*,\*,*) ;;
+            *) _lab_list="${_lab_list:+$_lab_list,}$_lab_peer" ;;
+        esac
+    done
+    printf '%s' "$_lab_list"
+}
+no_proxy=$(_lab_add_peers "${no_proxy:-${NO_PROXY:-}}")
+NO_PROXY=$(_lab_add_peers "${NO_PROXY:-$no_proxy}")
+export no_proxy NO_PROXY
+unset -f _lab_add_peers

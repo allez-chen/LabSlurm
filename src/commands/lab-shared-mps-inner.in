@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+set -euo pipefail
+_lab_trace() {
+  if [[ "${SLURM_JOB_ID:-}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    /usr/bin/python3 -ISB /usr/libexec/lab_launch_trace.py "$@" 2>/dev/null || :
+  fi
+}
+umask 0002
+_lab_phase=python
+trap 'rc=$?; if (( rc )); then _lab_trace "$_lab_phase" failed; fi' EXIT
+# Check with the actual MPS UID and retained caller groups, before CUDA startup.
+case "${1##*/}" in
+    python|python[23]*) if [[ "${LAB_STORAGE_PREPARED:-0}" == 1 ]]; then
+        /usr/bin/python3 -ISB /usr/libexec/lab-mps-local.py check "$1"
+    else
+        /usr/bin/python3 -ISB /usr/libexec/lab-mps-python.py check "$1"
+    fi ;;
+esac
+
+_lab_phase=cache
+REAL_USER="${LAB_REAL_USER:-${USER:-unknown}}"
+if [[ -d @@LOCAL_USER_ROOT@@/.labmps_cache ]]; then
+  CACHE_BASE="@@LOCAL_USER_ROOT@@/.labmps_cache/${REAL_USER}"
+else
+  CACHE_BASE="/var/tmp/labmps_cache/${REAL_USER}"
+fi
+if [[ "${LAB_ACL_LAYOUT:-}" == 2 && "${SLURM_JOB_ID:-}" =~ ^[0-9]+$ ]]; then
+  mkdir -p -- "$CACHE_BASE"
+else
+mkdir -p "$CACHE_BASE"/{xdg,warp,inductor,triton,mpl} 2>/dev/null || true
+export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$CACHE_BASE/xdg}"
+export WARP_CACHE_PATH="${WARP_CACHE_PATH:-$CACHE_BASE/warp}"
+export TORCHINDUCTOR_CACHE_DIR="${TORCHINDUCTOR_CACHE_DIR:-$CACHE_BASE/inductor}"
+export TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-$CACHE_BASE/triton}"
+export MPLCONFIGDIR="${MPLCONFIGDIR:-$CACHE_BASE/mpl}"
+
+# Keep native extension builds separate for each job. Respect explicit paths.
+if [[ -z "${TORCH_EXTENSIONS_DIR:-}" && "${SLURM_JOB_ID:-}" =~ ^[0-9]+$ ]]; then
+  _extensions="$CACHE_BASE/torch_extensions/$SLURM_JOB_ID"
+  if mkdir -p -- "$_extensions" && [[ -w "$_extensions" && -x "$_extensions" ]]; then
+    export TORCH_EXTENSIONS_DIR="$_extensions"
+  fi
+  unset _extensions
+fi
+fi
+_lab_phase=mps
+SMI_TARGET=()
+if [[ -n "${LAB_MPS_GPU:-}" ]]; then
+  SMI_TARGET=(-i "${LAB_MPS_GPU}")
+elif [[ "${CUDA_VISIBLE_DEVICES:-}" == GPU-* ]]; then
+  SMI_TARGET=(-i "${CUDA_VISIBLE_DEVICES%%,*}")
+fi
+# A whole-card allocation has already exited via the outer launcher. Every
+# process reaching this point must have one identifiable GPU and an MPS cap.
+if ! GPU_LINE=$(timeout 5 /usr/bin/nvidia-smi "${SMI_TARGET[@]}" --query-gpu=uuid,memory.total --format=csv,noheader,nounits 2>/dev/null); then
+  echo "[lab-shared-mps] GPU query failed. Shared launch refused." >&2
+  exit 75
+fi
+GPU_ROW='^(GPU-[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}),[[:blank:]]*([1-9][0-9]{0,7})$'
+if [[ ! "$GPU_LINE" =~ $GPU_ROW ]]; then
+  echo "[lab-shared-mps] Expected exactly one GPU UUID and device capacity." >&2
+  exit 75
+fi
+GPU_UUID="${BASH_REMATCH[1]}"
+TOTAL_MIB="${BASH_REMATCH[2]}"
+SHORT_ID="${GPU_UUID#GPU-}"
+SHORT_ID="${SHORT_ID:0:12}"
+
+PIPE_DIR="/tmp/mps-shared-${SHORT_ID}"
+LOG_DIR="/tmp/mps-shared-log-${SHORT_ID}"
+
+mps_control_alive() {
+  [[ -S "${PIPE_DIR}/control" ]] || return 1
+  echo get_server_list | CUDA_MPS_PIPE_DIRECTORY="$PIPE_DIR" timeout 3 nvidia-cuda-mps-control >/dev/null 2>&1
+}
+
+if ! mps_control_alive; then
+  echo "[lab-shared-mps] MPS control daemon at ${PIPE_DIR} not responding; waiting up to 20s for systemd watchdog self-heal..." >&2
+  recovered=0
+  for _ in $(seq 1 10); do
+    sleep 2
+    if mps_control_alive; then
+      recovered=1
+      break
+    fi
+  done
+  if (( recovered == 0 )); then
+    echo "[lab-shared-mps] MPS control daemon is unavailable after the recovery wait. Shared launch refused." >&2
+    trap - EXIT; _lab_trace mps timeout
+    exit 75
+  fi
+fi
+
+_lab_phase=shard
+# A Slurm allocation overrides the submit-time estimate. One GPU per job.
+SHARDS="${SLURM_SHARDS_ON_NODE:-}"
+if [[ -z "$SHARDS" && "${SLURM_JOB_TRES_PER_NODE:-}" == *shard* ]]; then
+  if [[ "$SLURM_JOB_TRES_PER_NODE" =~ (^|[,/:])shard(:[[:alnum:]_.-]+)?[:=]([0-9]+)(,|$) ]]; then
+    SHARDS="${BASH_REMATCH[3]}"
+  else
+    echo "[lab-shared-mps] Cannot parse Slurm shard allocation." >&2
+    exit 2
+  fi
+fi
+if [[ -n "$SHARDS" ]]; then
+  if [[ ! "$SHARDS" =~ ^([1-9]|1[0-9]|2[0-4])$ || "${SLURM_GPUS_ON_NODE:-1}" != 1 ]]; then
+    echo "[lab-shared-mps] Expected a single GPU with a valid Slurm shard count." >&2
+    exit 2
+  fi
+  LIMIT_GIB=$((4 * SHARDS))
+  if (( LIMIT_GIB * 1024 > TOTAL_MIB )); then
+    echo "[lab-shared-mps] Shard limit exceeds physical capacity; check full-GPU routing." >&2
+    exit 2
+  fi
+  export LAB_MPS_MEM_LIMIT="${LIMIT_GIB}G"
+fi
+if [[ ! "${LAB_MPS_MEM_LIMIT:-}" =~ ^([1-9][0-9]{0,7})([MG])$ ]]; then
+  echo "[lab-shared-mps] Missing or invalid MPS memory limit." >&2
+  exit 2
+fi
+CAP_MIB="${BASH_REMATCH[1]}"
+if [[ "${BASH_REMATCH[2]}" == G ]]; then CAP_MIB=$((CAP_MIB * 1024)); fi
+if (( CAP_MIB > TOTAL_MIB )); then
+  echo "[lab-shared-mps] MPS limit exceeds device memory." >&2
+  exit 2
+fi
+export CUDA_MPS_PINNED_DEVICE_MEM_LIMIT="0=${LAB_MPS_MEM_LIMIT}"
+
+# Inside the per-GPU MPS daemon's namespace, that physical GPU is logical device 0.
+export CUDA_VISIBLE_DEVICES="0"
+export CUDA_MPS_PIPE_DIRECTORY="$PIPE_DIR"
+export CUDA_MPS_LOG_DIRECTORY="$LOG_DIR"
+unset CUDA_MPS_ACTIVE_THREAD_PERCENTAGE
+
+echo "[lab-shared-mps] Attached to live MPS control (${PIPE_DIR}) | VRAM_CAP=${CUDA_MPS_PINNED_DEVICE_MEM_LIMIT:-unlimited}" >&2
+_lab_phase=setup
+exec /usr/bin/python3 -ISB /usr/libexec/lab-mps-git.py "$CACHE_BASE" "$@"

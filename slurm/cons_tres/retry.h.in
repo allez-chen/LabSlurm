@@ -1,0 +1,259 @@
+/* Slurm keeps job/partition write locks during the add/remove callbacks.
+ * Persist only the failed job's actual card and requested GPU grant, never
+ * its command. Expiry is by wall clock and does not require a cleanup cron. */
+#include <inttypes.h>
+#include <ctype.h>
+#define LAB_RETRY_SECONDS 600
+#define LAB_RETRIES 64
+typedef struct {
+    uint32_t job;
+    long end,deadline;
+    char node[72],account[80],owner[80];
+    int index,units,mps,machine;
+    uint64_t label,key;
+} retry_grant;
+#define LAB_CHAIN_SECONDS 1800
+#define LAB_RUNNING 192
+typedef struct {uint32_t job;long submit,deadline;} retry_run;
+typedef struct {int count;retry_run items[LAB_RUNNING];} retry_runs;
+static long lab_expiry(const retry_grant *r)
+{
+    long expiry=r->end+LAB_RETRY_SECONDS;
+    return r->deadline && r->deadline<expiry?r->deadline:expiry;
+}
+static uint64_t lab_digest(const char *s,int n)
+{
+    uint64_t v=UINT64_C(14695981039346656037);
+    if(!s || !*s)return 0;
+    while(n-- && *s){v^=(unsigned char)*s++;v*=UINT64_C(1099511628211);}
+    return v;
+}
+static bool lab_identity(job_record_t *j,retry_grant *out)
+{
+    if(!j || !j->account || strncmp(j->account,"u_",2) ||
+       strlen(j->account)>=sizeof(out->account) || !j->name ||
+       !strncmp(j->name,"legacy-gpu-hold-",16))return false;
+    if(j->user_id==@@DISPATCH_UID@@){
+        if(!j->comment || sscanf(j->comment,"LAB_OWNER=%79[a-zA-Z0-9_.-];",out->owner)!=1 ||
+           j->comment[10+strlen(out->owner)]!=';')return false;
+    }else if(j->user_id>=1000 && j->user_id<60000){
+        const char *who=(j->user_name && *j->user_name)?j->user_name:j->account+2;
+        if(strlen(who)>=sizeof(out->owner))return false;
+        strcpy(out->owner,who);
+    }else return false;
+    for(char *p=out->owner;*p;p++)*p=tolower((unsigned char)*p);
+    strcpy(out->account,j->account);
+    out->job=j->job_id;
+    out->label=lab_digest(j->name,256);
+    const char *key=j->comment?strstr(j->comment,";LAB_KEY="):NULL;
+    if(key && strspn(key+9,"0123456789abcdef")==32 && key[41]==';')
+        out->key=lab_digest(key+9,32);
+    return true;
+}
+/* The authenticated broker attaches the fault id only to the owner's
+ * first new submission. Slurm checks actual placement and compatible GRES. */
+static bool lab_machine_ticket(const retry_grant *r,job_record_t *j)
+{
+    char expected[96];
+    snprintf(expected,sizeof(expected),"lab-recovery-%u-%ld",r->job,r->end);
+    if(!j->extra || strcmp(j->extra,expected))return false;
+    if(r->machine)return true;
+    char proof[65536],needle[160],*save=NULL;
+    if(!lab_read("/etc/slurm/lab-failure-credit.confirmed",proof,sizeof(proof)))return false;
+    snprintf(needle,sizeof(needle),"%u|%s|%ld",r->job,r->node,r->end);
+    for(char *line=strtok_r(proof,"\n",&save);line;line=strtok_r(NULL,"\n",&save))
+        if(!strcmp(line,needle))return true;
+    return false;
+}
+static bool lab_matches(const retry_grant *r,const retry_grant *who,job_record_t *j)
+{
+    return who->job && who->job!=r->job && j->details && !j->restart_cnt &&
+        j->details->submit_time>=r->end && j->details->submit_time<lab_expiry(r) &&
+        (j->details->submit_time>r->end || who->job>r->job) &&
+        !strcmp(who->account,r->account) && !strcmp(who->owner,r->owner) &&
+        (lab_machine_ticket(r,j) || ((!j->extra || strncmp(j->extra,"lab-recovery-",13)) && !r->machine &&
+          ((who->label && who->label==r->label) || (who->key && who->key==r->key))));
+}
+static bool lab_grant_path(char *p,size_t len,const char *leaf)
+{
+    return slurm_conf.state_save_location &&
+        snprintf(p,len,"%s/%s",slurm_conf.state_save_location,leaf)<(int)len;
+}
+static int lab_load_state(retry_grant *out,retry_runs *runs)
+{
+    char path[1024],buf[40960],*save=NULL;
+    if(!lab_grant_path(path,sizeof(path),"lab_gpu_retry.v1") ||
+       !lab_read(path,buf,sizeof(buf)))return 0;
+    int count=0;
+    long now=time(NULL);
+    for(char *row=strtok_r(buf,"\n",&save);row;row=strtok_r(NULL,"\n",&save)){
+        if(row[0]=='A'){
+            retry_run active={0};
+            if(runs && runs->count<LAB_RUNNING &&
+               sscanf(row,"A %u %ld %ld",&active.job,&active.submit,&active.deadline)==3 &&
+               active.job && active.submit>0 && active.deadline>=active.submit)
+                runs->items[runs->count++]=active;
+            continue;
+        }
+        if(count>=LAB_RETRIES)continue;
+        retry_grant r={0};
+        if(sscanf(row,"%u %ld %71s %d %d %d %79s %79s %"SCNu64" %"SCNu64" %ld %d",
+             &r.job,&r.end,r.node,&r.index,&r.units,&r.mps,r.account,r.owner,&r.label,&r.key,&r.deadline,&r.machine)<10 ||
+           r.index<0 || r.index>=32 || r.units<0 || r.units>96 ||
+           r.end<=0 || r.end>now+2 || now>=lab_expiry(&r))continue;
+        out[count++]=r;
+    }
+    return count;
+}
+static int lab_load_grants(retry_grant *out){return lab_load_state(out,NULL);}
+static void lab_save_grants(retry_grant *grants,int count,const retry_runs *runs)
+{
+    char path[1024],tmp[1024];
+    if(!lab_grant_path(path,sizeof(path),"lab_gpu_retry.v1") ||
+       !lab_grant_path(tmp,sizeof(tmp),".sync.lab_gpu_retry.XXXXXX"))return;
+    int fd=mkstemp(tmp);
+    if(fd<0){error("lab retry: cannot open state");return;}
+    FILE *f=fdopen(fd,"w");
+    if(!f){close(fd);unlink(tmp);return;}
+    bool ok=true;
+    for(int i=0;i<count;i++){
+        retry_grant *r=&grants[i];
+        if(fprintf(f,"%u %ld %s %d %d %d %s %s %"PRIu64" %"PRIu64" %ld %d\n",
+            r->job,r->end,r->node,r->index,r->units,r->mps,r->account,r->owner,r->label,r->key,r->deadline,r->machine)<0)ok=false;
+    }
+    for(int i=0;i<runs->count;i++){
+        const retry_run *a=&runs->items[i];
+        if(fprintf(f,"A %u %ld %ld\n",a->job,a->submit,a->deadline)<0)ok=false;
+    }
+    if(fclose(f)||!ok||rename(tmp,path)){unlink(tmp);error("lab retry: cannot publish state");}
+}
+static bool lab_actual_gpu(job_record_t *j,retry_grant *r)
+{
+    if(!j->job_resrcs || !j->job_resrcs->node_bitmap || !j->gres_list_alloc ||
+       j->job_resrcs->nhosts!=1)return false;
+    int idx=0;
+    node_record_t *nr=next_node_bitmap(j->job_resrcs->node_bitmap,&idx);
+    if(!nr || strlen(nr->name)>=sizeof(r->node))return false;
+    strcpy(r->node,nr->name);
+    list_itr_t *it=list_iterator_create(j->gres_list_alloc);
+    gres_state_t *gs;
+    bool found=false;
+    while((gs=list_next(it))){
+        if(!gs->gres_name || (strcmp(gs->gres_name,"gpu") && strcmp(gs->gres_name,"shard")))continue;
+        gres_job_state_t *g=gs->gres_data;
+        if(!g || !g->node_cnt || !g->gres_bit_alloc || !g->gres_bit_alloc[0])continue;
+        bitstr_t *bits=g->gres_bit_alloc[0];
+        if(bit_set_count(bits)!=1)continue;
+        r->index=bit_ffs(bits);
+        if(r->index<0 || r->index>=32)continue;
+        bool whole=!strcmp(gs->gres_name,"gpu");
+        if(!whole && (!g->gres_cnt_node_alloc || !g->gres_cnt_node_alloc[0] || g->gres_cnt_node_alloc[0]>96))continue;
+        r->units=whole?0:(int)g->gres_cnt_node_alloc[0];
+        r->mps=lab_option(j->comment,"LAB_MPS=",-1);
+        found=true;
+        break;
+    }
+    list_iterator_destroy(it);
+    return found;
+}
+static int lab_pick_grant(retry_grant *grants,int len,retry_grant *who,job_record_t *j,
+                          const char *node,int idx)
+{
+    int choice=-1;
+    for(int k=0;k<len;k++){
+        retry_grant *r=&grants[k];
+        if(r->index!=idx || strcmp(node,r->node) || !lab_matches(r,who,j))continue;
+        if(lab_machine_ticket(r,j))return k;
+        if(choice<0 || grants[choice].end>r->end)choice=k;
+    }
+    return choice;
+}
+/* Personal retries carry one absolute deadline across job IDs. Never
+ * interrupt a running job; check the deadline only on its next failure. */
+static bool lab_personal_failure(job_record_t *j,const retry_grant *r)
+{
+    if(IS_JOB_NODE_FAILED(j)||IS_JOB_BOOT_FAIL(j)||j->state_reason==FAIL_DOWN_NODE||
+       j->state_reason==FAIL_SYSTEM||j->state_reason==FAIL_DOWN_PARTITION||
+       (j->failed_node && !strcmp(j->failed_node,r->node))) return false;
+    char confirmed[65536],entry[160];
+    if(lab_read("/etc/slurm/lab-failure-credit.confirmed",confirmed,sizeof(confirmed))){
+        snprintf(entry,sizeof(entry),"%u|%s|%ld",j->job_id,r->node,(long)j->end_time);
+        char *save=NULL;
+        for(char *line=strtok_r(confirmed,"\n",&save);line;line=strtok_r(NULL,"\n",&save))
+            if(!strcmp(line,entry))return false;
+    }
+    return IS_JOB_OOM(j)||j->state_reason==FAIL_OOM||j->state_reason==FAIL_EXIT_CODE||
+           j->state_reason==FAIL_SIGNAL||(IS_JOB_FAILED(j) && j->exit_code!=0 &&
+           j->exit_code!=NO_VAL && j->state_reason!=FAIL_LAUNCH);
+}
+void lab_retry_job(job_record_t *j,bool finished)
+{
+    retry_grant who={0},grants[LAB_RETRIES];
+    if(!lab_identity(j,&who))return;
+    if(!finished){retry_grant actual={0};if(lab_actual_gpu(j,&actual))info("lab-placement job=%u node=%s allocation=%d",j->job_id,actual.node,actual.index);}
+    bool failure=IS_JOB_FAILED(j)||IS_JOB_OOM(j)||IS_JOB_NODE_FAILED(j)||IS_JOB_BOOT_FAIL(j);
+    long submitted=j->details?(long)j->details->submit_time:0;
+    retry_runs runs={0};
+    int count=lab_load_state(grants,&runs);
+    int parent=-1;
+    for(int i=0;i<runs.count;i++)
+        if(runs.items[i].job==j->job_id && (!submitted||submitted==runs.items[i].submit)){
+            parent=i;break;
+        }
+    if(finished){
+        if(parent>=0){
+            who.deadline=runs.items[parent].deadline;
+            runs.items[parent]=runs.items[--runs.count];
+        }
+        if(!failure || !j->start_time || !j->end_time || j->end_time>time(NULL)+2 ||
+           j->end_time+LAB_RETRY_SECONDS<=time(NULL)|| !lab_actual_gpu(j,&who)){
+            if(parent>=0)lab_save_grants(grants,count,&runs);
+            return;
+        }
+        for(int i=0;i<count;i++)if(grants[i].job==j->job_id)return;
+        who.end=j->end_time;
+        who.machine=IS_JOB_NODE_FAILED(j)||IS_JOB_BOOT_FAIL(j)||
+            (IS_JOB_FAILED(j) && (j->state_reason==FAIL_DOWN_NODE ||
+             (j->failed_node && !strcmp(j->failed_node,who.node))));
+        if(lab_personal_failure(j,&who)){
+            if(!who.deadline)who.deadline=who.end+LAB_CHAIN_SECONDS;
+            if(who.deadline<=time(NULL)||who.deadline<=who.end){
+                info("lab retry: JobId=%u chain expired at %ld; no GPU hold",j->job_id,who.deadline);
+                lab_save_grants(grants,count,&runs);
+                return;
+            }
+        }else who.deadline=0;
+        if(count>=LAB_RETRIES){error("lab retry: no free record");return;}
+        grants[count++]=who;
+        info("lab retry: JobId=%u node=%s gpu_index=%d shards=%d until=%ld",j->job_id,
+             who.node,who.index,who.units,lab_expiry(&who));
+    }else{
+        if(parent>=0 || !count || !lab_actual_gpu(j,&who))return;
+        int i=lab_pick_grant(grants,count,&who,j,who.node,who.index);
+        /* A compatible alternate card can start immediately. Release the
+         * machine reservation there and then, never leave a second benefit. */
+        for(int k=0;k<count;k++){
+            if(lab_machine_ticket(&grants[k],j) && lab_matches(&grants[k],&who,j)){
+                i=k;
+                break;
+            }
+        }
+        if(i<0)return;
+        if(grants[i].deadline && !lab_machine_ticket(&grants[i],j)){
+            if(runs.count>=LAB_RUNNING){error("lab retry: no free chain slot");return;}
+            runs.items[runs.count++]=(retry_run){j->job_id,submitted,grants[i].deadline};
+        }
+        info("lab retry: JobId=%u redeemed by JobId=%u deadline=%ld",grants[i].job,j->job_id,grants[i].deadline);
+        grants[i]=grants[--count];
+    }
+    lab_save_grants(grants,count,&runs);
+}
+static unsigned lab_reserved_mask(const char *node)
+{
+    retry_grant grants[LAB_RETRIES];
+    int count=lab_load_grants(grants);
+    unsigned mask=0;
+    for(int i=0;i<count;i++)
+        if(!strcmp(node,grants[i].node))mask|=1U<<grants[i].index;
+    return mask;
+}

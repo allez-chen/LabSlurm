@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""Display wrapper for Slurm `squeue` on lab-gpu.
+Resolves `_labdispatch` jobs via Comment `LAB_OWNER=<user>` and resolves historical/direct
+cross-node jobs against the execution node's `user_uids` map so terminal `squeue` always
+matches the Web Dashboard and supports `-u <user>` / `--me` seamlessly across all servers.
+Set `LAB_RAW_SQUEUE=1` to bypass directly to native Slurm `squeue`.
+"""
+import json
+import os
+import pwd
+import re
+import socket
+import subprocess
+import sys
+from pathlib import Path
+
+REAL_SQUEUE = "/opt/lab-slurm/25.11.9/bin/squeue"
+STATE_DIRS = [
+    Path("/run/lab-gpu-state"),
+    Path("/data/slurm_shared/logs/gpu_state"),
+    Path("/shared/logs/gpu_state"),
+]
+BINDINGS_PATH = Path("/etc/slurm/user_bindings.json")
+NODES = @@NODE_ORDER@@
+HOST_TO_NODE = @@HOST_ALIASES@@
+
+PASSTHROUGH_EXACT = {
+    "--help",
+    "--usage",
+    "-V",
+    "--version",
+    "--json",
+    "--yaml",
+    "-s",
+    "--steps",
+    "--only-job-state",
+}
+PASSTHROUGH_PREFIX = ("--json=", "--yaml=", "-O", "--Format")
+
+OPTS_WITH_VALUE = {
+    "-A",
+    "--account",
+    "--accounts",
+    "-i",
+    "--iterate",
+    "-j",
+    "--jobs",
+    "-L",
+    "--licenses",
+    "-M",
+    "--clusters",
+    "-n",
+    "--name",
+    "-p",
+    "--partition",
+    "--partitions",
+    "-q",
+    "--qos",
+    "-R",
+    "--reservation",
+    "-S",
+    "--sort",
+    "-t",
+    "--states",
+    "-w",
+    "--nodelist",
+    "--federation",
+    "--sibling",
+}
+
+
+def load_node_uid_maps():
+    maps = {}
+    for n in NODES:
+        for d in STATE_DIRS:
+            p = d / f"{n}.json"
+            if p.exists():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    u_map = data.get("user_uids") or {}
+                    if u_map:
+                        maps[n] = {int(uid): str(uname) for uname, uid in u_map.items()}
+                        break
+                except Exception:
+                    pass
+    local_n = HOST_TO_NODE.get(socket.gethostname().split(".")[0], "")
+    if local_n and local_n not in maps:
+        loc = {}
+        try:
+            for e in pwd.getpwall():
+                if 1000 <= e.pw_uid < 60000:
+                    loc[e.pw_uid] = e.pw_name
+        except Exception:
+            pass
+        if loc:
+            maps[local_n] = loc
+    return maps
+
+
+def load_bindings_users():
+    if not BINDINGS_PATH.exists():
+        return {}
+    try:
+        data = json.loads(BINDINGS_PATH.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("users"), dict):
+            return data["users"]
+    except Exception:
+        pass
+    return {}
+
+
+def expand_aliases(query_user, bindings_users):
+    names = {query_user}
+    for p_user, nmap in bindings_users.items():
+        if not isinstance(nmap, dict):
+            continue
+        group = {p_user} | {
+            str(info.get("user", ""))
+            for info in nmap.values()
+            if isinstance(info, dict) and info.get("user")
+        }
+        if query_user in group:
+            names |= group
+            break
+    return names
+
+
+def parse_args(argv):
+    req_users = []
+    clean_args = []
+    meta_filter_args = []
+    custom_fmt = None
+    is_long = False
+    no_header = False
+
+    i = 0
+    n = len(argv)
+    while i < n:
+        a = argv[i]
+        if a == "--me":
+            try:
+                req_users.append(pwd.getpwuid(os.getuid()).pw_name)
+            except Exception:
+                pass
+            i += 1
+            continue
+        if a in ("-u", "--user", "--users"):
+            if i + 1 < n:
+                req_users.extend(x.strip() for x in argv[i + 1].split(",") if x.strip())
+                i += 2
+                continue
+        if a.startswith("--user=") or a.startswith("--users="):
+            val = a.split("=", 1)[1]
+            req_users.extend(x.strip() for x in val.split(",") if x.strip())
+            i += 1
+            continue
+        if a.startswith("-u") and len(a) > 2:
+            val = a[2:]
+            req_users.extend(x.strip() for x in val.split(",") if x.strip())
+            i += 1
+            continue
+
+        if a in ("-o", "--format"):
+            if i + 1 < n:
+                custom_fmt = argv[i + 1]
+                i += 2
+                continue
+        if a.startswith("--format="):
+            custom_fmt = a.split("=", 1)[1]
+            i += 1
+            continue
+        if a.startswith("-o") and len(a) > 2:
+            custom_fmt = a[2:]
+            i += 1
+            continue
+
+        if a in ("-l", "--long"):
+            is_long = True
+            clean_args.append(a)
+            i += 1
+            continue
+        if a in ("-h", "--noheader"):
+            no_header = True
+            clean_args.append(a)
+            i += 1
+            continue
+
+        clean_args.append(a)
+        if a in OPTS_WITH_VALUE and i + 1 < n:
+            clean_args.append(argv[i + 1])
+            if a not in ("-i", "--iterate"):
+                meta_filter_args.extend([a, argv[i + 1]])
+            i += 2
+            continue
+        if not a.startswith(("-v", "--verbose", "-i", "--iterate")):
+            meta_filter_args.append(a)
+        i += 1
+
+    return req_users, clean_args, meta_filter_args, custom_fmt, is_long, no_header
+
+
+def strip_job_filter(args):
+    out = []
+    i = 0
+    n = len(args)
+    while i < n:
+        a = args[i]
+        if a in ("-j", "--jobs"):
+            i += 2
+            continue
+        if a.startswith("--jobs=") or (a.startswith("-j") and len(a) > 2):
+            i += 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def strip_long_flag(args):
+    return [a for a in args if a not in ("-l", "--long")]
+
+
+def build_rewritten_format(fmt):
+    specs = []
+
+    def _repl(m):
+        minus, w1, w2 = m.group(1), m.group(2), m.group(3)
+        if w2:
+            width = int(w1) if w1 else int(w2)
+            max_w = int(w2)
+            left_align = bool(minus)
+        elif w1:
+            width = int(w1)
+            max_w = int(w1)
+            left_align = True
+        else:
+            width = 0
+            max_w = None
+            left_align = True
+        idx = len(specs)
+        specs.append((left_align, width, max_w))
+        return f"\x1e{idx}:%i:%u\x1e"
+
+    rewritten = re.sub(r"(?<!%)%(-?)(\d*)(?:\.(\d+))?u", _repl, fmt)
+    return rewritten, specs
+
+
+def format_cell(val, spec):
+    left_align, width, max_w = spec
+    if max_w is not None and len(val) > max_w:
+        val = val[:max_w]
+    if width > 0:
+        return val.ljust(width) if left_align else val.rjust(width)
+    return val
+
+
+def main():
+    argv = sys.argv[1:]
+    if os.environ.get("LAB_RAW_SQUEUE") == "1" or any(
+        a in PASSTHROUGH_EXACT or a.startswith(PASSTHROUGH_PREFIX) for a in argv
+    ):
+        os.execv(REAL_SQUEUE, [REAL_SQUEUE, *argv])
+
+    req_users, clean_args, meta_filter_args, custom_fmt, is_long, no_header = parse_args(argv)
+
+    meta_cmd = [REAL_SQUEUE, "-h", "-o", "%i\x1f%u\x1f%U\x1f%N\x1f%n\x1f%k"] + meta_filter_args
+    meta_res = subprocess.run(meta_cmd, text=True, capture_output=True)
+    if meta_res.returncode != 0:
+        os.execv(REAL_SQUEUE, [REAL_SQUEUE, *argv])
+
+    node_uid_maps = load_node_uid_maps()
+    bindings_users = load_bindings_users()
+
+    jid_to_user = {}
+    raw_user_map = {}
+    jid_order = []
+
+    for line in meta_res.stdout.splitlines():
+        if not line:
+            continue
+        parts = line.split("\x1f", 5)
+        if len(parts) < 6:
+            continue
+        jid, raw_u, uid_s, alloc_n, req_n, comment = [p.strip() for p in parts]
+        real_u = raw_u
+        if raw_u == "_labdispatch" and "LAB_OWNER=" in comment:
+            m_o = re.search(r"LAB_OWNER=([^;]+)", comment)
+            if m_o:
+                real_u = m_o.group(1).strip()
+        else:
+            eff_n = alloc_n if alloc_n in node_uid_maps else (req_n if req_n in node_uid_maps else "")
+            if eff_n and uid_s.isdigit():
+                mapped = node_uid_maps[eff_n].get(int(uid_s))
+                if mapped:
+                    real_u = mapped
+        jid_to_user[jid] = real_u
+        jid_to_user[jid.split("_")[0]] = real_u
+        raw_user_map[jid] = raw_u
+        jid_order.append((jid, real_u))
+
+    if custom_fmt is not None:
+        base_fmt = custom_fmt
+    elif is_long:
+        base_fmt = "%.18i %.9P %.18j %.12u %.8T %.10M %.9l %.6D %R"
+    else:
+        base_fmt = "%.10i %.10P %.24j %.12u %.3t %.10M %.5D %R"
+
+    rewritten_fmt, specs = build_rewritten_format(base_fmt)
+
+    def render_output(text):
+        if not specs:
+            return text
+
+        def _sub(m):
+            idx = int(m.group(1))
+            jid_tok = m.group(2).strip()
+            raw_tok = m.group(3).strip()
+            if jid_tok == "JOBID":
+                val = "USER"
+            else:
+                val = jid_to_user.get(jid_tok) or jid_to_user.get(jid_tok.split("_")[0]) or raw_tok
+            return format_cell(val, specs[idx])
+
+        return re.sub(r"\x1e(\d+):([^:\x1e]*):([^\x1e]*)\x1e", _sub, text)
+
+    run_args = strip_long_flag(clean_args)
+
+    if req_users:
+        target_names = set()
+        for u in req_users:
+            target_names |= expand_aliases(u, bindings_users)
+        sys_req = {u for u in req_users if u in ("root", "_labdispatch", "_labmps", "slurm")}
+        matched_jids = [
+            jid for jid, ru in jid_order if (ru in target_names) or (raw_user_map.get(jid) in sys_req)
+        ]
+        if not matched_jids:
+            if no_header:
+                sys.exit(0)
+            hdr_res = subprocess.run(
+                [REAL_SQUEUE, "-n", "__lab_empty_sentinel__", "-o", rewritten_fmt],
+                text=True,
+                capture_output=True,
+            )
+            if hdr_res.stdout:
+                sys.stdout.write(render_output(hdr_res.stdout))
+            sys.exit(0)
+        run_args = strip_job_filter(run_args) + ["-j", ",".join(matched_jids)]
+
+    final_cmd = [REAL_SQUEUE] + run_args + ["-o", rewritten_fmt]
+    res = subprocess.run(final_cmd, text=True, capture_output=True)
+    if res.stdout:
+        sys.stdout.write(render_output(res.stdout))
+    if res.stderr:
+        sys.stderr.write(res.stderr)
+    sys.exit(res.returncode)
+
+
+if __name__ == "__main__":
+    main()

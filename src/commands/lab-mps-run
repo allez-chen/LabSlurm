@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Auto-start/reuse a private user-level NVIDIA MPS server on the GPU allocated by Slurm.
+# Usage inside sbatch/srun:  lab-mps-run python train.py ...
+set -euo pipefail
+if [[ $# -eq 0 ]]; then
+  echo "Usage: lab-mps-run <command> [args...]" >&2
+  exit 2
+fi
+
+GPU_UUID=$(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null | head -n1 | tr -d '[:space:]' || true)
+if [[ -z "$GPU_UUID" ]]; then
+  echo "[lab-mps-run] No GPU visible; running command directly without MPS." >&2
+  exec "$@"
+fi
+
+SHORT_ID="${GPU_UUID#GPU-}"
+SHORT_ID="${SHORT_ID:0:12}"
+PIPE_DIR="/tmp/mps-${USER}-${SHORT_ID}"
+LOG_DIR="/tmp/mps-log-${USER}-${SHORT_ID}"
+LOCK_FILE="/tmp/mps-${USER}-${SHORT_ID}.lock"
+
+mps_alive() {
+  [[ -S "$PIPE_DIR/control" ]] || return 1
+  echo get_server_list | CUDA_MPS_PIPE_DIRECTORY="$PIPE_DIR" timeout 3 nvidia-cuda-mps-control >/dev/null 2>&1
+}
+
+mkdir -p "$PIPE_DIR" "$LOG_DIR"
+(
+  flock -x -w 10 9
+  if ! mps_alive; then
+    rm -f "$PIPE_DIR/control" "$PIPE_DIR/control_privileged" "$PIPE_DIR/control_lock" "$PIPE_DIR/shm"
+    CUDA_MPS_PIPE_DIRECTORY="$PIPE_DIR" \
+    CUDA_MPS_LOG_DIRECTORY="$LOG_DIR" \
+      nvidia-cuda-mps-control -d >/dev/null 2>&1 9>&- || true
+    for _ in $(seq 1 15); do
+      mps_alive && break
+      sleep 0.1
+    done
+  fi
+) 9>"$LOCK_FILE"
+
+export CUDA_MPS_PIPE_DIRECTORY="$PIPE_DIR"
+export CUDA_MPS_LOG_DIRECTORY="$LOG_DIR"
+exec "$@"

@@ -1,0 +1,251 @@
+"""Shared CPU sizing, signed job metadata, telemetry and accounting (no cgroup writes)."""
+
+import hashlib, hmac, json, math, re
+from pathlib import Path
+
+CAPACITY = @@NODE_CPUS@@
+STATE = Path('/run/lab-cpu/status.json')
+PRIVATE = Path('/run/lab-private-ram')
+COLD = 2
+EXTRA = re.compile(r'cpu1-([am])-([0-9a-f]{32})-([0-9a-f]{32})')
+
+
+def tag(secret, acct, profile, cpu_key, request, auto):
+    if not re.fullmatch('[a-f0-9]{32}', cpu_key):
+        raise ValueError('bad CPU profile')
+    prefix = 'cpu1-' + ('a' if auto else 'm') + '-' + cpu_key
+    message = f'lab/cpu/v1|{acct}|{profile}|{request}|{prefix}'
+    return prefix + '-' + hmac.new(secret, message.encode(), hashlib.sha256).hexdigest()[:32]
+
+
+def verify(extra, secret, acct, profile, request):
+    m = EXTRA.fullmatch(extra)
+    if m and hmac.compare_digest(extra, tag(secret, acct, profile, m[2], request, m[1] == 'a')):
+        return m[1] == 'a', m[2]
+    return False, ''
+
+
+def quantile(hist):
+    total = sum(hist.values())
+    if not total:
+        return 0
+    target = math.ceil(total * 0.95)
+    for x, n in sorted((int(x), n) for x, n in hist.items()):
+        target -= n
+        if target <= 0:
+            return x / 10
+    return 0
+
+
+def suggestion(index, key):
+    r = index.get('cpu1.' + key, {})
+    if not isinstance(r, dict) or not r.get('runs'):
+        return COLD, 0
+    n = r.get('cpu')
+    if type(n) != int or not 2 <= n <= 64:
+        return COLD, 0
+    return n, int(r['runs'])
+
+
+def recommend(p95):
+    # CR_Core_Memory allocates a complete SMT pair on all three large nodes.
+    return min(64, max(COLD, 2 * math.ceil(p95 * 1.2 / 2 - 1e-9)))
+
+
+def telemetry(packet, node, now):
+    if not isinstance(packet, dict):
+        return {}
+    if packet.get('node') != node or not -3 <= now - packet.get('ts', 0) <= 35:
+        return {}
+    return packet
+
+
+def read(node, now):
+    try:
+        return telemetry(
+            json.loads((PRIVATE / (node + '.json')).read_bytes())['items']['_cpu'], node, now
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def record(snapshot, j, acct, start):
+    r = snapshot.get('jobs', {}).get(j, {})
+    if r.get('account') != acct or r.get('start') != start:
+        return {}
+    return r
+
+
+def price(sample, base, w, price, pts):
+    """Only observed simultaneous CPU time above the Slurm reservation is billable."""
+    if sample.get('mode') != 'auto' or sample.get('base') != base or base < 1:
+        return price, pts
+    used = sample.get('mean')
+    cap = sample.get('peak_cap')
+    if not isinstance(used, (float, int)) or not math.isfinite(used) or type(cap) != int:
+        return price, pts
+    if not base < used <= cap + 0.05 or cap > 64:
+        return price, pts
+    cpu = round(min(used, cap) * float(w['cpu']), 6)
+    return max(price, cpu), [pts[0], max(pts[1], cpu), pts[2]]
+
+
+def learn(state, live, ram, now):
+    # Preserve full-run P95 observations only, even if a seed ends in a different slot.
+    for j, r in state['active'].items():
+        job = live.get(j)
+        if not job or job['st'] != 'R':
+            continue
+        n = job['node']
+        packet = telemetry(ram.get(n, {}).get('items', {}).get('_cpu'), n, now)
+        x = record(packet, j, job['acct'], r['start'])
+        if not x or not x.get('key'):
+            continue
+        if r.get('cpu_packet') != packet['ts']:
+            r['cpu_packet'] = packet['ts']
+            group = x.get('peer', '?')
+            counts = r.setdefault('cpu_groups', {})
+            counts[group] = counts.get(group, 0) + 1
+        r['cpu'] = dict(
+            node=n,
+            base=x['base'],
+            key=x['key'],
+            p95=x['p95'],
+            n=x['samples'],
+            ts=packet['ts'],
+            first=x['first'],
+            peak=x['peak'],
+        )
+    profiles = {}
+    for r in state['past'].values():
+        if r.get('cpu_done'):
+            x = r['cpu_done']
+            profiles.setdefault(x['key'], []).append((r['end'], x['p95']))
+    table = {
+        'cpu1.'
+        + key: dict(cpu=recommend(max(t[1] for t in sorted(samples)[-5:])), runs=len(samples), ram=4)
+        for key, samples in profiles.items()
+    }
+    table.update(pair_advice(state['past'].values()))
+    return table
+
+
+def shape(row):
+    return row['key'] + '.' + str(row['base'])
+
+
+def pair_key(node, a, b):
+    return (
+        'cpu1.pair.' + hashlib.sha256((node + '|' + ','.join(sorted([a, b]))).encode()).hexdigest()[:32]
+    )
+
+
+def pair_advice(records):
+    # Each side needs at least two non-overlapping matched completed runs
+    # both with and without sharing. Compare conservative inverse durations.
+    buckets = {}
+    for rec in sorted(records, key=lambda r: r['end']):
+        item = rec.get('cpu_done', {})
+        if not item.get('group') or item['group'] == '?':
+            continue
+        k = (item['node'], shape(item), item['group'])
+        runs = buckets.setdefault(k, [])
+        if not runs or runs[-1][0] <= rec['end'] - item['seconds']:
+            runs.append((rec['end'], item['seconds']))
+
+    def observed(n, a, b):
+        v = [item[1] for item in buckets.get((n, a, b), [])[-5:]]
+        return v if len(v) >= 2 and min(v) > 0 and max(v) <= 1.25 * min(v) else []
+
+    result = {}
+    for n, a, b in buckets:
+        if b == 'solo' or a > b:
+            continue
+        solo1, solo2 = observed(n, a, 'solo'), observed(n, b, 'solo')
+        pair1, pair2 = observed(n, a, b), observed(n, b, a)
+        if not all((solo1, solo2, pair1, pair2)):
+            continue
+        rates = [min(solo1) / max(pair1), min(solo2) / max(pair2)]
+        gain = sum(rates) / 2 - 1
+        loss = 1 - min(rates)
+        result[pair_key(n, a, b)] = dict(
+            gain=round(gain, 5), loss=round(loss, 5), allow=gain >= 0.05 and loss <= 0.20
+        )
+    return result
+
+
+def completed(row, seconds, end, success):
+    x = row.get('cpu', {})
+    if (
+        success
+        and not row.get('invalid')
+        and seconds >= 900
+        and x.get('p95', 0) > 0
+        and x.get('n', 0) * 5 >= seconds * 0.75
+        and x.get('ts', 0) >= end - 90
+        and x.get('first', end) <= row['start'] + 90
+    ):
+        groups = row.get('cpu_groups', {})
+        if groups:
+            group, count = max(groups.items(), key=lambda p: p[1])
+            if count >= 0.9 * sum(groups.values()) and count * 20 >= 0.75 * seconds:
+                return dict(x, group=group, seconds=seconds)
+        return x
+    return None
+
+
+def host_info(node, now):
+    d = read(node, now)
+    return {
+        k: d[k]
+        for k in ('capacity', 'borrowed', 'available', 'busy', 'pressure', 'gate', 'ts')
+        if k in d
+    }
+
+
+def render_info(row):
+    if not row:
+        return ''
+    own = row.get('mode') == 'auto'
+    title = 'Auto' if own else '固定'
+    used = row.get('mean')
+    if not isinstance(used, (int, float)):
+        return ''
+    return f"{title} · 基础 {int(row['base'])} · 实际使用 {used:.1f} · P95 {row['p95']:.1f} 核"
+
+
+def follow_cpuset(job, node):
+    """Only the unprivileged launch process, before any application threads exist."""
+    import os
+
+    if os.geteuid() < 1000 or os.getuid() != os.geteuid() or not job.isdigit() or node not in CAPACITY:
+        return False
+    root = Path('/sys/fs/cgroup')
+    v1 = not (root / 'cgroup.controllers').exists()
+    path = (
+        f'/slurm/uid_@@DISPATCH_UID@@/job_{job}/step_batch/task_0'
+        if v1
+        else f'/system.slice/slurmstepd.scope/job_{job}/step_batch/user/task_0'
+    )
+    prefix = ':cpuset:' if v1 else '0::'
+    if not any(
+        line.endswith(prefix + path) for line in Path('/proc/self/cgroup').read_text().splitlines()
+    ):
+        return False
+    f = (
+        (root / 'cpuset' if v1 else root)
+        / path[1:]
+        / ('cpuset.effective_cpus' if v1 else 'cpuset.cpus.effective')
+    )
+    allowed = set()
+    for token in f.read_text().strip().split(','):
+        a, _, b = token.partition('-')
+        allowed.update(range(int(a), int(b or a) + 1))
+    possible = set(range(CAPACITY[node]))
+    if not allowed or not allowed <= possible or os.sched_getaffinity(0) != allowed:
+        return False
+    os.sched_setaffinity(0, possible)
+    if os.sched_getaffinity(0) != allowed:
+        os.sched_setaffinity(0, allowed)
+        return False
+    return True

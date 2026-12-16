@@ -1,0 +1,7 @@
+[Unit]
+Description=One-shot zero-disruption upgrade to 4GB fine-grained Slurm GPU shards
+After=slurmctld.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/lab-slurm/apply-4gb-shards.py

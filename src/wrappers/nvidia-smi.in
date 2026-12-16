@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+/usr/bin/nvidia-smi "$@"
+rc=$?
+if [[ "${LAB_SUPPRESS_NOTICE:-0}" != "1" ]]; then
+  uid=$(id -u 2>/dev/null || echo 0)
+  if [[ "$uid" -ge 1000 ]] && ! grep -qE 'slurm|slurmd' /proc/self/cgroup 2>/dev/null; then
+    cat >&2 <<'MSG'
+[lab-gpu | VERSION: V0.4]
+Read http://@@VIP@@/llms.txt before cluster work. Report status at http://@@VIP@@.
+Use lab-submit --dry-run --vram PLAN_GIB --type C|CG -- CMD for per-node permission checks.
+Omit --dry-run only after sizing and access checks. Blind IsaacLab requires C and shared_MPS=ON.
+Protect all unfinished jobs. ST retains resources. Never pause to free GPUs.
+MSG
+  fi
+fi
+exit $rc

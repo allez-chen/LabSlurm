@@ -1,0 +1,10 @@
+[Unit]
+Description=Monitor planned @@HEAD@@ reboot drains
+
+[Timer]
+OnBootSec=30s
+OnUnitInactiveSec=12s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

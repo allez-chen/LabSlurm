@@ -1,0 +1,317 @@
+"""New lab-submit payloads only. Run after dispatch permanently drops privileges."""
+
+import json, os, re
+from pathlib import Path
+
+G = 1024**3
+FLOOR = {'p_5090': int(1.2 * 1024 * G), 'p_ada': 800 * G, 'p_pro6000': 200 * G}
+LOCAL = {
+    '@@HEAD@@': 'p_5090',
+    '@@STANDBY@@': 'p_pro6000',
+    '@@WORKER@@': 'p_ada',
+}
+SHARED = Path('/shared/users')
+POOLS = Path('/shared_pools')
+LAUNCH = '/opt/lab-slurm/bin/lab-pool-exec'
+MPS = '/opt/lab-slurm/bin/lab-shared-mps'
+FLAGS = {
+    '--out-dir',
+    '--out_dir',
+    '--output-dir',
+    '--output_dir',
+    '--log-dir',
+    '--log_dir',
+    '--save-dir',
+    '--save_dir',
+    '--run-dir',
+    '--run_dir',
+}
+
+
+def inferred(args):
+    for i, token in enumerate(args):
+        if token == '--':
+            break
+        flag, eq, value = token.partition('=')
+        if flag not in FLAGS:
+            continue
+        if not eq:
+            value = args[i + 1] if i + 1 < len(args) else ''
+        if (
+            value
+            and not value.startswith('-')
+            and value.lower() not in ('none', 'auto', 'null', 'false', 'true')
+            and not any(c in value for c in '$~*?[]{}%:\n')
+        ):
+            yield value
+
+
+def canonical(path, owner):
+    path = Path(os.path.abspath(path))
+    for home in (SHARED / owner, SHARED / '.access' / owner / 'files'):
+        try:
+            rel = path.relative_to(home)
+        except ValueError:
+            continue
+        if (
+            not rel.parts
+            or rel.parts[0] in ('envs', 'tools')
+            or any(x.startswith('.') for x in rel.parts)
+        ):
+            return None
+        return rel
+    return None
+
+
+def healthy(pool, owner):
+    root = POOLS / pool
+    try:
+        # Inspect the actual pool mount, not the synthetic users access view.
+        if not (root / 'users' / owner).is_dir():
+            return -1
+        mounts = Path('/proc/self/mountinfo').read_text().splitlines()
+        if not any(
+            line.split()[4] == str(root)
+            and line.split(' - ')[1].split()[0] in ('ext4', 'xfs', 'nfs4', 'nfs', 'btrfs')
+            for line in mounts
+        ):
+            return -1
+        if not any(
+            line.split()[4] == str(root / 'users' / '.access' / owner / 'files') for line in mounts
+        ):
+            return -1
+        sv = os.statvfs(root)
+        if sv.f_flag & os.ST_RDONLY or not os.access(root / 'users' / owner, os.X_OK | os.W_OK):
+            return -1
+        return sv.f_frsize * sv.f_bavail
+    except (OSError, ValueError, IndexError):
+        return -1
+
+
+def order(node, owner, reserve):
+    local = LOCAL.get(node)
+    if local and healthy(local, owner) >= FLOOR[local] + reserve:
+        yield local
+    choices = []
+    for pool in FLOOR:
+        if pool == local:
+            continue
+        free = healthy(pool, owner)
+        if free >= FLOOR[pool] + reserve:
+            choices.append((free, pool))
+    for _, pool in sorted(choices, reverse=True):
+        yield pool
+
+
+def existing(path):
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def route_dir(path, owner, node, reserve=0):
+    rel = canonical(path, owner)
+    if not rel or len(rel.parts) < 2:
+        return None
+    if not os.path.ismount(SHARED.parent):
+        raise OSError('shared mount is not available')
+    dest = SHARED / owner / rel
+    if existing(dest):
+        if not dest.is_dir():
+            raise NotADirectoryError(str(dest))
+        return str(dest), os.path.realpath(dest), 'existing'
+    # Honour an already routed parent; never publish a nested cross-pool link.
+    parent = SHARED / owner
+    for part in rel.parts[:-1]:
+        parent = parent / part
+        if parent.is_symlink():
+            real = Path(os.path.realpath(parent))
+            if not any(
+                real == p or p in real.parents
+                for p in (
+                    r / 'users' / '.access' / owner / 'files'
+                    for r in [SHARED.parent, *[POOLS / k for k in FLOOR]]
+                )
+            ):
+                raise ValueError('output parent is outside this account')
+            dest.mkdir(parents=True, exist_ok=True)
+            return str(dest), os.path.realpath(dest), 'parent'
+    last = None
+    for pool in order(node, owner, reserve):
+        target = dest if pool == 'p_5090' else POOLS / pool / 'users' / owner / rel
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if pool != 'p_5090':
+                anchor = POOLS / pool / 'users' / owner
+                for part in rel.parts[:-1]:
+                    anchor = anchor / part
+                    if anchor.is_symlink():
+                        raise ValueError('pool path is a link')
+                target.parent.mkdir(parents=True, exist_ok=True)
+                # Never adopt an orphan directory as an empty new run.
+                if existing(target):
+                    if existing(dest) and dest.is_dir():
+                        return str(dest), os.path.realpath(dest), 'existing'
+                    continue
+            target.mkdir(mode=0o770)
+            if pool != 'p_5090':
+                dest.symlink_to(target, target_is_directory=True)
+            return str(dest), os.path.realpath(dest), pool
+        except (OSError, ValueError) as exc:
+            last = exc
+            # A racing publisher may now own this path. Never unlink its data.
+            if existing(dest):
+                if dest.is_dir():
+                    return str(dest), os.path.realpath(dest), 'existing'
+                raise
+    raise OSError('no writable storage pool above safety floor for new output') from last
+
+
+def publish_log(path, owner, root):
+    # Leave existing files, arbitrary external paths and routed parents alone.
+    rel = canonical(path, owner)
+    if not rel or len(rel.parts) < 2 or existing(path):
+        return
+    home = SHARED / owner
+    realparent = Path(os.path.realpath(path.parent))
+    if not (realparent == home.resolve() or home.resolve() in realparent.parents):
+        return
+    if os.stat(root).st_dev == os.stat(home).st_dev:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target = Path(root) / 'slurm.out'
+    try:
+        fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o640)
+        os.close(fd)
+        path.symlink_to(target)
+    except FileExistsError:
+        pass
+
+
+def prepare(cmd, log, owner, node, job, restored, expand):
+    if cmd[:2] != [LAUNCH, '--local-first']:
+        return cmd, []
+    if (
+        not re.fullmatch('[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}', owner)
+        or not job.isdigit()
+        or os.geteuid() < 1000
+    ):
+        raise ValueError('invalid output identity')
+    end = cmd.index('--', 2)
+    opts = cmd[2:end]
+    if len(opts) % 2 or any(k != '--out-dir' for k in opts[::2]):
+        raise ValueError('bad output prefix')
+    inner = cmd[end + 1 :]
+    if not inner:
+        raise ValueError('empty application command')
+    userargs = inner
+    env = {}
+    if inner and inner[0] == 'env':
+        i = 1
+        while i < len(inner) and re.match('^[A-Za-z_][A-Za-z0-9_]*=', inner[i]):
+            key, _, value = inner[i].partition('=')
+            env[key] = value
+            i += 1
+        if i < len(inner) and inner[i] == MPS:
+            userargs = inner[i + 1 :]
+        else:
+            env = {}
+    info = []
+    destinations = []
+
+    def add(path, explicit=False):
+        path = Path(os.path.abspath(path))
+        if ':' in str(path):
+            return None
+        rel = canonical(path, owner)
+        if not rel or len(rel.parts) < 2:
+            if explicit:
+                if str(path).startswith('/shared/users/') and not rel:
+                    if not any(
+                        base in path.parents
+                        for base in (SHARED / owner, SHARED / '.access' / owner / 'files')
+                    ):
+                        raise ValueError('invalid shared output path')
+                path.mkdir(parents=True, exist_ok=True)
+                return str(path), os.path.realpath(path), 'external'
+            return None
+        if not explicit and existing(path):
+            return None
+        if not explicit and rel.parts[0] not in (
+            'logs',
+            'projects',
+            'results',
+            'runs',
+            'outputs',
+            'checkpoints',
+            'wandb',
+        ):
+            return None
+        v = route_dir(path, owner, node)
+        if v:
+            info.append(v[2])
+        return v
+
+    choices = []
+    for val in opts[1::2]:
+        choices.append((expand(val), True))
+    for val in inferred(userargs):
+        if canonical(val, owner):
+            choices.append((val, False))
+    if restored.get('WANDB_DIR') and canonical(restored['WANDB_DIR'], owner):
+        choices.append((restored['WANDB_DIR'], False))
+    # Explicit roots own their subtree. The trainer may require creating
+    # its final leaf itself (mkdir with exist_ok=False).
+    declared = [canonical(raw, owner) for raw, explicit in choices if explicit]
+    primary = {}
+    for raw, explicit in sorted(choices, key=lambda pair: len(Path(pair[0]).parts)):
+        if raw in primary:
+            continue
+        if not explicit:
+            rel = canonical(raw, owner)
+            if rel and any(d and (d == rel or d in rel.parents) for d in declared):
+                continue
+        try:
+            v = add(raw, explicit)
+        except (ValueError, OSError):
+            if explicit:
+                raise
+            info.append('automatic path left unchanged')
+            continue
+        if v:
+            primary[raw] = v
+            if v[1] not in destinations:
+                destinations.append(v[1])
+    root = None
+    try:
+        dest = SHARED / owner / 'logs' / 'slurm' / job
+        root = route_dir(dest, owner, node)
+        if root:
+            info.append('job=' + root[2])
+            destinations.append(root[1])
+            os.environ['LAB_JOB_OUT_DIR'] = root[0]
+            if 'WANDB_DIR' not in restored and 'WANDB_DIR' not in os.environ:
+                restored['WANDB_DIR'] = root[0]
+            publish_log(Path(os.path.abspath(log)), owner, root[1])
+    except (OSError, ValueError) as exc:
+        info.append('job fallback=' + type(exc).__name__)
+    first = next((primary[x] for x, _ in choices if x in primary), root)
+    if first:
+        os.environ.update(LAB_OUT_DIR=first[0], LAB_OUT_REAL_DIR=first[1])
+    if userargs is not inner:
+        if 'LAB_OUTPUT_PARENTS_V1' in env:
+            env['LAB_OUTPUT_PARENTS_V1'] = json.dumps(
+                [p for p, explicit in choices if explicit], separators=(',', ':')
+            )
+        if env.get('LAB_MPS_OUT_DIR'):
+            env['LAB_MPS_OUT_DIR'] = str(Path(os.path.realpath(log)).parent)
+        elif first:
+            env['LAB_MPS_OUT_DIR'] = first[1]
+        combined = list(
+            dict.fromkeys([x for x in env.get('LAB_MPS_EXTRA_DIRS', '').split(':') if x] + destinations)
+        )
+        if combined:
+            env['LAB_MPS_EXTRA_DIRS'] = ':'.join(combined)
+        inner = ['env'] + [k + '=' + v for k, v in env.items()] + [MPS] + userargs
+    return inner, info

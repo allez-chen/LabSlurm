@@ -1,0 +1,13 @@
+[Unit]
+Description=Floating mDNS @@ALT_DOMAIN@@ publisher tracking active Slurm controller
+After=network-online.target avahi-daemon.service lab-slurm-web.service
+Wants=avahi-daemon.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/lab-slurm/lab-mdns-float.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

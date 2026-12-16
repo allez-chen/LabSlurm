@@ -1,0 +1,651 @@
+#define _GNU_SOURCE
+#define _XOPEN_SOURCE 700
+#include <ctype.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ftw.h>
+#include <grp.h>
+#include <libgen.h>
+#include <limits.h>
+#include <pwd.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <sys/vfs.h>
+#include <linux/magic.h>
+/* The per-user storage worker handles the private views on the local disk.
+ * Do not walk a remote mount even if it is reached via an alias. */
+static int shared_view(const char *path) {
+    static const char *prefix[]={"/shared/","/shared_pools/","/data/slurm_shared/",
+        "/data/slurm_shared_pool/","@@WORKER_MOUNT@@/slurm_shared_pool/","/run/lab-share-guard/",NULL};
+    if(!path)return 0;
+    for(int i=0;prefix[i];i++){
+        size_t n=strlen(prefix[i]);
+        if(!strncmp(path,prefix[i],n-1) && (!path[n-1]||path[n-1]=='/'))return 1;
+    }
+    return 0;
+}
+static int remote_tree(const char *path) {
+    struct statfs s;
+    return shared_view(path) || (statfs(path,&s)==0 && s.f_type==NFS_SUPER_MAGIC);
+}
+static int prepare_shared(int argc,char **argv){
+    pid_t p=fork();
+    if(p<0)return 1;
+    if(!p){
+        char **args=calloc((size_t)argc+3,sizeof(char *));
+        if(!args)_exit(1);
+        args[0]="/usr/bin/python3";args[1]="-ISB";args[2]="/usr/libexec/lab-storage-client.py";
+        for(int i=1;i<argc;i++)args[i+2]=argv[i];
+        execv(args[0],args);
+        _exit(1);
+    }
+    int status=0;
+    pid_t got;
+    do{got=waitpid(p,&status,0);}while(got<0 && errno==EINTR);
+    return got!=p || !WIFEXITED(status) || WEXITSTATUS(status)!=0;
+}
+
+static int g_ftw_cnt = 0;
+static int g_ftw_limit = 0;
+
+static int count_cb(const char *fpath, const struct stat *sb, int typeflag, struct FTW *ftwbuf) {
+    (void)fpath;
+    (void)sb;
+    (void)typeflag;
+    (void)ftwbuf;
+    if (++g_ftw_cnt > g_ftw_limit) {
+        return 1;
+    }
+    return 0;
+}
+
+static int count_entries_bounded(const char *dir, int limit) {
+    g_ftw_cnt = 0;
+    g_ftw_limit = limit;
+    int rc = nftw(dir, count_cb, 16, FTW_PHYS);
+    return (rc == 0) ? 0 : -1;
+}
+
+static void run_setfacl_quiet(char *const argv[]) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *const envp[] = {"PATH=/usr/bin:/bin", NULL};
+        execve("/usr/bin/setfacl", argv, envp);
+        _exit(127);
+    } else if (pid > 0) {
+        int status = 0;
+        (void)waitpid(pid, &status, 0);
+    }
+}
+
+static int ends_with(const char *s, const char *suffix) {
+    size_t ls = strlen(s);
+    size_t lsu = strlen(suffix);
+    if (ls < lsu) return 0;
+    return strcmp(s + ls - lsu, suffix) == 0;
+}
+
+static int path_depth(const char *p) {
+    int depth = 0;
+    const char *cur = p;
+    while (*cur) {
+        while (*cur == '/') cur++;
+        if (*cur) {
+            depth++;
+            while (*cur && *cur != '/') cur++;
+        }
+    }
+    return depth;
+}
+
+static int resolve_existing_prefix(const char *raw_path, char *out, size_t out_sz) {
+    if (!raw_path || !raw_path[0]) return -1;
+    char buf[PATH_MAX];
+    snprintf(buf, sizeof(buf), "%s", raw_path);
+    for (;;) {
+        char resolved[PATH_MAX];
+        if (realpath(buf, resolved) != NULL) {
+            snprintf(out, out_sz, "%s", resolved);
+            return 0;
+        }
+        char *slash = strrchr(buf, '/');
+        if (!slash) {
+            if (realpath(".", resolved) != NULL) {
+                snprintf(out, out_sz, "%s", resolved);
+                return 0;
+            }
+            return -1;
+        }
+        if (slash == buf) {
+            snprintf(out, out_sz, "/");
+            return 0;
+        }
+        *slash = '\0';
+    }
+}
+
+static char g_visited[64][PATH_MAX];
+static int g_nvisited = 0;
+
+static int is_visited(const char *canonical_dir) {
+    for (int i = 0; i < g_nvisited; i++) {
+        if (strcmp(g_visited[i], canonical_dir) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int mark_visited(const char *canonical_dir) {
+    if (is_visited(canonical_dir)) {
+        return 1;
+    }
+    if (g_nvisited < 64) {
+        snprintf(g_visited[g_nvisited++], PATH_MAX, "%s", canonical_dir);
+    }
+    return 0;
+}
+
+static void grant_ancestors(const char *raw_path, const char *caller_name, uid_t caller_uid) {
+    char resolved[PATH_MAX];
+    if (shared_view(raw_path) || resolve_existing_prefix(raw_path, resolved, sizeof(resolved)) != 0 || remote_tree(resolved)) {
+        return;
+    }
+    struct stat st;
+    if (lstat(resolved, &st) == 0 && !S_ISDIR(st.st_mode)) {
+        char *slash = strrchr(resolved, '/');
+        if (!slash || slash == resolved) return;
+        *slash = '\0';
+    }
+
+    char *dirs[64];
+    int ndirs = 0;
+    char prefix[PATH_MAX];
+    size_t len = strlen(resolved);
+    for (size_t i = 1; i <= len; i++) {
+        if (resolved[i] == '/' || resolved[i] == '\0') {
+            if (i >= sizeof(prefix)) break;
+            memcpy(prefix, resolved, i);
+            prefix[i] = '\0';
+            if (lstat(prefix, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == caller_uid && !is_visited(prefix)) {
+                if (ndirs < 64) {
+                    dirs[ndirs++] = strdup(prefix);
+                }
+            }
+        }
+    }
+    if (ndirs == 0) return;
+
+    char spec[256];
+    snprintf(spec, sizeof(spec), "u:%s:rwx,u:_labmps:rx", caller_name);
+    char *cmd[70];
+    int idx = 0;
+    cmd[idx++] = "setfacl";
+    cmd[idx++] = "-P";
+    cmd[idx++] = "-m";
+    cmd[idx++] = spec;
+    for (int i = 0; i < ndirs; i++) {
+        cmd[idx++] = dirs[i];
+    }
+    cmd[idx] = NULL;
+    run_setfacl_quiet(cmd);
+
+    for (int i = 0; i < ndirs; i++) {
+        free(dirs[i]);
+    }
+}
+
+/* Only used by the unprivileged ACL child. A project containing the selected
+ * environment must not recursively grant write access to its interpreter. */
+static char env_roots[2][PATH_MAX];
+
+static void remember_env(const char *exe, unsigned slot) {
+    char buf[PATH_MAX], tmp[PATH_MAX];
+    if (strlen(exe) >= sizeof(buf)) return;
+    strcpy(buf, exe);
+    if (!realpath(dirname(buf), tmp) || !ends_with(tmp, "/bin")) return;
+    tmp[strlen(tmp)-4] = '\0';
+    if (tmp[0] && strcmp(tmp, "/usr") && strcmp(tmp, "/usr/local"))
+        strcpy(env_roots[slot], tmp);
+}
+
+static void remember_python(const char *exe) {
+    char *paths = NULL, *cur = NULL, *part;
+    char candidate[PATH_MAX], real[PATH_MAX];
+    if (!strchr(exe, '/')) {
+        cur = paths = strdup(getenv("PATH") ? getenv("PATH") : "");
+        while (cur && (part = strsep(&cur, ":")) != NULL) {
+            int n = snprintf(candidate, sizeof(candidate), "%s/%s", *part ? part : ".", exe);
+            if (n > 0 && n < (int)sizeof(candidate) && !access(candidate, X_OK)) {
+                exe = candidate;
+                break;
+            }
+        }
+    }
+    remember_env(exe, 0);
+    if (realpath(exe, real)) remember_env(real, 1);
+    free(paths);
+}
+
+static int inside_path(const char *parent, const char *path) {
+    size_t size = strlen(parent);
+    return size && !strncmp(parent, path, size) && (!path[size] || path[size]=='/');
+}
+
+static void grant_dir_tree(const char *raw_dir, const char *caller_name, const char *caller_home,
+                           uid_t caller_uid, int min_depth) {
+    if (!raw_dir || !raw_dir[0]) return;
+    char resolved[PATH_MAX];
+    if (shared_view(raw_dir) || realpath(raw_dir, resolved) == NULL || remote_tree(resolved)) return;
+    struct stat st;
+    if (lstat(resolved, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != caller_uid) return;
+    bool contains_env=false;
+    for(unsigned i=0; i<2; i++){
+        if(inside_path(env_roots[i], resolved))return;
+        if(inside_path(resolved, env_roots[i]))contains_env=true;
+    }
+    if (mark_visited(resolved)) return;
+
+    grant_ancestors(resolved, caller_name, caller_uid);
+
+    char spec_rwx[256];
+    char spec_rwX[256];
+    snprintf(spec_rwx, sizeof(spec_rwx), "u:%s:rwx,u:_labmps:rwx", caller_name);
+    snprintf(spec_rwX, sizeof(spec_rwX), "u:%s:rwX,u:_labmps:rwX", caller_name);
+
+    char *acl_dir[] = {"setfacl", "-P", "-m", spec_rwx, resolved, NULL};
+    char *acl_dir_d[] = {"setfacl", "-P", "-d", "-m", spec_rwx, resolved, NULL};
+    run_setfacl_quiet(acl_dir);
+    run_setfacl_quiet(acl_dir_d);
+
+    if (contains_env || strcmp(resolved, caller_home) == 0) return;
+    if (path_depth(resolved) < min_depth) return;
+    if (ends_with(resolved, "/bin")) return;
+
+    if (remote_tree(resolved)) return;
+    if (count_entries_bounded(resolved, 40000) == 0) {
+        char *acl_rec[] = {"setfacl", "-P", "-R", "-m", spec_rwX, resolved, NULL};
+        char *acl_rec_d[] = {"setfacl", "-P", "-R", "-d", "-m", spec_rwx, resolved, NULL};
+        run_setfacl_quiet(acl_rec);
+        run_setfacl_quiet(acl_rec_d);
+    } else {
+        static const char *code_subs[] = {"source", "src", "scripts", "configs", "code", "cfg", "exts", NULL};
+        for (int i = 0; code_subs[i] != NULL; i++) {
+            char sub[PATH_MAX];
+            int n = snprintf(sub, sizeof(sub), "%s/%s", resolved, code_subs[i]);
+            if (n <= 0 || (size_t)n >= sizeof(sub)) continue;
+            struct stat sst;
+            if (lstat(sub, &sst) == 0 && S_ISDIR(sst.st_mode) && sst.st_uid == caller_uid) {
+                if (count_entries_bounded(sub, 20000) == 0) {
+                    char *acl_sub[] = {"setfacl", "-P", "-R", "-m", spec_rwX, sub, NULL};
+                    char *acl_sub_d[] = {"setfacl", "-P", "-R", "-d", "-m", spec_rwx, sub, NULL};
+                    run_setfacl_quiet(acl_sub);
+                    run_setfacl_quiet(acl_sub_d);
+                }
+            }
+        }
+    }
+}
+
+static int looks_like_path_arg(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (strchr(s, '/') != NULL) return 1;
+    static const char *exts[] = {".sh", ".py", ".yaml", ".yml", ".json", ".toml", ".pt", ".pth", ".ckpt", NULL};
+    for (int i = 0; exts[i] != NULL; i++) {
+        if (ends_with(s, exts[i])) return 1;
+    }
+    return 0;
+}
+
+struct lab_machine { const char *host, *node, *data_root; };
+static const struct lab_machine *local_machine(void)
+{
+    static const struct lab_machine machines[] = {
+@@C_HOSTS@@
+        {NULL, NULL, NULL}
+    };
+    char name[256] = {0};
+    if (gethostname(name, sizeof(name)-1) != 0) return NULL;
+    name[strcspn(name, ".")] = 0;
+    for (const struct lab_machine *m = machines; m->host; ++m)
+        if (strcmp(name, m->host) == 0) return m;
+    return NULL;
+}
+
+static void setup_acls_as_caller(uid_t caller_uid, gid_t caller_gid, const gid_t *groups, int ngroups,
+                                 const char *caller_name, const char *caller_home, int argc, char *argv[]) {
+    pid_t pid = fork();
+    if (pid < 0) { perror("[lab-mps] ACL fork"); exit(1); }
+    if (pid > 0) {
+        int status = 0;
+        pid_t done;
+        do { done=waitpid(pid, &status, 0); } while (done<0 && errno==EINTR);
+        if (done!=pid || !WIFEXITED(status) || WEXITSTATUS(status)!=0) {
+            fprintf(stderr,"[lab-mps] ACL setup failed before starting the job.\n");
+            exit(1);
+        }
+        return;
+    }
+
+    /* Child: permanently drop root privileges to caller_uid:caller_gid before running setfacl */
+    if (setgroups((size_t)ngroups, groups) != 0 ||
+        setresgid(caller_gid, caller_gid, caller_gid) != 0 ||
+        setresuid(caller_uid, caller_uid, caller_uid) != 0) {
+        _exit(1);
+    }
+    if (getuid() != caller_uid || geteuid() != caller_uid) {
+        _exit(1);
+    }
+
+    if (prepare_shared(argc,argv)) _exit(1);
+    const char *program = strrchr(argv[1], '/');
+    program = program ? program + 1 : argv[1];
+    const char *tail = program + (strncmp(program, "python", 6)==0 ? 6 : 0);
+    bool python = (tail != program) &&
+        (!*tail || ((*tail=='2' || *tail=='3') && tail[strspn(tail, "0123456789.mt")]=='\0'));
+    if (python && !shared_view(argv[1])) remember_python(argv[1]);
+    int saved_err = python ? fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3) : -1;
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+        (void)dup2(devnull, STDERR_FILENO);
+        if (devnull > 2) close(devnull);
+    }
+
+    /* 1. Home and standard data roots for caller */
+    if (!python) {
+        grant_ancestors(caller_home, caller_name, caller_uid);
+        const struct lab_machine *host = local_machine();
+        if (host) {
+            char user_data[PATH_MAX];
+            int n = snprintf(user_data, sizeof(user_data), "%s/%s", host->data_root, caller_name);
+            if (n > 0 && n < (int) sizeof(user_data))
+                grant_ancestors(user_data, caller_name, caller_uid);
+        }
+    }
+    /* 2. Current working directory */
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof(cwd)) != NULL) {
+        grant_dir_tree(cwd, caller_name, caller_home, caller_uid, 3);
+    }
+
+    /* 3. Output directory from LAB_MPS_OUT_DIR */
+    const char *out_dir = getenv("LAB_MPS_OUT_DIR");
+    if (out_dir && out_dir[0]) {
+        grant_ancestors(out_dir, caller_name, caller_uid);
+        grant_dir_tree(out_dir, caller_name, caller_home, caller_uid, 3);
+    }
+
+    /* 4. Extra colon-separated directories from LAB_MPS_EXTRA_DIRS */
+    const char *extra = getenv("LAB_MPS_EXTRA_DIRS");
+    if (extra && extra[0]) {
+        char *copy = strdup(extra);
+        if (copy) {
+            char *saveptr = NULL;
+            for (char *tok = strtok_r(copy, ":", &saveptr); tok != NULL; tok = strtok_r(NULL, ":", &saveptr)) {
+                if (tok[0]) {
+                    grant_dir_tree(tok, caller_name, caller_home, caller_uid, 2);
+                }
+            }
+            free(copy);
+        }
+    }
+
+    /* 5. Path-like arguments in argv (scripts, configs, checkpoints, directories) */
+    char spec_rwX[256];
+    snprintf(spec_rwX, sizeof(spec_rwX), "u:%s:rwX,u:_labmps:rwX", caller_name);
+    for (int i = python ? 2 : 1; i < argc; i++) {
+        const char *cand = argv[i];
+        if (!cand || !cand[0]) continue;
+        if (cand[0] == '-') {
+            const char *eq = strchr(cand, '=');
+            if (!eq || !eq[1]) continue;
+            cand = eq + 1;
+        }
+        if (!looks_like_path_arg(cand)) continue;
+        char resolved[PATH_MAX];
+        if (shared_view(cand) || realpath(cand, resolved) == NULL || remote_tree(resolved)) continue;
+        struct stat st;
+        if (lstat(resolved, &st) != 0 || st.st_uid != caller_uid) continue;
+        if (inside_path(env_roots[0],resolved) || inside_path(env_roots[1],resolved)) continue;
+        if (S_ISDIR(st.st_mode)) {
+            grant_dir_tree(resolved, caller_name, caller_home, caller_uid, 3);
+        } else if (S_ISREG(st.st_mode)) {
+            char parent_buf[PATH_MAX];
+            snprintf(parent_buf, sizeof(parent_buf), "%s", resolved);
+            char *parent = dirname(parent_buf);
+            if (parent && parent[0] && !ends_with(parent, "/bin")) {
+                grant_dir_tree(parent, caller_name, caller_home, caller_uid, 3);
+            }
+            grant_ancestors(resolved, caller_name, caller_uid);
+            char *acl_f[] = {"setfacl", "-P", "-m", spec_rwX, resolved, NULL};
+            run_setfacl_quiet(acl_f);
+        }
+    }
+
+    if (python) {
+        if (saved_err >= 0) {
+            (void)dup2(saved_err, STDERR_FILENO);
+            close(saved_err);
+        }
+        char *const helper[] = {"/usr/bin/python3", "-ISB",
+            "/usr/libexec/lab-mps-local.py", "grant", argv[1], NULL};
+        execv(helper[0], helper);
+        perror("[lab-mps] cannot start interpreter ACL helper");
+        _exit(1);
+    }
+    _exit(0);
+}
+
+static int is_in_slurm_job_cgroup(void) {
+    int fd = open("/proc/self/cgroup", O_RDONLY);
+    if (fd < 0) return 0;
+    char buf[4096];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+
+    char *p = buf;
+    while (p && *p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char *c1 = strchr(p, ':');
+        if (c1) {
+            char *c2 = strchr(c1 + 1, ':');
+            if (c2) {
+                const char *cg_path = c2 + 1;
+                if (strncmp(cg_path, "/system.slice/slurmstepd.scope/job_", 35) == 0 ||
+                    strncmp(cg_path, "/system.slice/slurmd.service/job_", 33) == 0 ||
+                    (strncmp(cg_path, "/slurm/uid_", 11) == 0 && strstr(cg_path, "/job_") != NULL)) {
+                    return 1;
+                }
+            }
+        }
+        p = nl ? (nl + 1) : NULL;
+    }
+    return 0;
+}
+
+static int is_local_node_in_upgrade_drain(uid_t caller_uid, gid_t caller_gid) {
+    const struct lab_machine *host = local_machine();
+    if (!host) return 0;
+    const char *node_name = host->node;
+    int pfd[2];
+    if (pipe(pfd) != 0) return 0;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return 0;
+    }
+    if (pid == 0) {
+        close(pfd[0]);
+        (void)setgroups(0, NULL);
+        if (setresgid(caller_gid, caller_gid, caller_gid) != 0 ||
+            setresuid(caller_uid, caller_uid, caller_uid) != 0) {
+            _exit(1);
+        }
+        if (dup2(pfd[1], STDOUT_FILENO) < 0) _exit(1);
+        close(pfd[1]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            (void)dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        char *const sargv[] = {
+            "sinfo", "-h", "-n", (char *)node_name, "-o", "%t|%E", NULL
+        };
+        char *const senvp[] = {"PATH=/usr/bin:/bin", NULL};
+        execve("/opt/lab-slurm/25.11.9/bin/sinfo", sargv, senvp);
+        _exit(127);
+    }
+
+    close(pfd[1]);
+    char out[256];
+    size_t total = 0;
+    while (total < sizeof(out) - 1) {
+        ssize_t r = read(pfd[0], out + total, sizeof(out) - 1 - total);
+        if (r <= 0) break;
+        total += (size_t)r;
+    }
+    close(pfd[0]);
+    out[total] = '\0';
+
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0 || total == 0) {
+        return 0;
+    }
+
+    for (size_t i = 0; i < total; i++) {
+        out[i] = (char)tolower((unsigned char)out[i]);
+    }
+    char *sep = strchr(out, '|');
+    if (!sep) return 0;
+    *sep = '\0';
+    const char *st = out;
+    const char *rsn = sep + 1;
+
+    int is_draining = (strstr(st, "drng") != NULL || strstr(st, "drain") != NULL);
+    int is_upgrade = (strstr(rsn, "upgrade") != NULL || strstr(rsn, "shard") != NULL);
+    return (is_draining && is_upgrade) ? 1 : 0;
+}
+
+int main(int argc, char *argv[]) {
+    uid_t caller_uid = getuid();
+    gid_t caller_gid = getgid();
+    if (caller_uid < 1000 || caller_uid >= 60000) {
+        fprintf(stderr, "[lab-mps-suid] Refused: caller UID %u must be a regular user (1000..59999).\n", (unsigned)caller_uid);
+        return 1;
+    }
+    if (argc < 2) {
+        fprintf(stderr, "Usage: lab-shared-mps <command> [args...]\n");
+        return 2;
+    }
+    if (!is_in_slurm_job_cgroup() && !is_local_node_in_upgrade_drain(caller_uid, caller_gid)) {
+        fprintf(
+            stderr,
+            "[lab-mps-suid] Refused: direct execution outside a Slurm job cgroup is disabled for multi-user isolation "
+            "(permitted outside Slurm ONLY when this node is in upgrade-drain state). Submit via: lab-submit --vram <GB> -- <cmd>\n"
+        );
+        return 1;
+    }
+    struct passwd *caller_pw = getpwuid(caller_uid);
+    if (!caller_pw || !caller_pw->pw_name || !caller_pw->pw_dir) {
+        fprintf(stderr, "[lab-mps-suid] Failed to resolve caller UID %u.\n", (unsigned)caller_uid);
+        return 1;
+    }
+    char caller_name[128];
+    char caller_home[PATH_MAX];
+    snprintf(caller_name, sizeof(caller_name), "%s", caller_pw->pw_name);
+    snprintf(caller_home, sizeof(caller_home), "%s", caller_pw->pw_dir);
+
+    struct passwd *mps_pw = getpwnam("_labmps");
+    if (!mps_pw || mps_pw->pw_uid != @@MPS_UID@@) {
+        fprintf(stderr, "[lab-mps-suid] System user _labmps (uid=@@MPS_UID@@) not configured.\n");
+        return 1;
+    }
+    gid_t mps_gid = mps_pw->pw_gid;
+
+    /* Resolve the full NSS membership list before applying any identity change.
+     * Reserve space for the MPS group and bound all allocations by the OS limit. */
+    long group_limit = sysconf(_SC_NGROUPS_MAX);
+    if (group_limit < 1 || group_limit > INT_MAX) {
+        fprintf(stderr, "[lab-mps-suid] Cannot determine supplementary group limit.\n");
+        return 1;
+    }
+    int ngroups = 64;
+    gid_t *groups = calloc((size_t)ngroups + 1, sizeof(*groups));
+    if (!groups) return 1;
+    if (getgrouplist(caller_name, caller_gid, groups, &ngroups) < 0) {
+        free(groups);
+        if (ngroups <= 64 || ngroups > group_limit) {
+            fprintf(stderr, "[lab-mps-suid] Cannot resolve full group membership.\n");
+            return 1;
+        }
+        groups = calloc((size_t)ngroups + 1, sizeof(*groups));
+        if (!groups) return 1;
+        if (getgrouplist(caller_name, caller_gid, groups, &ngroups) < 0) {
+            fprintf(stderr, "[lab-mps-suid] Group lookup changed; retry the launch.\n");
+            free(groups);
+            return 1;
+        }
+    }
+    if (ngroups <= 0 || ngroups > group_limit) {
+        free(groups);
+        return 1;
+    }
+    int has_mps_gid = 0;
+    for (int i = 0; i < ngroups; i++) {
+        if (groups[i] == mps_gid) has_mps_gid = 1;
+    }
+    if (!has_mps_gid) {
+        if (ngroups >= group_limit) {
+            fprintf(stderr, "[lab-mps-suid] No group slot available for MPS.\n");
+            free(groups);
+            return 1;
+        }
+        groups[ngroups++] = mps_gid;
+    }
+
+    setup_acls_as_caller(caller_uid, caller_gid, groups, ngroups, caller_name, caller_home, argc, argv);
+
+    umask(0002);
+    if (setgroups((size_t)ngroups, groups) != 0 ||
+        setresgid(caller_gid, caller_gid, caller_gid) != 0 ||
+        setresuid(@@MPS_UID@@, @@MPS_UID@@, @@MPS_UID@@) != 0) {
+        perror("[lab-mps-suid] Failed to drop privileges");
+        free(groups);
+        return 1;
+    }
+    free(groups);
+    if (getuid() != @@MPS_UID@@ || geteuid() != @@MPS_UID@@) {
+        fprintf(stderr, "[lab-mps-suid] Security error: root privilege not dropped!\n");
+        return 1;
+    }
+
+    setenv("LAB_STORAGE_PREPARED","1",1);
+    setenv("LAB_REAL_USER", caller_name, 1);
+    char uid_s[32];
+    snprintf(uid_s, sizeof(uid_s), "%u", (unsigned)caller_uid);
+    setenv("LAB_REAL_UID", uid_s, 1);
+
+    char **new_argv = calloc((size_t)argc + 2, sizeof(char *));
+    if (!new_argv) return 1;
+    new_argv[0] = "/opt/lab-slurm/bin/lab-shared-mps-inner";
+    for (int i = 1; i < argc; i++) {
+        new_argv[i] = argv[i];
+    }
+    new_argv[argc] = NULL;
+    execv("/opt/lab-slurm/bin/lab-shared-mps-inner", new_argv);
+    perror("[lab-mps-suid] execv(/opt/lab-slurm/bin/lab-shared-mps-inner)");
+    return 127;
+}

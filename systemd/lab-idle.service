@@ -1,0 +1,18 @@
+[Unit]
+Description=Read-only Slurm job activity checks
+After=slurmctld.service
+
+[Service]
+Type=oneshot
+User=root
+Group=slurm
+RuntimeDirectory=lab-idle
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+UMask=0027
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=yes
+NoNewPrivileges=true
+TimeoutStartSec=12
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab_idle.py

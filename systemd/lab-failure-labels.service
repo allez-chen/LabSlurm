@@ -1,0 +1,21 @@
+[Unit]
+Description=Bounded failure classification for lab Slurm jobs
+Requires=lab-failure-labels.socket
+After=lab-failure-labels.socket
+[Service]
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab_failure.py
+DynamicUser=yes
+StateDirectory=lab-failure-labels
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+CapabilityBoundingSet=
+LimitCORE=0
+MemoryMax=96M
+Restart=on-failure
+RestartSec=3

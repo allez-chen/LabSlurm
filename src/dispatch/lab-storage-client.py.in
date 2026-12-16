@@ -1,0 +1,275 @@
+"""Called by the unprivileged ACL child, before entering MPS."""
+
+import json, os, re, secrets, shutil, subprocess, sys, time
+from pathlib import Path
+
+ROOTS = {
+    '/shared/users': 'p_5090',
+    '/data/slurm_shared/users': 'p_5090',
+    '/data/slurm_shared_pool/users': 'p_pro6000',
+    '@@WORKER_MOUNT@@/slurm_shared_pool/users': 'p_ada',
+}
+for pool in ('p_5090', 'p_pro6000', 'p_ada'):
+    ROOTS['/shared_pools/' + pool + '/users'] = pool
+
+
+def split(path):
+    for root, pool in ROOTS.items():
+        if path.startswith(root + '/'):
+            parts = path[len(root) + 1 :].split('/')
+            if parts[0] == '.access':
+                if len(parts) < 4 or parts[2] != 'files':
+                    return
+                parts = parts[1:2] + parts[3:]
+            if len(parts) > 1 and parts[1]:
+                return pool, parts[0], '/'.join(parts[1:])
+            return
+
+
+# Only caller-owned runtime leaves. Never grant their parent or a recursive
+# output scope. The existing storage service verifies bindings again.
+CACHES = ('extensions', 'torch_extensions', 'warp', 'triton', 'torchinductor')
+OPEN_DIR = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_RDONLY
+
+
+def cache_scopes(paths):
+    import pwd
+
+    sys.path.insert(0, '/usr/libexec')
+    import lab_route as route
+
+    uid = os.getuid()
+    owner, accounts = route.resolve(route.local(), pwd.getpwuid(uid).pw_name, uid)
+    owners = {a['uid'] for a in accounts.values()}
+    roots = {pool: root for root, pool in ROOTS.items() if root.startswith('/shared_pools/')}
+    roots['p_5090'] = '/shared/users'
+    for (pool, account), items in paths.items():
+        if account != owner:
+            continue
+        bases = set()
+        for mode, rel in list(items):
+            if mode not in ('work', 'log', 'file', 'code'):
+                continue
+            parts = rel.split('/')
+            if mode == 'file':
+                parts = parts[:-1]
+            if len(parts) < 2 or parts[0] not in ('projects', 'runs', 'results'):
+                continue
+            if any(p.startswith('.') for p in parts):
+                continue
+            bases.add('/'.join(parts))
+            if len(parts) > 2 and parts[-1] in ('src', 'source', 'scripts', 'logs', 'code'):
+                bases.add('/'.join(parts[:-1]))
+        for rel in sorted(bases):
+            if len(items) > 50:
+                break
+            prepare_cache_dirs(Path(roots[pool]) / '.access' / owner / 'files', rel, items, owners)
+
+
+def prepare_cache_dirs(root, rel, items, owners):
+    fd = os.open(root, OPEN_DIR)
+    dev = os.fstat(fd).st_dev
+
+    def child(parent, name):
+        try:
+            sub = os.open(name, OPEN_DIR, dir_fd=parent)
+        except (NotADirectoryError, FileNotFoundError, PermissionError):
+            return None
+        if os.fstat(sub).st_dev != dev:
+            os.close(sub)
+            return None
+        return sub
+
+    def include(parent, name, path):
+        sub = child(parent, name)
+        if sub is None:
+            return
+        try:
+            if os.fstat(sub).st_uid not in owners | {@@MPS_UID@@}:
+                return
+            items.add(('log', path))
+            if name in ('extensions', 'torch_extensions'):
+                gym = child(sub, 'gymtorch')
+                if gym is not None:
+                    os.close(gym)
+                    items.add(('log', path + '/gymtorch'))
+        finally:
+            os.close(sub)
+
+    try:
+        for name in rel.split('/'):
+            if not name or name in ('.', '..'):
+                return
+            sub = child(fd, name)
+            if sub is None:
+                return
+            os.close(fd)
+            fd = sub
+        include(fd, 'torch_extensions', rel + '/torch_extensions')
+        for name in ('cache', '.cache'):
+            base = child(fd, name)
+            if base is None:
+                continue
+            try:
+                st = os.fstat(base)
+                if st.st_uid not in owners | {@@MPS_UID@@}:
+                    continue
+                for leaf in CACHES:
+                    if len(items) >= 62:
+                        return
+                    # When the cache container already exists but is read-only
+                    # to MPS, create missing build roots as the submitter.
+                    if st.st_uid == os.getuid() and st.st_mode & 0o200:
+                        try:
+                            os.mkdir(leaf, 0o770, dir_fd=base)
+                        except (FileExistsError, PermissionError):
+                            pass
+                    include(base, leaf, rel + '/' + name + '/' + leaf)
+            finally:
+                os.close(base)
+    finally:
+        os.close(fd)
+
+
+def targets(argv):
+    paths = {}
+    cwd = os.getcwd()
+
+    def add(path, kind):
+        if not path:
+            return
+        path = os.path.realpath(path)
+        result = split(path)
+        if not result:
+            return
+        pool, owner, rel = result
+        parts = rel.split('/')
+        if parts[0] == 'envs':
+            if len(parts) < 2:
+                return
+            kind = 'env'
+            rel = '/'.join(parts[:2])
+        if len(parts) == 1 and parts[0] in ('projects', 'logs'):
+            kind = 'parent'
+        if any(part.startswith('.') and part not in ('.git', '.venv', '.cache') for part in parts):
+            return
+        paths.setdefault((pool, owner), set()).add((kind, rel))
+
+    add(cwd, 'work')
+    # Only prepare an existing, explicitly declared shared parent. 'log' does
+    # not walk descendants. Never promote inferred directories to write scopes.
+    if os.getenv('LAB_ACL_PREPARE_ONLY') == '1':
+        for directory in json.loads(os.getenv('LAB_DECLARED_OUTPUTS', '[]')):
+            if '%' not in directory and os.path.isdir(directory):
+                add(directory, 'log')
+    for path in os.getenv('LAB_MPS_SHARED_READ', '').split(':'):
+        if not path:
+            continue
+        if not os.path.isdir(path):
+            raise FileNotFoundError('shared dependency directory missing')
+        add(path, 'code')
+    for key, mode in [('LAB_MPS_OUT_DIR', 'log'), ('LAB_MPS_EXTRA_DIRS', 'dest')]:
+        for path in os.getenv(key, '').split(':'):
+            if path and os.path.isdir(path):
+                add(path, mode)
+    if argv:
+        exe = shutil.which(argv[0]) if '/' not in argv[0] else os.path.abspath(argv[0])
+        if exe:
+            if (
+                re.fullmatch(r'python[0-9.mt]*', os.path.basename(exe))
+                and Path(exe).parent.name == 'bin'
+            ):
+                add(str(Path(exe).parent.parent), 'env')
+            add(exe, 'file')
+    for path in argv[1:]:
+        if path.startswith('-'):
+            path = path.partition('=')[2]
+        if not path or len(path) > 3072 or '\n' in path:
+            continue
+        if '/' not in path and not path.endswith(('.py', '.sh', '.yaml', '.yml', '.json', '.toml')):
+            continue
+        path = os.path.abspath(path)
+        if path.startswith(cwd + '/') and split(cwd) and not os.path.islink(path):
+            continue
+        if not os.path.exists(path):
+            continue
+        add(path, 'code' if os.path.isdir(path) else 'file')
+    if paths:
+        if os.getenv('LAB_ACL_LAYOUT') == '2':
+            # Never turn a read-only input into a write target during preparation.
+            sources = {k: {x for x in items if x[0] == 'work'} for k, items in paths.items()}
+            cache_scopes(sources)
+            for k, items in sources.items():
+                paths[k].update(items)
+        else:
+            cache_scopes(paths)
+    return paths
+
+
+def submit(pool, owner, items):
+    started = time.monotonic()
+    data = json.dumps(dict(pool=pool, owner=owner, items=sorted(items), ticket=secrets.token_hex(16)))
+    while True:
+        p = subprocess.run(
+            ['/usr/libexec/lab-submit-broker', '--storage-acl'],
+            input=data,
+            stdout=subprocess.PIPE,
+            text=True,
+            timeout=48,
+        )
+        if p.returncode:
+            raise RuntimeError('storage broker unavailable or denied')
+        out = json.loads(p.stdout)
+        if not out.get('ok'):
+            raise RuntimeError(out.get('error', 'access preparation failed'))
+        if not out.get('pending'):
+            return out
+        if time.monotonic() - started > 600:
+            raise TimeoutError('storage ACL service busy')
+        time.sleep(1)
+
+
+def preflight(args):
+    # Only shared files are portable. Do not demand local paths or guess a
+    # remote interpreter from the origin's PATH. Don't execute application code.
+    if not args:
+        raise ValueError('missing command')
+    exe = args[0]
+    if os.path.isabs(exe) and split(exe):
+        if not os.path.isfile(exe):
+            raise FileNotFoundError('shared executable missing')
+        if not os.access(exe, os.X_OK):
+            raise PermissionError('shared executable not executable')
+    if re.fullmatch(r'python[0-9.mt]*', os.path.basename(exe)) and len(args) > 1:
+        script = args[1]
+        if not script.startswith('-') and script.endswith('.py') and split(os.path.abspath(script)):
+            if not os.path.isfile(script):
+                raise FileNotFoundError('shared Python entry missing')
+            if not os.access(script, os.R_OK):
+                raise PermissionError('shared Python entry not readable')
+    paths = targets(args)
+    for (pool, owner), items in paths.items():
+        result = submit(pool, owner, items)
+        print(
+            '[lab-submit] Shared ACL ready',
+            pool,
+            'scopes=' + str(len(items)),
+            result.get('stats', {}),
+            flush=True,
+        )
+    if not paths:
+        print('[lab-submit] No shared paths detected. Local access deferred to execution node.')
+
+
+if __name__ == '__main__':
+    try:
+        if not 1000 <= os.getuid() < 60000 or os.getuid() != os.geteuid():
+            raise PermissionError('expected submitter')
+        if sys.argv[1:2] == ['--lab-preflight-v2'] and os.environ.get('LAB_ACL_PREPARE_ONLY') == '1':
+            preflight(sys.argv[2:])
+            sys.exit(0)
+        for (pool, owner), items in targets(sys.argv[1:]).items():
+            submit(pool, owner, items)
+    except Exception as exc:
+        print('[lab-mps] storage ACL:', str(exc)[:220], file=sys.stderr)
+        sys.exit(1)

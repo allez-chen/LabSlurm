@@ -1,0 +1,493 @@
+"""Host-side checks and narrowly scoped operations for planned controller handover."""
+
+from contextlib import contextmanager
+from pathlib import Path
+import fcntl
+import hashlib
+import json
+import os
+
+import secrets
+import shutil
+import socket
+import subprocess
+import time
+
+import lab_drain as drain
+import lab_handoff as flow
+from lab_handoff import PRIMARY, BACKUP, need
+import lab_ha_role as role
+import lab_handoff_state as ctld
+import lab_handoff_accounts as ledger
+import lab_notice_state
+import lab_queue_view
+
+BIN = Path("/opt/lab-slurm/25.11.9/bin")
+CFG = Path('/etc/slurm')
+SESSIONS = Path('/var/lib/slurm/web_sessions.json')
+EXCEPTION = CFG / 'lab-controller-returned.json'
+MAX_BODY = 256 * 1024**2
+PEER_ADDRESS = '@@STANDBY_IP@@'
+CHANNEL = 'lab-reboot-ha-v1'
+RUN = drain.RUN
+UNIT = 'slurmctld.service'
+DROPIN = Path('/etc/systemd/system/slurmctld.service.d/80-lab-planned.conf')
+POLICY = (
+    '[Unit]\nConditionPathExists=!'
+    + str(drain.AWAY)
+    + '\nConditionPathExists=!'
+    + str(drain.RECEIVING)
+    + '\n'
+)
+BAD_FLAGS = {
+    'FAIL',
+    'FAILING',
+    'DOWN',
+    'UNKNOWN',
+    'NO_RESPOND',
+    'INVALID_REG',
+    'REBOOT_REQUESTED',
+    'REBOOT_ISSUED',
+    'FUTURE',
+    'POWER_DOWN',
+    'POWERED_DOWN',
+}
+
+
+def cmd(*args, timeout=8):
+    return subprocess.check_output(
+        list(map(str, args)), text=True, stderr=subprocess.PIPE, timeout=timeout
+    ).strip()
+
+
+def active(name):
+    return subprocess.run(['systemctl', 'is-active', '--quiet', name], timeout=5).returncode == 0
+
+
+def eventually(check, seconds, description):
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            if check():
+                return
+        except (OSError, subprocess.SubprocessError):
+            pass
+        need(time.monotonic() < end, 'timed out waiting for ' + description)
+        time.sleep(1)
+
+
+def digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def file_hash(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def stamp():
+    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
+def own_vip():
+    return ' ' + drain.VIP + '/' in cmd('/usr/sbin/ip', '-o', '-4', 'addr', 'show')
+
+
+def ping():
+    import lab_controller_health as health
+
+    pair = health.pair()
+    need(all(x.state != 'unknown' for x in pair), 'unconfirmed controller role')
+    return tuple(x.reachable for x in pair)
+
+
+def verify_fs():
+    for path in (role.STATE.parent.resolve(strict=True), ledger.BASE):
+        need(
+            cmd('findmnt', '-rn', '-T', path, '-o', 'FSTYPE') in ('ext4', 'xfs'),
+            'controller data must be local',
+        )
+        need(shutil.disk_usage(path).free > 2 * 1024**3, 'controller storage too low')
+
+
+def web_ok(local):
+    port = 80 if local == PRIMARY else 8766
+    return (
+        cmd(
+            'curl',
+            '--noproxy',
+            '*',
+            '-fsS',
+            '--max-time',
+            '4',
+            '-o',
+            '/dev/null',
+            '-w',
+            '%{http_code}',
+            f'http://127.0.0.1:{port}/llms.txt',
+        )
+        == '200'
+    )
+
+
+def live_queue():
+    cmd(BIN / 'squeue', '-h', '-a', '-o', '%i', timeout=12)
+    return True
+
+
+def snapshot_ok():
+    state = json.loads(Path('/run/lab-ha-last-sync.json').read_bytes())
+    return state.get('ok') is True and -5 <= time.time() - float(state['ts']) < 75
+
+
+def check_report(node):
+    payload = json.loads((Path('/run/lab-gpu-state') / (node + '.json')).read_bytes())
+    return (
+        payload.get('node') == node
+        and payload.get('probe_ok') is True
+        and -4 <= time.time() - float(payload['data_timestamp']) < 50
+        and len(payload.get('gpus', ())) == @@NODE_GPU_COUNT@@.get(node, -1)
+    )
+
+
+def send(action, tx, **options):
+    # This is the already restricted node-management key, never an arbitrary
+    # SSH command. Payloads contain controller state and must not be logged.
+    argv = [
+        '/usr/bin/ssh',
+        '-T',
+        '-i',
+        '/etc/slurm/cluster_admin_ed25519',
+        '-o',
+        'IdentitiesOnly=yes',
+        '-o',
+        'StrictHostKeyChecking=yes',
+        '-o',
+        'UserKnownHostsFile=/etc/slurm/cluster_known_hosts',
+        '-o',
+        'BatchMode=yes',
+        '-o',
+        'ConnectTimeout=5',
+        '-o',
+        'ServerAliveInterval=15',
+        '-o',
+        'ServerAliveCountMax=3',
+        'root@' + PEER_ADDRESS,
+        CHANNEL,
+    ]
+    raw = json.dumps(dict(action=action, tx=tx, **options), separators=(',', ':')).encode()
+    need(len(raw) <= MAX_BODY, 'transfer too large')
+    r = subprocess.run(argv, input=raw, capture_output=True, timeout=155)
+    need(not r.returncode and 0 < len(r.stdout) <= MAX_BODY, 'peer unavailable: ' + action)
+    reply = json.loads(r.stdout)
+    need(isinstance(reply, dict), 'invalid response')
+    return reply
+
+
+@contextmanager
+def exclusive(path, timeout=0):
+    with open(path, 'a') as f:
+        end = time.monotonic() + timeout
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                need(time.monotonic() < end, 'lock busy: ' + str(path.name))
+                time.sleep(0.2)
+        yield
+
+
+def require_fence_policy():
+    need(DROPIN.read_text() == POLICY, 'incorrect controller start guards')
+    need(
+        str(DROPIN) in cmd('systemctl', 'show', UNIT, '--property=DropInPaths', '--value'),
+        'controller start guards not loaded',
+    )
+
+
+def ready_accounting():
+    state, latest, _ = ledger._inspect(ledger.BASE)
+    need(state == json.loads(latest), 'ledger changing')
+    return state['ts']
+
+
+class Runtime:
+    def __init__(self):
+        self.local = {'@@STANDBY_HOST@@': BACKUP}.get(
+            socket.gethostname().split('.')[0], socket.gethostname().split('.')[0]
+        )
+        need(self.local in (PRIMARY, BACKUP), 'not a controller')
+
+    remote = staticmethod(send)
+    boot = staticmethod(stamp)
+    nodes = staticmethod(drain.read_nodes)
+
+    @contextmanager
+    def pause(self):
+        # submit.lock is also taken in shared mode by the broker at admission.
+        # The persistent fences continue to protect both nodes after this block.
+        flag = RUN / 'freeze'
+        flag.touch(mode=0o600)
+        try:
+            with exclusive(RUN / 'submit.lock', 35):
+                eventually(
+                    lambda: cmd(
+                        'systemctl',
+                        'show',
+                        'lab-legacy-gpu-guard.service',
+                        '-p',
+                        'ActiveState',
+                        '--value',
+                    )
+                    in ('inactive', 'failed'),
+                    30,
+                    'billing tick',
+                )
+                yield
+        finally:
+            flag.unlink(missing_ok=True)
+
+    def config(self):
+        return dict(
+            files=[
+                file_hash(x)
+                for x in (
+                    CFG / 'slurm.conf',
+                    CFG / 'gres.conf',
+                    CFG / 'billing_aliases.json',
+                    '/opt/lab-slurm/25.11.9/lib/slurm/select_cons_tres.so',
+                    '/opt/lab-slurm/bin/lab_handoff.py',
+                    '/opt/lab-slurm/bin/lab_controller_runtime.py',
+                    '/opt/lab-slurm/bin/lab_handoff_state.py',
+                    '/opt/lab-slurm/bin/lab_handoff_accounts.py',
+                    '/opt/lab-slurm/bin/lab_drain.py',
+                    '/opt/lab-slurm/bin/lab_controller_health.py',
+                    '/opt/lab-slurm/bin/lab-ctl-probe',
+                    '/opt/lab-slurm/lab-mdns-float.py',
+                )
+            ],
+            bindings=digest(json.loads((CFG / 'user_bindings.json').read_bytes())['users']),
+        )
+
+    def health(self):
+        require_fence_policy()
+        verify_fs()
+        need(
+            not flow.WINDOW.exists() and not list(CFG.glob('lab-migrating-*')),
+            'account maintenance running',
+        )
+        need(
+            active('lab-slurm-web') and active('lab-mdns-float') and web_ok(self.local),
+            'web or VIP service not ready',
+        )
+        need(check_report(self.local), 'stale local node status')
+        need(active('slurmd') and active('munge'), 'node service not ready')
+
+    def primary_up(self):
+        need(ping()[0] and live_queue(), 'primary not serving requests')
+
+    def validate_pair(self):
+        need(ping() == (True, True) and own_vip() and live_queue(), 'controller pair not ready')
+
+    def ready_to_leave(self):
+        self.health()
+        need(active('slurmdbd') and active(UNIT), 'primary accounting or controller down')
+        need(flow.available(self.nodes(), BACKUP), 'backup node unavailable or draining')
+        need(time.time() - ready_accounting() < 180, 'primary billing stale')
+        self.primary_up()
+        need(own_vip(), 'primary does not own VIP')
+
+    def standby_ready(self, config):
+        self.health()
+        need(self.config() == config, 'controllers disagree on installed configuration/bindings')
+        need(
+            active(UNIT) and ping() == (True, True) and not own_vip() and not role.epoch(),
+            'backup is not passive',
+        )
+        need(flow.available(self.nodes(), BACKUP) and snapshot_ok(), 'backup not ready')
+        ready_accounting()
+
+    def preflight(self):
+        self.ready_to_leave()
+        self.validate_pair()
+        need(snapshot_ok() and not role.epoch(role.ACK), 'latest normal synchronization incomplete')
+        tx = secrets.token_hex(20)
+        result = self.remote('probe', tx, config=self.config())
+        need(result.get('ok') and result.get('tx') == tx, 'backup preflight failed')
+
+    def stopped(self):
+        state = cmd('systemctl', 'show', UNIT, '-p', 'ActiveState', '--value')
+        need(
+            state == 'inactive' and cmd('systemctl', 'show', UNIT, '-p', 'MainPID', '--value') == '0',
+            'controller not stopped',
+        )
+        need(
+            cmd('systemctl', 'show', UNIT, '-p', 'Result', '--value') == 'success',
+            'unclean controller shutdown',
+        )
+        for proc in Path('/proc').glob('[0-9]*/comm'):
+            try:
+                if proc.read_text().strip() == 'slurmctld':
+                    raise RuntimeError('controller process remains')
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+
+    def stop(self):
+        require_fence_policy()
+        fence = drain.AWAY if self.local == PRIMARY else drain.RECEIVING
+        need(fence.exists(), 'missing durable stop fence')
+        if active(UNIT):
+            if self.local == BACKUP and not flow.DELEGATED.exists():
+                need(not role.epoch() and ping()[0], 'standby is no longer passive')
+            cmd('systemctl', 'stop', UNIT, timeout=75)
+        self.stopped()
+
+    def export(self):
+        self.stopped()
+        with role.lock():
+            state = ctld.pack()
+        data = dict(
+            controller=state,
+            billing=ledger.pack(),
+            preferences=lab_queue_view.snapshot(),
+            hidden=lab_notice_state.safe_snapshot(),
+            config=self.config(),
+        )
+        if SESSIONS.is_file():
+            data['sessions'] = json.loads(SESSIONS.read_bytes())
+        self.stopped()
+        return data
+
+    def receipt(self, data):
+        return dict(
+            manifest=data['controller']['ctld_manifest'],
+            version=data['controller']['ctld_version'],
+            ledger=data['billing']['billing_sha256'],
+            latest=data['billing']['billing_latest_sha256'],
+            rows=data['billing']['billing_rows'],
+            timestamp=data['billing']['billing_ts'],
+        )
+
+    def install(self, data):
+        self.stopped()
+        need(data['config'] == self.config(), 'configuration changed during transfer')
+        with role.lock():
+            self.stopped()
+            ctld.install(data['controller'])
+        ledger.install(data['billing'])
+        lab_queue_view.sync(data.get('preferences'))
+        lab_notice_state.sync(data.get('hidden'))
+        if isinstance(data.get('sessions'), dict):
+            role.write(SESSIONS, json.dumps(data['sessions'], separators=(',', ':')))
+            cmd('systemctl', 'restart', 'lab-slurm-web', timeout=35)
+            eventually(lambda: web_ok(self.local), 10, 'web')
+        ack = self.receipt(data)
+        self.check_installed(ack)
+        return ack
+
+    def check_installed(self, receipt):
+        self.stopped()
+        need(
+            ctld.pack()['ctld_manifest'] == receipt['manifest'],
+            'controller state changed after verification',
+        )
+        need(ledger.pack()['billing_sha256'] == receipt['ledger'], 'billing snapshot changed')
+        state, latest, rows = ledger._inspect(ledger.BASE)
+        need(
+            rows == receipt['rows']
+            and state['ts'] == receipt['timestamp']
+            and state == json.loads(latest)
+            and hashlib.sha256(latest).hexdigest() == receipt['latest'],
+            'ledger changed after verification',
+        )
+
+    def promote(self):
+        need(flow.DELEGATED.exists() and not drain.RECEIVING.exists(), 'backup still fenced')
+        if not active(UNIT):
+            cmd('systemctl', 'start', UNIT, timeout=60)
+        if not role.epoch():
+            eventually(lambda: ping() == (False, True), 25, 'standby starting')
+            if not role.epoch():
+                cmd(drain.SCONTROL, 'takeover', timeout=70)
+        eventually(
+            lambda: bool(role.epoch()) and ping() == (False, True) and own_vip() and live_queue(),
+            75,
+            'PRO promotion',
+        )
+
+    def return_ready(self, config):
+        self.health()
+        need(
+            role.epoch() and ping() == (False, True) and own_vip() and live_queue(),
+            'PRO is not the verified leader',
+        )
+        need(config == self.config(), 'configuration drift')
+        need(time.time() - ready_accounting() < 180, 'PRO ledger not current')
+
+    def recovered(self):
+        try:
+            self.health()
+            flags, _ = self.nodes()[PRIMARY]
+            if (
+                not flags
+                or flags & BAD_FLAGS
+                or not flags & {'MIXED', 'IDLE', 'ALLOCATED', 'COMPLETING'}
+            ):
+                return False
+            if not active('slurmdbd') or not active('lab-share-guard.timer'):
+                return False
+            if (
+                cmd('systemctl', 'show', 'lab-share-guard.service', '-p', 'Result', '--value')
+                != 'success'
+            ):
+                return False
+            if (
+                cmd('findmnt', '-nr', '-M', '/data', '-o', 'FSTYPE') != 'ext4'
+                or os.stat('/data').st_dev == os.stat('/').st_dev
+            ):
+                return False
+            if (
+                not Path('/data/slurm_shared').is_dir()
+                or os.stat('/data/slurm_shared').st_dev != os.stat('/data').st_dev
+            ):
+                return False
+            if not os.path.ismount('/run/lab-share-guard/p_5090/raw'):
+                return False
+            if cmd('findmnt', '-nr', '-T', '/data/slurm_shared', '-o', 'FSTYPE') != 'ext4':
+                return False
+            if (
+                cmd(
+                    BIN / 'sacctmgr', '-nP', 'show', 'cluster', 'lab-gpu', 'format=Cluster', timeout=10
+                ).strip('|')
+                != 'lab-gpu'
+            ):
+                return False
+            return ping() == (False, True) and not own_vip() and live_queue()
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return False
+
+    def release_promotion(self):
+        with role.lock():
+            self.stopped()
+            flow.unlink(role.FLAG)
+
+    def start_primary(self):
+        need(not drain.AWAY.exists(), 'primary is fenced')
+        if not active(UNIT):
+            cmd('systemctl', 'start', UNIT, timeout=75)
+        eventually(lambda: ping()[0] and own_vip() and live_queue(), 40, 'primary returning')
+
+    def start_standby(self):
+        need(not drain.RECEIVING.exists() and not role.epoch(), 'backup promotion not released')
+        if not active(UNIT):
+            cmd('systemctl', 'start', UNIT, timeout=65)
+        eventually(lambda: ping() == (True, True) and not own_vip(), 35, 'standby returning')
+
+    def release_drain(self):
+        flags, reason = self.nodes()[PRIMARY]
+        if 'DRAIN' in flags and reason == 'lab_reboot' and not flags & BAD_FLAGS:
+            cmd(drain.SCONTROL, 'update', 'NodeName=' + PRIMARY, 'State=UNDRAIN')
+        elif flow.trigger(self.nodes()):
+            flow.persist(
+                EXCEPTION, dict(tx=flow.read(flow.PLAN)['tx'], boot=self.boot(), reason=reason)
+            )

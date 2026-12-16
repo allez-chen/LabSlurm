@@ -1,0 +1,374 @@
+"""Only allowlisted job failure classes leave the node. No paths or messages."""
+
+import os, re, stat, time, json, datetime, subprocess, socket, struct, array, fcntl
+from pathlib import Path
+
+NODES = @@HOST_ALIASES@@
+NODE = NODES.get(socket.gethostname().split('.')[0])
+SOCK = '/run/lab-failure-events.sock'
+# A one-boot migration listener lets the original collector finish its open descriptors.
+if Path('/run/lab-failure-v2.sock').is_socket():
+    SOCK = '/run/lab-failure-v2.sock'
+if Path('/run/lab-failure-v3.sock').is_socket():
+    SOCK = '/run/lab-failure-v3.sock'
+DATA = Path('/var/lib/lab-failure-labels')
+LIMIT = 65536
+RULES = [
+    ('acl_busy', r'\[lab-mps\].*(?:BlockingIOError|EAGAIN|EWOULDBLOCK|acl_busy)'),
+    ('acl_stale', r'\[lab-mps\].*(?:ESTALE|Stale file handle|acl_stale)'),
+    ('acl_timeout', r'\[lab-mps\].*(?:Timeout|timed out|acl_timeout|service busy)'),
+    ('acl_mount', r'\[lab-mps\].*acl_mount'),
+    ('acl_service', r'\[lab-mps\].*(?:acl_service|storage broker unavailable|ConnectionRefusedError)'),
+    ('acl_policy', r'\[lab-mps\].*(?:EPERM|Operation not permitted|acl_policy)'),
+    ('acl_denied', r'\[lab-mps\].*(?:EACCES|PermissionError|Permission denied|acl_denied)'),
+    (
+        'acl_python',
+        r'\[lab-mps\].*(?:missing executable|Python .*?(?:not found|No such file|interpreter missing))',
+    ),
+    (
+        'gpu_oom',
+        r'(?:CUDA(?: runtime)? (?:error(?::| 2:)? )?out of memory|torch\.cuda\.OutOfMemoryError|CUDA_ERROR_OUT_OF_MEMORY|CUBLAS_STATUS_ALLOC_FAILED|CUDA error:? 2[: ,]+out of memory)',
+    ),
+    (
+        'mps_acl',
+        r'\[lab-mps\].*(?:ACL setup failed|Python (?:grant|check):|storage ACL:|storage relay:|need wx)',
+    ),
+    (
+        'mps_service',
+        r'\[lab-shared-mps\].*(?:FATAL:|MPS daemon unavailable)|CUDA_ERROR_MPS_(?:CONNECTION_FAILED|SERVER_NOT_READY)',
+    ),
+    (
+        'abi',
+        r'(?:GLIBC(?:XX)?_[\d.]+.{0,50}not found|undefined symbol:|wrong ELF class|CUDA driver version is insufficient|no kernel image is available for execution)',
+    ),
+    (
+        'cache',
+        r'(?:PermissionError|Permission denied|Access denied).{0,500}(?:gymtorch|torch_extensions|/cache/|/\.cache/|/extensions/|triton|torchinductor|/warp/)|(?:cache|extensions|gymtorch).{0,260}permission denied',
+    ),
+    ('git', r'detected dubious ownership in repository|DependencyError: Cannot verify Git source'),
+    ('licence', r'EULA not accepted|license agreement (?:was )?not accepted'),
+    (
+        'graph',
+        r'cudaErrorStreamCapture\w+|CUDA (?:graph capture failed|error 900\b)|operation not permitted when stream is capturing|(?:cannot be called|not supported) during CUDA graph capture|previous error during capture',
+    ),
+    (
+        'cuda_timeout',
+        r'CUDA_ERROR_LAUNCH_TIMEOUT|CUDA error:? 702\b|the launch timed out and was terminated',
+    ),
+    (
+        'cuda_device',
+        r'CUDA_ERROR_ILLEGAL_ADDRESS|CUDA error: (?:an illegal memory access|device-side assert triggered)|CUDA error:? 700\b',
+    ),
+    (
+        'numeric',
+        r'(?:ValueError|RuntimeError|FloatingPointError|AssertionError):.{0,480}(?:\bnan\b|\binf\b|infinity|non[- ]?finite|out of range float values)|^FloatingPointError:',
+    ),
+    (
+        'shape',
+        r'(?:RuntimeError|ValueError):.{0,300}(?:size of tensor|dimension out of range|shape mismatch|shapes cannot be multiplied|incompatible shapes|invalid for input of size)',
+    ),
+    ('inference', r'inplace update to inference tensor outside inferencemode'),
+    ('module', r'^(?:ModuleNotFoundError|ImportError):|cannot open shared object file'),
+    (
+        'storage',
+        r'No space left on device|Disk quota exceeded|Stale file handle|Read-only file system|Input/output error',
+    ),
+    ('missing', r'^FileNotFoundError:|No such file or directory|: command not found'),
+    ('access', r'PermissionError:|Permission denied|\[Errno 13\]'),
+    ('assert', r'^\s*AssertionError(?:$|:)'),
+    ('alloc', r'^MemoryError(?:$|:)|std::bad_alloc|Cannot allocate memory'),
+]
+LABELS = {
+    'acl_busy': ('存储文件暂忙', '授权访问遇到临时冲突，未确认是权限拒绝'),
+    'acl_denied': ('文件访问被拒绝', '检查目录遍历权限和文件读取权限'),
+    'acl_policy': ('授权操作不允许', '检查文件归属、ACL 和存储策略'),
+    'acl_stale': ('共享存储句柄失效', '共享文件句柄已过期'),
+    'acl_mount': ('存储挂载异常', '存储端本地挂载检查失败'),
+    'acl_timeout': ('授权服务超时', '存储授权请求未及时返回'),
+    'acl_service': ('授权服务不可用', '存储代理或授权服务不可达'),
+    'acl_python': ('解释器不可用', '检查 Python 路径、链接目标及执行权限'),
+    'gpu_oom': ('显存 OOM', 'CUDA 显存分配失败，检查显存配额和峰值'),
+    'mps_output': (
+        'MPS 输出目录权限不足',
+        'MPS 无法创建输出目录，请在提交时用 --out-dir 声明专用父目录',
+    ),
+    'mps_acl': ('MPS 授权失败', '启动前目录授权或存储代理检查未通过'),
+    'mps_service': ('MPS 连接失败', 'MPS 控制服务或客户端连接异常'),
+    'abi': ('环境不兼容', '检查系统库、驱动和二进制依赖版本'),
+    'cache': ('缓存权限不足', '编译缓存或锁文件不可写'),
+    'git': ('Git 校验失败', '检查仓库归属与依赖版本验证'),
+    'licence': ('许可未确认', '运行环境要求确认许可协议'),
+    'graph': ('CUDA Graph 异常', '图捕获阶段出现不支持的操作或捕获失效'),
+    'cuda_timeout': ('CUDA 执行超时', '检查 GPU 故障记录和计算内核'),
+    'cuda_device': ('CUDA 设备异常', '设备端断言或非法显存访问'),
+    'numeric': ('数值异常', '检测到非有限值或浮点异常'),
+    'shape': ('张量维度错误', '输入或计算结果的维度不匹配'),
+    'inference': ('推理张量错误', '推理模式外原地修改张量'),
+    'module': ('依赖加载失败', '模块或动态库加载失败'),
+    'storage': ('存储 I/O 异常', '检查剩余空间、配额和挂载状态'),
+    'missing': ('文件或命令缺失', '所需路径、资源或命令不可用'),
+    'access': ('访问权限不足', '文件或目录访问被拒绝'),
+    'assert': ('程序断言失败', '程序内部校验未通过'),
+    'alloc': ('内存分配失败', '程序分配失败，未确认系统 OOM'),
+}
+
+
+def classify(data, prefix=b''):
+    # Restrict the extra evidence to this execution. Output paths never leave the host.
+    attached = b'[lab-shared-mps] Attached to live MPS control'
+    mps = attached in prefix or attached in data
+
+    text = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', data[-LIMIT:].decode('utf8', 'replace'))
+    lines = [line[:2048] for line in text.splitlines()[-180:] if line.strip()]
+    # Prefer explicit terminal exceptions to earlier, possibly handled warnings.
+    last = max(
+        (i for i, line in enumerate(lines) if 'Traceback (most recent call last)' in line), default=-1
+    )
+    if last >= 0 and not any('CalledProcessError' in l for l in lines[last:]):
+        lines = lines[last:]
+    lines = [
+        l
+        for l in lines
+        if not re.search(r'\[warning\]|\b(?:future|deprecation|user)warning:|^warning:', l, re.I)
+    ]
+    summary = '\n'.join(lines)
+    if mps and re.search(r'^\[lab-mps\] mps_output_denied:', summary, re.M):
+        return 'mps_output'
+    mkdir_failure = mps and (
+        re.search(
+            r"^(?:/[\w/.-]+/)?mkdir: (?:cannot create directory|无法创建目录).*(?:Permission denied|Operation not permitted|权限不够|权限不足|拒绝访问)\s*$",
+            summary,
+            re.M | re.I,
+        )
+        or (
+            re.search(
+                r'\b(?:os\.makedirs?|os\.mkdir|\.mkdir)\s*\(| in (?:mkdir|makedirs)\s*$', summary, re.M
+            )
+            and re.search(r'^PermissionError: \[Errno (?:13|1)\]', summary, re.M)
+        )
+    )
+    for key, rule in RULES:
+        if key == 'access' and mkdir_failure:
+            return 'mps_output'
+        if re.search(rule, summary, re.I | re.M):
+            return key
+    return None
+
+
+def register(job, path):
+    # Called only as the already switched user. Pass a read-only descriptor of
+    # the exact regular output, never supply a path for a daemon to open.
+    if os.getuid() != os.geteuid() or os.getuid() < 1000 or not re.fullmatch('[1-9][0-9]{0,8}', job):
+        return
+    st = os.fstat(1)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+        return
+    fd = os.open('/proc/self/fd/1', os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    try:
+        if not os.path.samestat(st, os.fstat(fd)):
+            return
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.settimeout(0.1)
+            s.sendmsg(
+                [('%s %d' % (job, st.st_size)).encode()],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [fd]))],
+                0,
+                SOCK,
+            )
+    finally:
+        os.close(fd)
+
+
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def batch_member(job, cgroup):
+    return bool(
+        re.fullmatch('[1-9][0-9]{0,8}', job)
+        and re.search(
+            r'^(?:0::/system\.slice/slurmstepd\.scope/job_'
+            + job
+            + r'/step_batch/(?:user/)?task_[0-9]+(?:/[^\n]*)?|[0-9]+:memory:/slurm/uid_@@DISPATCH_UID@@/job_'
+            + job
+            + r'/step_batch(?:/(?:user/)?task_[0-9]+)?)$',
+            cgroup,
+            re.M,
+        )
+    )
+
+
+def launch_event(sock, raw, addr, cred):
+    from lab_launch_trace import STAGES, ERRORS
+
+    m = re.fullmatch(rb'L ([1-9][0-9]{0,8}) ([a-z_]{1,18}) ([a-z_]{1,18})', raw)
+    if not m or not isinstance(addr, bytes) or not re.fullmatch(rb'\x00lab-launch-[a-f0-9]{24}', addr):
+        return
+    job, stage, kind = [x.decode() for x in m.groups()]
+    if stage not in STAGES or kind not in ERRORS:
+        return
+    pid, uid, _ = cred
+    if not batch_member(job, Path('/proc/%d/cgroup' % pid).read_text()):
+        return
+    if stage in ('dispatch', 'signature', 'payload', 'expired', 'node', 'binding') and uid not in (
+        0,
+        @@DISPATCH_UID@@,
+    ):
+        return
+    # Hints never authorize scheduling changes or failure credits.
+    path = DATA / (job + '.stage')
+    now = int(time.time())
+    store(path, [job, now, stage, kind])
+    try:
+        sock.sendto(b'1', socket.MSG_DONTWAIT, addr)
+    except OSError:
+        pass
+
+
+def receive(sock):
+    raw, anc, flags, addr = sock.recvmsg(
+        128, socket.CMSG_SPACE(12) + socket.CMSG_SPACE(4), socket.MSG_CMSG_CLOEXEC
+    )
+    fds = []
+    cred = None
+    try:
+        for level, kind, buf in anc:
+            if level != socket.SOL_SOCKET:
+                continue
+            if kind == socket.SCM_CREDENTIALS:
+                cred = struct.unpack('3i', buf)
+            if kind == socket.SCM_RIGHTS:
+                a = array.array('i')
+                a.frombytes(buf)
+                fds.extend(a)
+        if flags & (socket.MSG_CTRUNC | socket.MSG_TRUNC) or not cred:
+            return
+        if not fds and raw.startswith(b'L '):
+            launch_event(sock, raw, addr, cred)
+            return
+        if len(fds) != 1:
+            return
+        pid, uid, gid = cred
+        m = re.fullmatch(rb'([1-9][0-9]{0,8}) ([0-9]{1,20})', raw)
+        if not m or not 1000 <= uid < 60000:
+            return
+        job = m[1].decode()
+        cg = Path('/proc/%d/cgroup' % pid).read_text()
+        if not batch_member(job, cg):
+            return
+        fd = fds[0]
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1:
+            return
+        if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY:
+            return
+        return job, (fds.pop(), int(m[2]), pid, int(time.time()))
+    finally:
+        for f in fds:
+            os.close(f)
+
+
+def store(path, data):
+    tmp = path.with_suffix('.next')
+    tmp.write_text(json.dumps(data, separators=(',', ':')))
+    os.replace(tmp, path)
+
+
+def stamp(s):
+    try:
+        return int(datetime.datetime.fromisoformat(s).timestamp())
+    except (TypeError, ValueError):
+        return 0
+
+
+def tag(fd, offset):
+    end = os.fstat(fd).st_size
+    if end <= offset:
+        return None
+    n = min(LIMIT, end - offset)
+    return classify(
+        os.pread(fd, n, end - n), os.pread(fd, 4096, offset) if end - offset > LIMIT else b''
+    )
+
+
+def check(pending, now):
+    ended = [j for j, (_, _, pid, _) in pending.items() if not Path('/proc/%d' % pid).exists()]
+    if not ended:
+        return
+    lines = subprocess.check_output(
+        [
+            '/opt/lab-slurm/25.11.9/bin/sacct',
+            '-aXnP',
+            '-j',
+            ','.join(ended),
+            '-o',
+            'JobIDRaw,NodeList,State,Start,End',
+        ],
+        text=True,
+        timeout=4,
+        stderr=subprocess.DEVNULL,
+    )
+    for line in lines.splitlines():
+        j, node, state, s, t = line.split('|')
+        if j not in ended or j not in pending:
+            continue
+        start, end = stamp(s), stamp(t)
+        if not end:
+            continue
+        fd, offset, pid, at = pending.pop(j)
+        try:
+            if node != NODE or not start or not start - 3 <= at <= end + 3:
+                continue
+            if state.split()[0] != 'FAILED':
+                continue
+            code = tag(fd, offset)
+            if code in LABELS:
+                store(DATA / (j + '-' + str(start) + '.json'), [j, start, end, code])
+                print('classified', j, code, flush=True)
+        finally:
+            os.close(fd)
+
+
+def serve():
+    sock = socket.socket(fileno=3)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    sock.settimeout(1)
+    pending = {}
+    last = 0
+    gone = {}
+    clean = 0
+    while True:
+        try:
+            try:
+                item = receive(sock)
+            except socket.timeout:
+                item = None
+            if item:
+                j, entry = item
+                if j in pending or len(pending) >= 128:
+                    os.close(entry[0])
+                else:
+                    pending[j] = entry
+            now = time.time()
+            if now - last >= 4:
+                last = now
+                if now - clean >= 3600:
+                    clean = now
+                    for p in list(DATA.glob("*.json")) + list(DATA.glob("*.stage")):
+                        if p.stat().st_mtime < now - 8 * 86400:
+                            p.unlink()
+                for j, (fd, _, pid, at) in list(pending.items()):
+                    if not Path('/proc/%d' % pid).exists():
+                        if now - gone.setdefault(j, now) > 180:
+                            os.close(fd)
+                            pending.pop(j)
+                            gone.pop(j, None)
+                check(pending, now)
+                gone = {k: v for k, v in gone.items() if k in pending}
+        except Exception as exc:
+            print('diagnostic skipped', type(exc).__name__, flush=True)
+
+
+if __name__ == '__main__':
+    serve()

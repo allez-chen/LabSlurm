@@ -1,0 +1,360 @@
+"""Authorized one-job placement plans. User preferences do not confer node access."""
+
+from collections import defaultdict
+from pathlib import Path
+import hashlib
+import hmac
+import json
+import math
+import re
+
+# GiB per GPU, effective compute units, partition, CPU capacity, allocatable GiB.
+HARDWARE = @@HARDWARE@@
+PART = {n: meta[2] for n, meta in HARDWARE.items()}
+NODE = {v: k for k, v in PART.items()}
+STATE = Path('/run/lab-dispatch')
+HOME = Path('/var/lib/lab-auto')
+PREFIX = b'# lab-placement-v1 '
+MAX_WAIT = 7 * 86400
+MIXED_FIT = 0.5  # Behind every homogeneous fit (1, 2) and idle card (3).
+
+
+def parse_wait(text):
+    match = re.fullmatch(r'([0-9]{1,7})([smh]?)', text)
+    if not match:
+        raise ValueError('Use seconds or e.g. 5m, 1h')
+    val = int(match[1]) * {'': 1, 's': 1, 'm': 60, 'h': 3600}[match[2]]
+    if val > MAX_WAIT:
+        raise ValueError('Maximum preference period is seven days')
+    return val
+
+
+def groups(widths):
+    by = defaultdict(list)
+    for n, width in widths.items():
+        by[width].append(n)
+    return dict(by)
+
+
+def expected(node, unit, vram, heavy):
+    size, eff, *_ = HARDWARE[node]
+    slots = size // unit
+    count = max(math.ceil(vram / unit), math.ceil(38 * slots / eff) if heavy else 0)
+    return slots if count >= slots - (unit == 2) else count
+
+
+def marker(widths):
+    # Keep the original wire format for existing four-node clusters.
+    if len(HARDWARE) == 4:
+        return 'LAB_MPS_PLAN=' + ','.join(str(widths.get(n, 0)) for n in HARDWARE)
+    return 'LAB_MPS_PLAN=v2:' + ','.join(f'{n}={widths[n]}' for n in HARDWARE if n in widths)
+
+
+def validate(req, nodes, unit, shared, tier):
+    cfg = req.get('placement')
+    if not cfg:
+        return None
+    if (
+        not isinstance(cfg, dict)
+        or cfg.get('unit') != unit
+        or req.get('sched_mode') not in ('auto', 'pin')
+    ):
+        raise ValueError('invalid placement header')
+    prefer, wait = cfg.get('prefer'), cfg.get('wait')
+    if (
+        not isinstance(prefer, str)
+        or type(wait) != int
+        or not 0 <= wait <= MAX_WAIT
+        or (prefer and (prefer not in nodes or req['sched_mode'] == 'pin'))
+    ):
+        raise ValueError('invalid preference')
+    if (
+        type(cfg.get('exclusive')) != bool
+        or not isinstance(cfg.get('widths'), dict)
+        or any(type(v) != int for v in cfg['widths'].values())
+    ):
+        raise ValueError('invalid plan types')
+    if req['sched_mode'] == 'pin' and len(nodes) != 1:
+        raise ValueError('strict placement is single-node')
+    exclusive = cfg.get('exclusive') is True
+    vram = req['vram_gib']
+    widths = {}
+    for n in nodes:
+        size, _, _, cpus, ram = HARDWARE[n]
+        if not 0 < vram <= size or not 0 < int(req['cpus']) <= cpus:
+            raise ValueError('incompatible resource shape')
+        width = expected(n, unit, vram, tier == 2)
+        widths[n] = size // unit if exclusive else width
+    if widths != cfg.get('widths') or len(nodes) != len(widths):
+        raise ValueError('node widths disagree')
+    whole = all(widths[n] * unit == HARDWARE[n][0] for n in nodes)
+    if whole:
+        if shared or req['gres'] != 'gpu:1':
+            raise ValueError('whole card mismatch')
+    else:
+        if req['gres'] not in ['shard:' + str(w) for w in widths.values()]:
+            raise ValueError('unexpected GRES')
+    if (
+        shared
+        and len(set(widths.values())) == 1
+        and any(
+            x.startswith('LAB_MPS_PLAN=')
+            for x in req['cmd'][: req['cmd'].index('/opt/lab-slurm/bin/lab-shared-mps')]
+        )
+    ):
+        raise ValueError('unexpected host plan')
+    if shared and len(set(widths.values())) > 1:
+        env = req['cmd'][: req['cmd'].index('/opt/lab-slurm/bin/lab-shared-mps')]
+        if [v for v in env if v.startswith('LAB_MPS_PLAN=')] != [marker(widths)]:
+            raise ValueError('missing per-node MPS map')
+    return dict(
+        prefer=prefer,
+        wait=wait,
+        unit=unit,
+        widths=widths,
+        whole=whole,
+        mps=shared,
+        profile=req['profile_key'],
+        cpus=int(req['cpus']),
+    )
+
+
+def read_json(path):
+    try:
+        return json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return {}
+
+
+def read_fit(n, width, unit, mps, now):
+    """Advisory only. Slurm repeats all admission, quota and GRES checks."""
+    try:
+        header, *rows = (STATE / (n + '.slots')).read_text().splitlines()
+        v, stamp, observed, count = header.split()
+        if (
+            v != 'v1'
+            or len(rows) != int(count)
+            or not -4 <= now - int(stamp) <= 30
+            or not -4 <= now - int(observed) <= 50
+        ):
+            return 0
+        full = width * unit == HARDWARE[n][0]
+        fit = 0
+        for line in rows:
+            i, used, num, mode, free, watts, cap, util, sig, _, _, low, *rest = map(int, line.split())
+            if mode < 0 or (used + width) * unit > HARDWARE[n][0] or cap < 1:
+                continue
+            if full:
+                if not num and not mode and not used:
+                    fit = max(fit, 3)
+                continue
+            if free < 1024 * (width * unit + 2):
+                continue
+            if num == 0 and mode == 0:
+                fit = max(fit, 3)
+            elif (
+                mode in (1, 2, 3)
+                and num > 0
+                and used > 0
+                and 0 <= now - int(observed) <= 25
+                and sig
+                and watts > 0
+                and len(rest) >= 7
+                and rest[6] == 1
+                and (num in (1, 2) or low == 1)
+            ):
+                if mode == (1 if mps else 2):
+                    fit = max(fit, 2 if low else 1)
+                elif len(rest) >= 11 and rest[10] == 1 and (mode != 3 or num >= 2):
+                    fit = max(fit, MIXED_FIT)
+        return fit
+    except (OSError, ValueError, TypeError):
+        return 0
+
+
+def advice(plan, now, data=None):
+    if data is None:
+        data = read_json(HOME / 'duration.json')
+    if not -5 <= now - data.get('ts', 0) < 900:
+        return {}
+    out = {}
+    for n in plan['widths']:
+        m = int(plan['mps'] and plan['widths'][n] * plan['unit'] != HARDWARE[n][0])
+        import lab_observations as obs
+
+        record = obs.lookup(
+            data.get('profiles', {}),
+            plan['profile'] + '.' + n + '.' + str(m),
+            plan.get('families', {}).get(n, []),
+        )
+        if record:
+            out[n] = record
+    return out
+
+
+def select(
+    plan, now, elapsed, *, current=None, disabled=(), pressure=None, estimates=None, fit=read_fit
+):
+    options = plan['widths']
+    preferred = plan['prefer']
+    wait = plan['wait']
+    if preferred and elapsed < wait:
+        return [preferred], options[preferred]
+    if plan['whole']:
+        return list(options), next(iter(options.values()))
+    by = groups(options)
+    if len(by) == 1:
+        return list(options), next(iter(by))
+
+    def score(n):
+        avail = 0 if n in disabled else fit(n, options[n], plan['unit'], plan['mps'], now)
+        loaded = bool((pressure or {}).get(n)) and options[n] * plan['unit'] < HARDWARE[n][0] / 2
+        est = (estimates or {}).get(n, {})
+        runtime = est.get('seconds') if est.get('grade') in ('high', 'medium') else None
+        return (
+            avail > 0,
+            avail != MIXED_FIT,
+            not loaded,
+            avail,
+            n == preferred,
+            options[n] == current,
+            -runtime if runtime else -1e9,
+            len(by[options[n]]),
+            -options[n],
+        )
+
+    top = max(options, key=score)
+    width = options[top]
+    if current in by:
+        # Stay in an available class unless a better class is available.
+        # A stale snapshot alone can never shrink an existing candidate set.
+        if not score(top)[0]:
+            width = current
+    return by[width], width
+
+
+def encode(plan, tag, secret):
+    blob = json.dumps(dict(plan=plan, tag=tag), separators=(',', ':'), sort_keys=True).encode()
+    sig = hmac.new(secret, PREFIX + blob, hashlib.sha256).hexdigest().encode()
+    return (PREFIX + sig + b' ' + blob + b'\n').decode()
+
+
+def decode(line, tag, secret):
+    if not line.startswith(PREFIX) or len(line) > 2048:
+        return
+    sig, _, blob = line[len(PREFIX) :].rstrip(b'\n').partition(b' ')
+    if not hmac.compare_digest(
+        sig, hmac.new(secret, PREFIX + blob, hashlib.sha256).hexdigest().encode()
+    ):
+        return
+    record = json.loads(blob)
+    if record['tag'] == tag:
+        return record['plan']
+
+
+def hard_seconds(value):
+    days, _, clock = value.rpartition('-')
+    parts = list(map(int, clock.split(':')))
+    if days:
+        return int(days) * 86400 + sum(v * 60 ** (2 - i) for i, v in enumerate(parts))
+    if len(parts) == 1:
+        return parts[0] * 60
+    return sum(v * 60**i for i, v in enumerate(reversed(parts)))
+
+
+def initial_hint(plan, now, limit, press, estimates, fit=read_fit):
+    """First cycle only. Native Slurm backfill retains the final decision."""
+    if plan['prefer'] or len(plan['widths']) < 2 or plan['whole']:
+        return []
+    hard = hard_seconds(limit)
+    if not 0 < hard <= 1800 or not press:
+        return []
+    # Require a genuinely idle, compatible device for a short backfill hint.
+    # Missing data must never be interpreted as an available gap.
+    choices = []
+    for n, r in press.items():
+        if n not in plan['widths'] or plan['widths'][n] >= r['width']:
+            continue
+        if r.get('expected', 0) - now < hard + 90:
+            continue
+        if fit(n, plan['widths'][n], plan['unit'], plan['mps'], now) != 3:
+            continue
+        estimate = estimates.get(n, {})
+        if estimate.get('grade') in ('medium', 'high') and estimate['seconds'] > hard:
+            continue
+        choices.append((r['expected'], n))
+    if not choices:
+        return []
+    return [min(choices)[1]]
+
+
+def first_pass(nodes, plan, now, fit=read_fit):
+    """Try homogeneous capacity first. Keep the signed plan for later widening."""
+    if len(nodes) < 2 or plan['whole']:
+        return nodes
+    scores = {n: fit(n, plan['widths'][n], plan['unit'], plan['mps'], now) for n in nodes}
+    if MIXED_FIT in scores.values() and any(v > MIXED_FIT for v in scores.values()):
+        return [n for n in nodes if scores[n] != MIXED_FIT]
+    return nodes
+
+
+def initial(req, sb, script, secret, plan, now):
+    """Narrow only the initial partition list. The signed execution envelope
+    still contains exactly the verified targets. Never issue a second sbatch."""
+    estimates = advice(plan, now)
+    if estimates:
+        details = ', '.join(
+            f"{n} n={e['n']} P50={e['p50']}s P90={e['p90']}s estimate={e['seconds']}s ({e['source']}, {e['grade']})"
+            for n, e in estimates.items()
+        )
+        print('[lab-submit] Duration advice only | ' + details, flush=True)
+    else:
+        print(
+            '[lab-submit] No comparable duration history; retaining the requested time limit.',
+            flush=True,
+        )
+    queue = read_json(HOME / 'pressure.json')
+    pressure = queue.get('nodes', {}) if 0 <= now - queue.get('ts', 0) <= 35 else {}
+    # A valid pre-existing claim takes precedence over opportunistic placement.
+    from lab_job_events import gpu_retries
+
+    owner = sb[-1].split('LAB_OWNER=', 1)[1].split(';', 1)[0]
+    claim = next(
+        (
+            r['node']
+            for r in gpu_retries(now, private=True).values()
+            if r.get('owner') == owner and r['node'] in plan['widths'] and r.get('machine')
+        ),
+        None,
+    )
+    hint = [] if claim else initial_hint(plan, now, req['time_limit'], pressure, estimates)
+    if req['sched_mode'] == 'pin':
+        return script
+    nodes, width = select(plan, now, 0, estimates=estimates, pressure=pressure)
+    if not hint and not claim:
+        nodes = first_pass(nodes, plan, now)
+    if not hint and not plan['prefer'] and set(nodes) == set(plan['widths']):
+        return script
+    if hint:
+        nodes = hint
+        width = plan['widths'][nodes[0]]
+        print(
+            '[lab-submit] Short backfill candidate, unchanged hard limit', req['time_limit'], flush=True
+        )
+    elif claim and not plan['prefer']:
+        width = plan['widths'][claim]
+        nodes = groups(plan['widths'])[width]
+    sb[sb.index('-p') + 1] = ','.join(PART[n] for n in nodes)
+    old = '--gres=' + req['gres']
+    sb[sb.index(old)] = '--gres=' + ('gpu:1' if plan['whole'] else 'shard:' + str(width))
+    first, rest = script.split('\n', 1)
+    print(
+        '[lab-submit] First placement:',
+        ','.join(nodes),
+        '|',
+        sb[sb.index('-p') + 1],
+        '| alternatives:',
+        ','.join(plan['widths']),
+        flush=True,
+    )
+    return first + '\n' + encode(plan, sb[-1][len('--comment=') :], secret) + rest

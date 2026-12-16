@@ -1,0 +1,37 @@
+#!/usr/bin/python3 -ISB
+"""Prepare a shared runtime after creating or updating it, without submitting a job."""
+import os, sys, runpy, subprocess
+from pathlib import Path
+
+
+def main(args):
+    if not args or (len(args) > 1 and (args[1] != '--' or len(args) < 3)):
+        sys.exit('Usage: lab-env-check PREFIX [-- INSTALL_COMMAND ...]')
+    prefix = Path(args[0]).absolute()
+    if len(args) > 1:
+        rc = subprocess.run(args[2:]).returncode
+        if rc:
+            sys.exit(rc if rc > 0 else 128 - rc)
+    module = runpy.run_path('/usr/libexec/lab-storage-client.py')
+    if not 1000 <= os.getuid() < 60000 or os.getuid() != os.geteuid():
+        sys.exit('Submitter account required')
+    path = module['split'](os.path.realpath(prefix))
+    if not path or not prefix.is_dir():
+        sys.exit('Expected an existing shared environment under envs/NAME')
+    pool, owner, rel = path
+    if len(rel.split('/')) != 2 or not rel.startswith('envs/'):
+        sys.exit('Expected an environment prefix under envs/NAME')
+    if not any(
+        (prefix / 'bin' / name).is_file() and os.access(prefix / 'bin' / name, os.X_OK)
+        for name in ('python', 'python3')
+    ):
+        sys.exit('Python interpreter missing or not executable')
+    result = module['submit'](pool, owner, {('env', rel)})
+    print('[lab-env-check] shared runtime ACL prepared', pool, result.get('stats', {}))
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except Exception as exc:
+        sys.exit('[lab-env-check] ' + str(exc)[:220])

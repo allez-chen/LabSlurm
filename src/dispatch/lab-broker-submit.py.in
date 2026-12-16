@@ -1,0 +1,705 @@
+#!/usr/bin/env python3
+import hashlib, hmac, json, os, pwd, re, shlex, socket, subprocess, sys, time, urllib.request
+from pathlib import Path
+
+sys.path.insert(0, '/usr/libexec')
+import lab_route as route
+
+sys.path.insert(0, "/opt/lab-slurm/bin")
+import lab_billing_identity as billing_id
+
+SLURM_BIN = "/opt/lab-slurm/25.11.9/bin"
+BINDINGS_PATH = Path("/etc/slurm/user_bindings.json")
+KEY_PATH = Path("/etc/slurm/dispatch_hmac.key")
+CONTROLLER_ENDPOINTS = [
+    (
+        "@@HEAD@@",
+        "@@HEAD_IP@@",
+        8765,
+        "http://@@HEAD_IP@@:8765/api/internal/broker",
+    ),
+    (
+        "@@STANDBY@@",
+        "@@STANDBY_IP@@",
+        8766,
+        "http://@@STANDBY_IP@@:8766/api/internal/broker",
+    ),
+]
+HOST_TO_NODE = @@HOST_ALIASES@@
+
+
+def local_node_name():
+    h = socket.gethostname().split(".")[0]
+    return HOST_TO_NODE.get(h, h)
+
+
+def _tcp_alive(ip, port, timeout=1.5):
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except Exception:
+        return False
+
+
+def ensure_per_user_account(primary_user):
+    acct = f"u_{primary_user.lower()}"
+    if not re.fullmatch(r"u_[a-z0-9._-]+", acct):
+        return "lab"
+    # Fast path: check active slurmctld's cached assoc_mgr (3ms, works even when slurmdbd is offline!)
+    try:
+        am = subprocess.run(
+            [
+                f"{SLURM_BIN}/scontrol",
+                "show",
+                "assoc_mgr",
+                f"Accounts={acct}",
+                "Users=_labdispatch",
+                "flags=assoc",
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=3,
+        ).stdout
+        if f"Account={acct}" in am and "UserName=_labdispatch" in am:
+            return acct
+    except Exception:
+        pass
+    # Slow path: create via slurmdbd if reachable (3s timeout; fallback to 'lab' during @@HEAD@@ outage)
+    try:
+        out = subprocess.run(
+            [
+                f"{SLURM_BIN}/sacctmgr",
+                "-n",
+                "-P",
+                "list",
+                "assoc",
+                f"Account={acct}",
+                "User=_labdispatch",
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=3,
+        ).stdout.strip()
+        if out:
+            return acct
+        q_user = f"q_{acct[2:]}"
+        subprocess.run(
+            [f"{SLURM_BIN}/sacctmgr", "-i", "add", "qos", q_user, "Priority=100", "UsageFactor=1.0"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=3,
+        )
+        r1 = subprocess.run(
+            [
+                f"{SLURM_BIN}/sacctmgr",
+                "-i",
+                "add",
+                "account",
+                acct,
+                "Parent=lab",
+                "Fairshare=1",
+                f"QOS=normal,{q_user}",
+                f"DefaultQOS={q_user}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=3,
+        )
+        r2 = subprocess.run(
+            [
+                f"{SLURM_BIN}/sacctmgr",
+                "-i",
+                "add",
+                "user",
+                "_labdispatch",
+                f"Account={acct}",
+                f"QOS=normal,{q_user}",
+                f"DefaultQOS={q_user}",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+            timeout=3,
+        )
+        if r1.returncode == 0 or r2.returncode == 0:
+            return acct
+    except Exception:
+        pass
+    return "lab"
+
+
+def _record_cancel(context, result, rc=None):
+    import syslog
+
+    syslog.openlog('lab-broker-action', syslog.LOG_PID, syslog.LOG_AUTHPRIV)
+    syslog.syslog(
+        syslog.LOG_NOTICE, json.dumps(dict(context, result=result, rc=rc), separators=(',', ':'))
+    )
+
+
+def record_service_fault(data, origin, reply):
+    # Executed only on controllers after a verified local/SSH storage response.
+    # Never convert a client log, a generic denial or EAGAIN alone into a credit.
+    j = data.get('_launch')
+    fault = reply.get('infra')
+    if (
+        not isinstance(j, str)
+        or not re.fullmatch('[1-9][0-9]{0,8}', j)
+        or origin not in route.NODES
+        or reply.get('ok') is not False
+        or fault not in ('acl_service', 'acl_stale', 'acl_mount', 'acl_timeout')
+    ):
+        return
+    import tempfile
+
+    root = Path('/run/lab-acl-attested')
+    try:
+        root.mkdir(mode=0o700, exist_ok=True)
+        if root.is_symlink() or root.stat().st_uid or root.stat().st_mode & 0o077:
+            return
+        now = int(time.time())
+        with tempfile.NamedTemporaryFile(dir=root, mode='w', delete=False) as out:
+            json.dump([j, now, 'aclproof:' + origin + ':' + fault], out)
+        os.replace(out.name, root / (j + '.json'))
+    except OSError:
+        pass
+
+
+def execute_on_controller(origin_node, caller_user, caller_uid, argv, stdin_text):
+    if Path('/etc/slurm/uid-window.json').exists() and argv[:1] != ['--cancel']:
+        sys.stderr.write('UID maintenance in progress. Submission unavailable.\n')
+        return 1
+    if argv[:1] != ['--cancel']:
+        try:
+            migrating, _ = route.resolve(origin_node, caller_user, caller_uid, BINDINGS_PATH)
+            if (Path('/etc/slurm') / ('lab-migrating-' + migrating)).exists():
+                sys.stderr.write('Account maintenance in progress. Try again later.\n')
+                return 1
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    if argv == ["--check-nodes"]:
+        import lab_candidate
+        import lab_drain
+
+        if not lab_drain._leader(local_node_name()):
+            raise lab_drain.NotController
+        try:
+            result = lab_candidate.inspect_nodes(origin_node, caller_user, caller_uid, stdin_text)
+        except (ValueError, KeyError, TypeError, OSError, AttributeError):
+            sys.stderr.write("Invalid candidate request or account binding.\n")
+            return 1
+        print(json.dumps(result))
+        return 0
+    if argv == ['--storage-acl']:
+        try:
+            if os.geteuid() != 0 or len(stdin_text) > 48000:
+                raise ValueError('bad ACL request')
+            data = json.loads(stdin_text)
+            owner, _ = route.resolve(origin_node, caller_user, caller_uid)
+            if owner != data['owner']:
+                raise ValueError('ACL account mismatch')
+            node, ip = {
+                'p_5090': ('@@HEAD@@', '@@HEAD_IP@@'),
+                'p_pro6000': ('@@STANDBY@@', '@@STANDBY_IP@@'),
+                'p_ada': ('@@WORKER@@', '@@WORKER_IP@@'),
+            }[data['pool']]
+            req = dict(
+                action='mps_storage_acl',
+                node=origin_node,
+                uid=caller_uid,
+                user=caller_user,
+                pool=data['pool'],
+                owner=owner,
+                items=data['items'],
+                ticket=data['ticket'],
+            )
+            command = (
+                ['/usr/libexec/lab-node-userctl']
+                if node == local_node_name()
+                else [
+                    '/usr/bin/ssh',
+                    '-T',
+                    '-i',
+                    '/etc/slurm/cluster_admin_ed25519',
+                    '-o',
+                    'IdentitiesOnly=yes',
+                    '-o',
+                    'StrictHostKeyChecking=yes',
+                    '-o',
+                    'UserKnownHostsFile=/etc/slurm/cluster_known_hosts',
+                    '-o',
+                    'BatchMode=yes',
+                    '-o',
+                    'ConnectTimeout=5',
+                    'root@' + ip,
+                ]
+            )
+            p = subprocess.run(
+                command, input=json.dumps(req), text=True, capture_output=True, timeout=12
+            )
+            if p.returncode:
+                raise RuntimeError('storage node unreachable')
+            reply = json.loads(p.stdout)
+            if isinstance(reply, dict):
+                record_service_fault(data, origin_node, reply)
+            print(json.dumps(reply))
+            return 0
+        except Exception as exc:
+            print('[lab-mps] storage relay:', type(exc).__name__, file=sys.stderr)
+            return 1
+    if len(argv) != 2 or argv[0] != '--cancel':
+        import lab_drain
+
+        try:
+            with lab_drain.admission(local_node_name(), origin_node):
+                return _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text)
+        except lab_drain.SubmissionDenied as exc:
+            sys.stderr.write(str(exc) + "\n")
+            return 1
+    import secrets
+
+    jid = str(argv[1])
+    audit = dict(
+        request=secrets.token_hex(12),
+        source=origin_node,
+        actor=caller_user,
+        uid=caller_uid,
+        job=jid if re.fullmatch('[0-9]{1,10}', jid) else None,
+        operation='cancel',
+        controller=local_node_name(),
+        started=time.time(),
+    )
+    _record_cancel(audit, 'requested')
+    try:
+        rc = _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, audit)
+    except Exception:
+        _record_cancel(audit, 'error')
+        raise
+    _record_cancel(audit, 'ok' if rc == 0 else audit.get('outcome', 'failed'), rc)
+    return rc
+
+
+def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, audit=None):
+    if not (1000 <= caller_uid < 60000):
+        sys.stderr.write("lab-submit-broker: invalid caller UID\n")
+        return 1
+    try:
+        primary_user, allowed_map = route.resolve(origin_node, caller_user, caller_uid, BINDINGS_PATH)
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        sys.stderr.write(f"lab-submit-broker: invalid binding: {exc}\n")
+        return 1
+
+    if len(argv) == 2 and argv[0] == "--cancel":
+        jid = str(argv[1])
+        if not re.fullmatch(r"\d+", jid):
+            sys.stderr.write("Invalid job id\n")
+            return 1
+        p_info = subprocess.run(
+            [f"{SLURM_BIN}/scontrol", "show", "job", jid], text=True, capture_output=True, timeout=8
+        )
+        info = (p_info.stdout or "") + (p_info.stderr or "")
+        if p_info.returncode != 0:
+            audit["outcome"] = "not_found"
+            sys.stderr.write(info or f"Job {jid} not found\n")
+            return 1
+        # Only real Slurm fields can establish ownership. A billing alias never suffices.
+        row = subprocess.run(
+            [f"{SLURM_BIN}/squeue", "-h", "-j", jid, "-o", "%i|%U|%u|%a|%k"],
+            capture_output=True,
+            text=True,
+            timeout=6,
+        )
+        parts = row.stdout.strip().split('|', 4)
+        allowed = False
+        if not row.returncode and len(parts) == 5 and parts[0] == jid:
+            _, uid, uname, account, comment = parts
+            if uid == "@@DISPATCH_UID@@":
+                allowed = (
+                    comment.startswith("LAB_OWNER=" + primary_user + ";LAB_TARGET=")
+                    and "LEGACY_HOLD=" not in comment
+                )
+            elif uid.isdigit():
+                old = allowed_map.get("@@HEAD@@", {})
+                allowed = (
+                    old.get("uid") == int(uid)
+                    and old.get("user") == uname
+                    and account == "u_" + primary_user.lower()
+                )
+        if not allowed:
+            audit["outcome"] = "denied"
+            sys.stderr.write(f"Permission denied: Job {jid} is not owned by {primary_user}\n")
+            return 1
+        audit["authorized"] = True
+        submitted = re.search(r"(?m)^\s*SubmitTime=(\S+)", info)
+        audit["submitted"] = submitted[1] if submitted else None
+        return subprocess.run([f"{SLURM_BIN}/scancel", jid]).returncode
+
+    try:
+        req = json.loads(stdin_text)
+    except Exception:
+        sys.stderr.write("lab-submit-broker: invalid JSON request\n")
+        return 1
+    if not isinstance(req, dict):
+        sys.stderr.write("lab-submit-broker: request must be a JSON object\n")
+        return 1
+
+    valid_nodes = set(@@NODE_NAMES@@)
+    valid_parts = set(@@PART_NODE@@) | {'gpu-all'}
+    req_nodes = req.get("nodes")
+    if not req_nodes:
+        single = req.get("node")
+        req_nodes = [single] if single else []
+    if not isinstance(req_nodes, list):
+        sys.stderr.write("lab-submit-broker: invalid nodes list\n")
+        return 1
+    req_nodes = [str(n).strip() for n in req_nodes if str(n).strip()]
+    if not req_nodes or any(n not in valid_nodes for n in req_nodes):
+        sys.stderr.write("lab-submit-broker: invalid or empty target nodes\n")
+        return 1
+
+    cmd = req.get("cmd")
+    if (
+        not isinstance(cmd, list)
+        or not cmd
+        or not all(isinstance(x, str) for x in cmd)
+        or not cmd[0].strip()
+    ):
+        sys.stderr.write("lab-submit-broker: invalid command list\n")
+        return 1
+
+    gres_s = str(req.get("gres", "")).strip()
+    if not re.fullmatch(r"(?:gpu:1|shard:[1-9][0-9]?)", gres_s):
+        sys.stderr.write(f"lab-submit-broker: invalid gres {gres_s!r}\n")
+        return 1
+
+    try:
+        cpus_i = int(req.get("cpus", 2))
+    except Exception:
+        sys.stderr.write("lab-submit-broker: invalid cpus\n")
+        return 1
+    if not (1 <= cpus_i <= 64):
+        sys.stderr.write("lab-submit-broker: cpus out of range (1..64)\n")
+        return 1
+
+    mem_s = str(req.get("mem", "12G")).strip().upper()
+    if not re.fullmatch(r"[1-9][0-9]{0,5}[KMG]?", mem_s):
+        sys.stderr.write(f"lab-submit-broker: invalid mem {mem_s!r}\n")
+        return 1
+
+    tlim_s = str(req.get("time_limit", "7-00:00:00")).strip()
+    if not re.fullmatch(r"(?:\d+-)?\d{1,2}:\d{2}(?::\d{2})?|\d+", tlim_s):
+        sys.stderr.write(f"lab-submit-broker: invalid time_limit {tlim_s!r}\n")
+        return 1
+
+    raw_jn = (
+        re.sub(r"[|\r\n\t\x00-\x1f]", "_", str(req.get("job_name", "lab-job"))).strip()[:64]
+        or "lab-job"
+    )
+    if raw_jn.startswith("-"):
+        raw_jn = "_" + raw_jn[:63]
+
+    targets = {}
+    for n in req_nodes:
+        entry = allowed_map.get(n)
+        if not entry:
+            sys.stderr.write(
+                f"lab-submit-broker: user {primary_user} has no verified binding for node {n}\n"
+            )
+            return 1
+        targets[n] = {"user": str(entry["user"]), "uid": int(entry["uid"])}
+
+    key = KEY_PATH.read_text(encoding="utf-8").strip().encode("utf-8")
+    env = req.get('environment', {})
+    if not isinstance(env, dict) or not os.path.isabs(str(req.get("cwd") or "")):
+        sys.stderr.write("Invalid environment or working directory\n")
+        return 1
+    cpu_key = req.get("cpu_key", "")
+    cpu_auto = req.get("cpu_auto", False)
+    if (
+        type(cpu_auto) != bool
+        or not isinstance(cpu_key, str)
+        or ((cpu_auto or cpu_key) and not re.fullmatch('[a-f0-9]{32}', cpu_key))
+    ):
+        sys.stderr.write("Invalid CPU mode or fingerprint\n")
+        return 1
+    payload = {
+        "cpu_auto": cpu_auto,
+        "v": 2,
+        "origin": {"node": origin_node, "user": caller_user, "uid": caller_uid},
+        "environment": route.environment(env),
+        "name": raw_jn,
+        "primary_user": primary_user,
+        "targets": targets,
+        "exp": int(time.time()) + 7 * 86400,
+        "output": str(req.get("output", "") or ""),
+        "cwd": str(req.get("cwd", "") or ""),
+        "cmd": cmd,
+    }
+    if len(req_nodes) == 1:
+        n0 = req_nodes[0]
+        payload["node"] = n0
+        payload["target_user"] = targets[n0]["user"]
+        payload["target_uid"] = targets[n0]["uid"]
+        target_label = targets[n0]["user"]
+    else:
+        target_label = "auto"
+
+    payload_b64 = route.seal(
+        key, b"lab/job/v2", json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    )
+    if len(payload_b64) > 120000:
+        sys.stderr.write("Job payload too large; use a script and shorten environment paths.\n")
+        return 1
+    sig_hex = hmac.new(key, payload_b64.encode("utf-8"), hashlib.sha256).hexdigest()
+
+    script = (
+        "#!/usr/bin/env bash\n"
+        f"exec /usr/libexec/lab-dispatch-suid {shlex.quote(payload_b64)} {shlex.quote(sig_hex)}\n"
+    )
+    bill_to = billing_id.owner(primary_user)
+    acct = ensure_per_user_account(bill_to)
+    if acct != "u_" + bill_to:
+        sys.stderr.write("Billing account unavailable, submission cancelled\n")
+        return 1
+    node_part = @@NODE_PART@@
+    parts = []
+    for n in req_nodes:
+        pt = node_part.get(n)
+        if pt and pt not in parts:
+            parts.append(pt)
+    part_arg = str(req.get("partition") or (",".join(parts) if parts else "gpu-all")).strip()
+    part_tokens = [p.strip() for p in part_arg.split(",") if p.strip()]
+    if (
+        not part_tokens
+        or (set(part_tokens) != set(parts) and part_tokens != ["gpu-all"])
+        or (len(req_nodes) > 1 and "gpu-all" in part_tokens)
+        or any(p not in valid_parts for p in part_tokens)
+    ):
+        sys.stderr.write(f"lab-submit-broker: invalid partition {part_arg!r}\n")
+        return 1
+    part_arg = ",".join(part_tokens)
+    raw_mode = str(req.get("sched_mode", "")).strip()
+    if raw_mode not in ("auto", "pin"):
+        raw_mode = "auto" if len(req_nodes) > 1 else ""
+    mode_tag = f"LAB_MODE={raw_mode};" if raw_mode else ""
+    # Derive the mode from the actual wrapper. Accept old clients during rollout.
+    check_cmd = cmd[:]
+    if check_cmd[0] == "/opt/lab-slurm/bin/lab-pool-exec" and "--" in check_cmd:
+        check_cmd = check_cmd[check_cmd.index("--") + 1 :]
+    if check_cmd and check_cmd[0] == "env":
+        check_cmd = check_cmd[1:]
+        while check_cmd and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", check_cmd[0]):
+            check_cmd = check_cmd[1:]
+    use_mps_b = bool(check_cmd and check_cmd[0] == "/opt/lab-slurm/bin/lab-shared-mps")
+    if req.get("use_mps", use_mps_b) != use_mps_b:
+        sys.stderr.write("MPS tag and wrapper disagree\n")
+        return 1
+    vram = req.get("vram_gib", 0)
+    profile = req.get("profile_key", "")
+    automatic = bool(profile) and req.get("auto_compute") is True
+    tier = None if automatic else req.get("compute_tier", 1)
+    if (
+        type(vram) != int
+        or not 0 <= vram <= 96
+        or (not automatic and (type(tier) != int or tier not in (0, 1, 2)))
+    ):
+        sys.stderr.write("Invalid dispatch metadata\n")
+        return 1
+    mps_tag = f"LAB_MPS={int(use_mps_b)};LAB_VRAM={vram};"
+    if not automatic:
+        mps_tag += f"LAB_TIER={tier};"
+    if profile:
+        if (
+            not isinstance(profile, str)
+            or not re.fullmatch("[0-9a-f]{32}", profile)
+            or type(req.get("auto_compute")) is not bool
+        ):
+            sys.stderr.write("Invalid workload ID\n")
+            return 1
+        mps_tag += f"LAB_AUTO={int(req['auto_compute'])};LAB_KEY={profile};"
+    if req.get("elastic_ram") is True:
+        mps_tag += "LAB_RAM=E2;" if profile and req.get("stepped_ram") is True else "LAB_RAM=E1;"
+    import lab_plan, lab_observations
+
+    try:
+        plan = lab_plan.validate(req, req_nodes, 4, use_mps_b, tier)
+        if plan:
+            plan['families'] = {
+                n: lab_observations.families(
+                    primary_user,
+                    raw_jn,
+                    cpus_i,
+                    vram,
+                    int(use_mps_b and w * plan['unit'] != lab_plan.HARDWARE[n][0]),
+                    n,
+                )
+                for n, w in plan['widths'].items()
+            }
+    except (KeyError, ValueError, TypeError, IndexError):
+        sys.stderr.write("Inconsistent placement options; no job submitted.\n")
+        return 1
+    sb = [
+        f"{SLURM_BIN}/sbatch",
+        "-N",
+        "1",
+        "--uid=_labdispatch",
+        "-A",
+        acct,
+        "-p",
+        part_arg,
+    ]
+    if len(req_nodes) == 1 or "gpu-all" in part_tokens:
+        sb += ["-w", ",".join(req_nodes)]
+    sb += [
+        "-J",
+        raw_jn,
+        f"--gres={gres_s}",
+        f"--cpus-per-task={cpus_i}",
+        f"--mem={mem_s}",
+        f"--time={tlim_s}",
+        "--chdir=/tmp",
+        "--output=/dev/null",
+        "--error=/dev/null",
+        f"--comment=LAB_OWNER={primary_user};LAB_TARGET={target_label};{mode_tag}{mps_tag}",
+    ]
+    if cpu_key and profile:
+        import lab_cpu
+
+        sb.insert(-1, "--extra=" + lab_cpu.tag(key, acct, profile, cpu_key, cpus_i, cpu_auto))
+    sb.insert(-1, "--qos=q_" + acct[2:])
+    if plan:
+        script = lab_plan.initial(req, sb, script, key, plan, int(time.time()))
+    import lab_recovery
+
+    # Refresh after account setup; a reboot drain could have started meanwhile.
+    import lab_drain
+
+    lab_drain.require_submit(origin_node)
+    res = lab_recovery.submit(sb, script, primary_user, acct, req_nodes, node_part)
+    if res.stdout:
+        sys.stdout.write(res.stdout)
+        if not res.returncode:
+            m = re.search(r"Submitted batch job (\d+)", res.stdout)
+            if m:
+                log_template = payload['output'] or "slurm-%j.out"
+                sys.stdout.write(
+                    "[lab-submit] log: " + log_template.replace("%j", m[1]).replace("%J", m[1]) + "\n"
+                )
+    if res.stderr:
+        sys.stderr.write(res.stderr)
+    return res.returncode
+
+
+def forward_to_url(url, origin_node, caller_user, caller_uid, argv, stdin_text):
+    import lab_drain
+
+    body_obj = {
+        "nonce": os.urandom(16).hex(),
+        "origin_node": origin_node,
+        "caller_user": caller_user,
+        "caller_uid": caller_uid,
+        "argv": argv,
+        "stdin": stdin_text,
+    }
+    if argv == ['--storage-acl'] or (stdin_text and '"environment"' in stdin_text):
+        body_obj["stdin"] = route.seal(KEY_PATH.read_bytes().strip(), b"lab/input/v2", stdin_text)
+        body_obj["encrypted"] = True
+    raw_body = json.dumps(body_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ts = str(int(time.time()))
+    key = KEY_PATH.read_text(encoding="utf-8").strip().encode("utf-8")
+    sig = hmac.new(key, (ts + "\n").encode("utf-8") + raw_body, hashlib.sha256).hexdigest()
+
+    req = urllib.request.Request(
+        url,
+        data=raw_body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "X-Lab-Ts": ts,
+            "X-Lab-Sig": sig,
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=20) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    return lab_drain.result(data, key, raw_body)
+
+
+def stamp_acl(raw):
+    """Only the root broker derives job provenance. Never trust an env var or a submitted job number."""
+    data = json.loads(raw)
+    data.pop('_launch', None)
+    try:
+        cg = Path('/proc/self/cgroup').read_text()
+        ids = set(re.findall(r'/job_([1-9][0-9]{0,8})/step_batch(?:/|$)', cg, re.M))
+        if len(ids) == 1 and 'slurm' in cg:
+            pid = os.getppid()
+            # broker <- storage client <- unprivileged ACL child <- MPS launcher
+            for depth in range(3):
+                proc = Path('/proc') / str(pid)
+                if (proc / 'cgroup').read_text() != cg:
+                    break
+                if depth and os.path.samefile(proc / 'exe', '/usr/libexec/lab-mps-suid'):
+                    data['_launch'] = next(iter(ids))
+                    break
+                pid = int((proc / 'stat').read_text().rsplit(')', 1)[1].split()[1])
+    except (ValueError, OSError, IndexError):
+        pass
+    return json.dumps(data, separators=(',', ':'))
+
+
+def main():
+    import lab_drain
+
+    if len(sys.argv) >= 2 and sys.argv[1] == "--from-internal":
+        # This route is reserved for the authenticated internal web receiver.
+        if os.geteuid() != 0 or "LAB_BROKER_CALLER_UID" in os.environ:
+            sys.exit("internal broker receiver required")
+        envelope = sys.stdin.read()
+        env_req = json.loads(envelope)
+        if env_req.get("encrypted") is True:
+            env_req["stdin"] = route.unpack(
+                KEY_PATH.read_bytes().strip(), b"lab/input/v2", env_req["stdin"]
+            )
+        try:
+            rc = execute_on_controller(
+                str(env_req["origin_node"]),
+                str(env_req["caller_user"]),
+                int(env_req["caller_uid"]),
+                list(env_req.get("argv", [])),
+                str(env_req.get("stdin", "")),
+            )
+        except lab_drain.NotController:
+            key = KEY_PATH.read_bytes().strip()
+            sys.stderr.write(lab_drain.retry_receipt(key, envelope.encode("utf-8")))
+            sys.exit(lab_drain.RETRY_RC)
+        sys.exit(rc)
+
+    caller_uid = int(os.environ.get("LAB_BROKER_CALLER_UID", "-1"))
+    if not (1000 <= caller_uid < 60000):
+        sys.stderr.write("lab-submit-broker: invalid caller UID\n")
+        sys.exit(1)
+    caller_user = pwd.getpwuid(caller_uid).pw_name
+    origin_node = local_node_name()
+    argv = sys.argv[1:]
+    stdin_text = "" if (len(argv) == 2 and argv[0] == "--cancel") else sys.stdin.read()
+    if argv == ['--storage-acl']:
+        try:
+            stdin_text = stamp_acl(stdin_text)
+        except (ValueError, TypeError, AttributeError):
+            sys.exit('Invalid storage request')
+
+    request = (origin_node, caller_user, caller_uid, argv, stdin_text)
+    sys.exit(
+        lab_drain.dispatch(
+            CONTROLLER_ENDPOINTS, _tcp_alive, forward_to_url, request, local=execute_on_controller
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,178 @@
+#!/usr/bin/python3 -IB
+"""Explicit reboot maintenance. No action in this tool reboots a machine or cancels a job."""
+import argparse
+import json
+import os
+from pathlib import Path
+import sys
+
+sys.path.insert(0, '/opt/lab-slurm/bin')
+import lab_drain as drain
+import lab_handoff as flow
+from lab_controller_runtime import (
+    Runtime,
+    cmd,
+    exclusive,
+    need,
+    RUN,
+    CHANNEL,
+    EXCEPTION,
+    MAX_BODY,
+)
+
+
+def require_root():
+    need(os.geteuid() == os.getuid() == 0, 'run as root')
+    os.umask(0o077)
+    RUN.mkdir(mode=0o700, exist_ok=True)
+    need(
+        not RUN.is_symlink() and RUN.stat().st_uid == 0 and RUN.stat().st_mode & 0o777 == 0o700,
+        'unsafe lock directory',
+    )
+
+
+def receive(rt):
+    need(
+        rt.local == flow.BACKUP
+        and os.environ.get('SSH_ORIGINAL_COMMAND') == CHANNEL
+        and os.environ.get('SSH_CONNECTION', '').split(' ')[0] == '@@HEAD_IP@@',
+        'invalid peer',
+    )
+    raw = sys.stdin.buffer.read(MAX_BODY + 1)
+    need(0 < len(raw) <= MAX_BODY, 'invalid request')
+    req = json.loads(raw)
+    need(
+        req.get('action')
+        in (
+            'probe',
+            'state',
+            'prepare',
+            'abandon',
+            'install',
+            'promote',
+            'check_return',
+            'export',
+            'confirm',
+            'finish',
+        ),
+        'unknown RPC',
+    )
+    with exclusive(RUN / 'operation.lock', 3), exclusive(Path('/run/lab-account-registry.lock'), 3):
+        result = flow.receive(rt, req['action'], req['tx'], req)
+    print(json.dumps(result, separators=(',', ':')), flush=True)
+
+
+def inspect(rt, name):
+    import lab_drain_status
+
+    flags, reason = rt.nodes()[name]
+    gate = flow.read(flow.PLAN) or flow.read(flow.RECEIVING) or flow.read(flow.DELEGATED)
+    return dict(
+        node=name,
+        slurm=sorted(flags),
+        reason=reason,
+        submission_blocked=drain.is_reboot(flags, reason),
+        controller_phase=gate.get('phase', gate.get('stage', 'normal')),
+        storage=lab_drain_status.summary(name),
+    )
+
+
+def coordinator(rt, restore=False):
+    need(rt.local == flow.PRIMARY, 'coordinator must run on @@HEAD@@')
+    if flow.WINDOW.exists():
+        return 'uid-maintenance'
+    if not flow.PLAN.exists():
+        nodes = rt.nodes()
+        if EXCEPTION.exists():
+            record = flow.read(EXCEPTION)
+            if (
+                record['boot'] == rt.boot()
+                and nodes[flow.PRIMARY][1] == record['reason']
+                and flow.trigger(nodes)
+            ):
+                return 'returned-waiting-for-undrain'
+            flow.unlink(EXCEPTION)
+        if not flow.trigger(nodes):
+            return 'idle'
+    # When PRO is serving and no reboot has occurred, an operator can cancel a
+    # planned drain explicitly. A missing signal or network error alone is not authorization.
+    if flow.PLAN.exists():
+        record = flow.read(flow.PLAN)
+        if restore and record['phase'] == 'delegated':
+            record['requested_return'] = True
+            flow.persist(flow.PLAN, record)
+        restore = restore or record.get('requested_return') is True
+    return flow.step(rt, restore=restore)
+
+
+def main():
+    require_root()
+    rt = Runtime()
+    if sys.argv[1:] == ['peer']:
+        receive(rt)
+        return
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['check', 'status', 'start', 'cancel', 'tick', 'restore'])
+    parser.add_argument('node', nargs='?', choices=sorted(drain.NODES))
+    args = parser.parse_args()
+    if args.action in ('start', 'cancel', 'status') and not args.node:
+        parser.error('a node name is required')
+    if args.action == 'status':
+        print(json.dumps(inspect(rt, args.node), ensure_ascii=False, indent=2))
+        return
+    if args.action == 'check':
+        need(rt.local == flow.PRIMARY, 'run check on @@HEAD@@')
+        rt.preflight()
+        print('PASS primary, standby, SSH, guards, telemetry, accounting, bindings, HA')
+        return
+    with exclusive(RUN / 'operation.lock', 5), exclusive(Path('/run/lab-account-registry.lock'), 5):
+        if args.action in ('tick', 'restore'):
+            phase = coordinator(rt, restore=args.action == 'restore')
+            if phase not in ('idle', 'delegated'):
+                print(phase)
+            return
+        need(not flow.WINDOW.exists(), 'UID maintenance in progress')
+        if args.node == flow.PRIMARY:
+            need(
+                rt.local == flow.PRIMARY,
+                'manage a @@HEAD@@ reboot drain from @@HEAD@@',
+            )
+        flags, reason = rt.nodes()[args.node]
+        if args.action == 'start':
+            need(
+                flow.available(rt.nodes(), args.node),
+                'not accepting drain or already under other maintenance',
+            )
+            if args.node == flow.PRIMARY:
+                need(rt.local == flow.PRIMARY, 'use @@HEAD@@ to initiate a planned handoff')
+                rt.preflight()
+            elif args.node == flow.BACKUP:
+                need(
+                    not flow.DELEGATED.exists()
+                    and not flow.RECEIVING.exists()
+                    and not flow.PLAN.exists(),
+                    'PRO required during handoff',
+                )
+            cmd(drain.SCONTROL, 'update', 'NodeName=' + args.node, 'State=DRAIN', 'Reason=lab_reboot')
+            need(drain.is_reboot(*rt.nodes()[args.node]), 'drain was not confirmed')
+        else:
+            need(
+                reason == 'lab_reboot'
+                and 'DRAIN' in flags
+                and not flags & {'REBOOT_REQUESTED', 'REBOOT_ISSUED'},
+                'cannot clear a native reboot request or unrelated maintenance',
+            )
+            cmd(drain.SCONTROL, 'update', 'NodeName=' + args.node, 'State=UNDRAIN')
+        print(json.dumps(inspect(rt, args.node), ensure_ascii=False, indent=2))
+        if args.node == flow.PRIMARY and rt.local == flow.PRIMARY:
+            print(coordinator(rt, restore=args.action == 'cancel'))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as exc:
+        # Do not log SSH bodies, command arguments or the replicated state.
+        message = str(exc) if type(exc) is RuntimeError else type(exc).__name__
+        print('lab-reboot-drain:', message[:200], file=sys.stderr)
+        raise SystemExit(1)

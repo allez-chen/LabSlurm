@@ -1,0 +1,2297 @@
+[
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/NetworkManager/dispatcher.d/90-lab-peer-direct",
+    "source": "config/files/NetworkManager/dispatcher.d/90-lab-peer-direct",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/profile.d/lab-peer-direct.sh",
+    "source": "config/files/profile.d/lab-peer-direct.sh.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/profile.d/lab-slurm.sh",
+    "source": "config/files/profile.d/lab-slurm.sh",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "edge"
+    ],
+    "path": "/etc/slurm/cgroup.conf",
+    "source": "config/files/slurm/cgroup.conf",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/etc/slurm/cgroup.conf",
+    "source": "variants/worker/config/files/slurm/cgroup.conf",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/slurm/cuda_hook_mode",
+    "source": "config/files/slurm/cuda_hook_mode",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/slurm/gres.conf",
+    "source": "config/files/slurm/gres.conf.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/slurm/lab-dispatch.mode",
+    "source": "config/files/slurm/lab-dispatch.mode",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/slurm/prolog.sh",
+    "source": "config/files/slurm/prolog.sh.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/slurm/slurm.conf",
+    "source": "config/files/slurm/slurm.conf.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/lab-4gb-shard-upgrade.service",
+    "source": "systemd/lab-4gb-shard-upgrade.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/lab-4gb-shard-upgrade.timer",
+    "source": "systemd/lab-4gb-shard-upgrade.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-auto-learn.service",
+    "source": "systemd/lab-auto-learn.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-auto-learn.timer",
+    "source": "systemd/lab-auto-learn.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-cpu-auto.service",
+    "source": "systemd/lab-cpu-auto.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-dispatch-feed.service",
+    "source": "systemd/lab-dispatch-feed.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-dispatch-feed.timer",
+    "source": "systemd/lab-dispatch-feed.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-dram.service",
+    "source": "systemd/lab-dram.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-elastic.service",
+    "source": "systemd/lab-elastic.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-email-mirror.service",
+    "source": "systemd/lab-email-mirror.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-email-mirror.timer",
+    "source": "systemd/lab-email-mirror.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-failure-credit.service",
+    "source": "systemd/lab-failure-credit.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-failure-credit.timer",
+    "source": "systemd/lab-failure-credit.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-failure-labels.service",
+    "source": "systemd/lab-failure-labels.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/etc/systemd/system/lab-failure-labels.service.d/ada.conf",
+    "source": "systemd/lab-failure-labels.service.d/ada.conf.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-failure-labels.socket",
+    "source": "systemd/lab-failure-labels.socket",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-gpu-activity.service",
+    "source": "systemd/lab-gpu-activity.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/etc/systemd/system/lab-gpu-activity.service",
+    "source": "variants/worker/systemd/lab-gpu-activity.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-gpu-probe.service",
+    "source": "systemd/lab-gpu-probe.service.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-gpu-probe.timer",
+    "source": "systemd/lab-gpu-probe.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-ha-sync.service",
+    "source": "systemd/lab-ha-sync.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-ha-sync.timer",
+    "source": "systemd/lab-ha-sync.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-idle.service",
+    "source": "systemd/lab-idle.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-idle.timer",
+    "source": "systemd/lab-idle.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-job-audit-flags.service",
+    "source": "systemd/lab-job-audit-flags.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-job-audit-flags.timer",
+    "source": "systemd/lab-job-audit-flags.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-job-audit.service",
+    "source": "systemd/lab-job-audit.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-job-audit.timer",
+    "source": "systemd/lab-job-audit.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-job-mail-check.service",
+    "source": "systemd/lab-job-mail-check.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-job-mail.service",
+    "source": "systemd/lab-job-mail.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-job-mail.timer",
+    "source": "systemd/lab-job-mail.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/lab-lan-ntp.service",
+    "source": "systemd/lab-lan-ntp.service.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-legacy-gpu-guard.service",
+    "source": "systemd/lab-legacy-gpu-guard.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-legacy-gpu-guard.timer",
+    "source": "systemd/lab-legacy-gpu-guard.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-mdns-float.service",
+    "source": "systemd/lab-mdns-float.service.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-mdns-float.service.d/50-auto-restart.conf",
+    "source": "systemd/lab-mdns-float.service.d/50-auto-restart.conf",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-peer-direct.service",
+    "source": "systemd/lab-peer-direct.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-peer-direct.timer",
+    "source": "systemd/lab-peer-direct.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/lab-pool-balancer.service",
+    "source": "systemd/lab-pool-balancer.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/lab-pool-balancer.service.d/40-transfer.conf",
+    "source": "systemd/lab-pool-balancer.service.d/40-transfer.conf",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/lab-pool-balancer.timer",
+    "source": "systemd/lab-pool-balancer.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/lab-pool-pressure.service",
+    "source": "systemd/lab-pool-pressure.service.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/lab-pool-pressure.timer",
+    "source": "systemd/lab-pool-pressure.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/lab-reboot-handoff.service",
+    "source": "systemd/lab-reboot-handoff.service.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/lab-reboot-handoff.timer",
+    "source": "systemd/lab-reboot-handoff.timer.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-share-guard.service",
+    "source": "systemd/lab-share-guard.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-share-guard.timer",
+    "source": "systemd/lab-share-guard.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-shared-mps-daemons.service",
+    "source": "systemd/lab-shared-mps-daemons.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-shared-mps-watchdog.service",
+    "source": "systemd/lab-shared-mps-watchdog.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-shared-mps-watchdog.timer",
+    "source": "systemd/lab-shared-mps-watchdog.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-slurm-forward.service",
+    "link": "/dev/null"
+  },
+  {
+    "nodes": [
+      "head",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-slurm-forward.timer",
+    "link": "/dev/null"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/lab-slurm-web.service",
+    "source": "systemd/lab-slurm-web.service.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-slurm-web.service",
+    "source": "variants/standby/systemd/lab-slurm-web.service.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-slurm-web.service.d/50-auto-restart.conf",
+    "source": "systemd/lab-mdns-float.service.d/50-auto-restart.conf",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker"
+    ],
+    "path": "/etc/systemd/system/lab-storage-acl.service",
+    "source": "systemd/lab-storage-acl.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-storage-guard.service",
+    "source": "systemd/lab-storage-guard.service.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-storage-guard.timer",
+    "source": "systemd/lab-storage-guard.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/slurmctld.service",
+    "source": "systemd/slurmctld.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/slurmctld.service.d/30-lan-network.conf",
+    "source": "systemd/slurmctld.service.d/30-lan-network.conf.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/slurmctld.service.d/40-ha-preflight.conf",
+    "source": "systemd/slurmctld.service.d/40-ha-preflight.conf",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/slurmctld.service.d/50-auto-restart.conf",
+    "source": "systemd/lab-mdns-float.service.d/50-auto-restart.conf",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/slurmctld.service.d/80-lab-planned.conf",
+    "source": "systemd/slurmctld.service.d/80-lab-planned.conf",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/slurmd.service",
+    "source": "systemd/slurmd.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/slurmd.service.d/30-lan-network.conf",
+    "source": "systemd/slurmctld.service.d/30-lan-network.conf.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/slurmd.service.d/50-auto-restart.conf",
+    "source": "systemd/lab-mdns-float.service.d/50-auto-restart.conf",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/slurmdbd.service",
+    "source": "systemd/slurmdbd.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/slurmdbd.service.d/30-lan-network.conf",
+    "source": "systemd/slurmctld.service.d/30-lan-network.conf.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/slurmdbd.service.d/50-auto-restart.conf",
+    "source": "systemd/lab-mdns-float.service.d/50-auto-restart.conf",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/home/AGENTS.md",
+    "source": "docs/AGENTS.md.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/lib/x86_64-linux-gnu/liblab_cuda_hook.so",
+    "build": "liblab_cuda_hook.so",
+    "mode": "0o4755"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/lib/x86_64-linux-gnu/liblab_cuda_hook.so",
+    "build": "liblab_cuda_hook.so",
+    "mode": "0o4755"
+  },
+  {
+    "nodes": [
+      "edge"
+    ],
+    "path": "/lib/x86_64-linux-gnu/liblab_cuda_hook.so",
+    "build": "liblab_cuda_hook.so",
+    "mode": "0o4755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/25.11.9/lib/slurm/select_cons_tres.so",
+    "build": "select_cons_tres.so",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/opt/lab-slurm/25.11.9/lib/slurm/select_cons_tres.so",
+    "build": "select_cons_tres.so",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/25.11.9/lib/slurm/select_cons_tres.so",
+    "build": "select_cons_tres.so",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/apply-4gb-shards.py",
+    "source": "src/commands/apply-4gb-shards.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/install-ai-rule.sh",
+    "source": "src/commands/install-ai-rule.sh.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-auto-learn.py",
+    "source": "src/policy/lab-auto-learn.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-billing-report.py",
+    "source": "src/policy/lab-billing-report.py",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-cancel",
+    "source": "src/commands/lab-cancel.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-ctl-probe",
+    "build": "lab-ctl-probe",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-dispatch-feed.py",
+    "source": "src/policy/lab-dispatch-feed.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-env-check",
+    "source": "src/commands/lab-env-check",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-failure-credit.py",
+    "source": "src/policy/lab-failure-credit.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-gpu-probe.py",
+    "source": "src/telemetry/lab-gpu-probe.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-gpu-probe.py",
+    "source": "variants/edge/src/telemetry/lab-gpu-probe.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-job-audit",
+    "source": "src/policy/lab-job-audit",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-mps-daemons.sh",
+    "source": "src/commands/lab-mps-daemons.sh",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-mps-run",
+    "source": "src/commands/lab-mps-run",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-placement",
+    "source": "src/policy/lab-placement",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-pool-balancer.py",
+    "source": "src/commands/lab-pool-balancer.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-pool-balancer.py",
+    "source": "variants/standby/src/commands/lab-pool-balancer.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-pool-exec",
+    "source": "src/commands/lab-pool-exec.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-pool-mkdir",
+    "source": "src/commands/lab-pool-mkdir",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-shared-mps",
+    "source": "src/commands/lab-shared-mps.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-shared-mps-inner",
+    "source": "src/commands/lab-shared-mps-inner.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-submit",
+    "source": "src/commands/lab-submit.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_account_links.py",
+    "source": "src/policy/lab_account_links.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_accounts.py",
+    "source": "src/policy/lab_accounts.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_auto.py",
+    "source": "src/policy/lab_auto.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_billing.py",
+    "source": "src/policy/lab_billing.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_billing_identity.py",
+    "source": "src/policy/lab_billing_identity.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_billing_identity.py",
+    "source": "variants/worker-edge/src/policy/lab_billing_identity.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_controller_health.py",
+    "source": "src/ha/lab_controller_health.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_controller_runtime.py",
+    "source": "src/ha/lab_controller_runtime.py.in",
+    "mode": "0o600"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_cpu.py",
+    "source": "src/policy/lab_cpu.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_cpu_agent.py",
+    "source": "src/telemetry/lab_cpu_agent.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_dashboard.py",
+    "source": "src/dashboard/lab_dashboard.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_direct_warning.py",
+    "source": "src/policy/lab_direct_warning.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_disk_scans.py",
+    "source": "src/telemetry/lab_disk_scans.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_drain.py",
+    "source": "src/ha/lab_drain.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_drain_status.py",
+    "source": "src/ha/lab_drain_status.py",
+    "mode": "0o600"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_dram.py",
+    "source": "src/telemetry/lab_dram.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_elastic.py",
+    "source": "src/telemetry/lab_elastic.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_email.py",
+    "source": "src/mail/lab_email.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_failure.py",
+    "source": "src/policy/lab_failure.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_failure_feed.py",
+    "source": "src/policy/lab_failure_feed.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_failure_history.py",
+    "source": "src/policy/lab_failure_history.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_gpu_activity.py",
+    "source": "src/telemetry/lab_gpu_activity.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_gpu_activity.py",
+    "source": "variants/worker/src/telemetry/lab_gpu_activity.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_gpu_admit.py",
+    "source": "src/policy/lab_gpu_admit.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_ha_role.py",
+    "source": "src/ha/lab_ha_role.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_handoff.py",
+    "source": "src/ha/lab_handoff.py.in",
+    "mode": "0o600"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_handoff_accounts.py",
+    "source": "src/ha/lab_handoff_accounts.py",
+    "mode": "0o600"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_handoff_state.py",
+    "source": "src/ha/lab_handoff_state.py",
+    "mode": "0o600"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_identity.py",
+    "source": "src/policy/lab_identity.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_idle.py",
+    "source": "src/policy/lab_idle.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_job_events.py",
+    "source": "src/policy/lab_job_events.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_job_events.py",
+    "source": "variants/worker-edge/src/policy/lab_job_events.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_launch_trace.py",
+    "source": "src/telemetry/lab_launch_trace.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_notice_disk.py",
+    "source": "src/dashboard/lab_notice_disk.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_notice_jobs.py",
+    "source": "src/dashboard/lab_notice_jobs.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_notice_settings.py",
+    "source": "src/dashboard/lab_notice_settings.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_notice_state.py",
+    "source": "src/dashboard/lab_notice_state.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_notice_ui.py",
+    "source": "src/dashboard/lab_notice_ui.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_notices.py",
+    "source": "src/dashboard/lab_notices.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_observations.py",
+    "source": "src/policy/lab_observations.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_peer_direct.py",
+    "source": "src/ha/lab_peer_direct.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_pending.py",
+    "source": "src/policy/lab_pending.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_plan.py",
+    "source": "src/policy/lab_plan.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_profile.py",
+    "source": "src/policy/lab_profile.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_profile.py",
+    "source": "variants/worker-edge/src/policy/lab_profile.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_queue_view.py",
+    "source": "src/dashboard/lab_queue_view.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_queue_wait.py",
+    "source": "src/dashboard/lab_queue_wait.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_ram.py",
+    "source": "src/policy/lab_ram.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_ram.py",
+    "source": "variants/worker-edge/src/policy/lab_ram.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_recovery.py",
+    "source": "src/policy/lab_recovery.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_retry_view.py",
+    "source": "src/dashboard/lab_retry_view.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_slurm_gres.py",
+    "source": "src/policy/lab_slurm_gres.py",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_storage_view.py",
+    "source": "src/policy/lab_storage_view.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_storage_view.py",
+    "source": "variants/worker-edge/src/policy/lab_storage_view.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_web_assets.py",
+    "source": "src/dashboard/lab_web_assets.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/mirror.py",
+    "source": "src/mail/mirror.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/sender.py",
+    "source": "src/mail/sender.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/subscriptions.py",
+    "source": "src/mail/subscriptions.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md",
+    "source": "docs/AGENT_SLURM_GUIDE.md.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/docs/README_SLURM.md",
+    "source": "docs/README_SLURM.md.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/lab-ha-sync.py",
+    "source": "src/ha/lab-ha-sync.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/opt/lab-slurm/lab-lan-ntp.py",
+    "source": "src/ha/lab-lan-ntp.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/lab-legacy-gpu-guard.py",
+    "source": "src/policy/lab-legacy-gpu-guard.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/lab-mdns-float.py",
+    "source": "src/ha/lab-mdns-float.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/sbin/lab-reboot-drain",
+    "source": "src/ha/lab-reboot-drain.in",
+    "mode": "0o700"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/web/server.py",
+    "source": "src/dashboard/server.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/wrappers/lab-cancel",
+    "source": "src/wrappers/lab-cancel",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/wrappers/nvidia-smi",
+    "source": "src/wrappers/nvidia-smi.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/wrappers/salloc",
+    "source": "src/wrappers/salloc.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/wrappers/sbatch",
+    "source": "src/wrappers/sbatch.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/wrappers/scancel",
+    "source": "src/wrappers/scancel",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/wrappers/scontrol",
+    "source": "src/wrappers/scontrol",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/wrappers/squeue",
+    "source": "src/wrappers/squeue.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/wrappers/srun",
+    "source": "src/wrappers/salloc.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/shared/tools/lab-cancel",
+    "link": "/opt/lab-slurm/bin/lab-cancel"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/shared/tools/lab-gpu-probe.py",
+    "link": "/opt/lab-slurm/bin/lab-gpu-probe.py"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/shared/tools/lab-mps-daemons.sh",
+    "link": "/opt/lab-slurm/bin/lab-mps-daemons.sh"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/shared/tools/lab-mps-run",
+    "link": "/opt/lab-slurm/bin/lab-mps-run"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/shared/tools/lab-pool-mkdir",
+    "link": "/opt/lab-slurm/bin/lab-pool-mkdir"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/shared/tools/lab-shared-mps",
+    "link": "/opt/lab-slurm/bin/lab-shared-mps"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/shared/tools/lab-shared-mps-inner",
+    "link": "/opt/lab-slurm/bin/lab-shared-mps-inner"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/shared/tools/lab-submit",
+    "link": "/opt/lab-slurm/bin/lab-submit"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/shared/tools/lab_slurm_gres.py",
+    "link": "/opt/lab-slurm/bin/lab_slurm_gres.py"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/usr/libexec/lab-broker-submit.py",
+    "source": "src/dispatch/lab-broker-submit.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab-broker-submit.py",
+    "source": "variants/worker-edge/src/dispatch/lab-broker-submit.py.in",
+    "mode": "0o700"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/usr/libexec/lab-disk-walk",
+    "build": "lab-disk-walk",
+    "mode": "0o750"
+  },
+  {
+    "nodes": [
+      "standby"
+    ],
+    "path": "/usr/libexec/lab-disk-walk",
+    "build": "lab-disk-walk",
+    "mode": "0o750"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/usr/libexec/lab-disk-walk",
+    "build": "lab-disk-walk",
+    "mode": "0o750"
+  },
+  {
+    "nodes": [
+      "edge"
+    ],
+    "path": "/usr/libexec/lab-disk-walk",
+    "build": "lab-disk-walk",
+    "mode": "0o750"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab-dispatch-exec.py",
+    "source": "src/dispatch/lab-dispatch-exec.py",
+    "mode": "0o700"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/usr/libexec/lab-dispatch-suid",
+    "build": "lab-dispatch-suid",
+    "mode": "0o4755"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/usr/libexec/lab-dispatch-suid",
+    "build": "lab-dispatch-suid",
+    "mode": "0o4755"
+  },
+  {
+    "nodes": [
+      "edge"
+    ],
+    "path": "/usr/libexec/lab-dispatch-suid",
+    "build": "lab-dispatch-suid",
+    "mode": "0o4755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab-mps-git.py",
+    "source": "src/dispatch/lab-mps-git.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab-mps-local.py",
+    "source": "src/dispatch/lab-mps-local.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab-mps-python.py",
+    "source": "src/dispatch/lab-mps-python.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/usr/libexec/lab-mps-suid",
+    "build": "lab-mps-suid",
+    "mode": "0o4755"
+  },
+  {
+    "nodes": [
+      "standby"
+    ],
+    "path": "/usr/libexec/lab-mps-suid",
+    "build": "lab-mps-suid",
+    "mode": "0o4755"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/usr/libexec/lab-mps-suid",
+    "build": "lab-mps-suid",
+    "mode": "0o4755"
+  },
+  {
+    "nodes": [
+      "edge"
+    ],
+    "path": "/usr/libexec/lab-mps-suid",
+    "build": "lab-mps-suid",
+    "mode": "0o4755"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/usr/libexec/lab-pool-rsh",
+    "source": "src/dispatch/lab-pool-rsh.in",
+    "mode": "0o700"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab-storage-client.py",
+    "source": "src/dispatch/lab-storage-client.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/usr/libexec/lab-submit-broker",
+    "build": "lab-submit-broker",
+    "mode": "0o4755"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/usr/libexec/lab-submit-broker",
+    "build": "lab-submit-broker",
+    "mode": "0o4755"
+  },
+  {
+    "nodes": [
+      "edge"
+    ],
+    "path": "/usr/libexec/lab-submit-broker",
+    "build": "lab-submit-broker",
+    "mode": "0o4755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab_candidate.py",
+    "source": "src/dispatch/lab_candidate.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab_input_check.py",
+    "source": "src/dispatch/lab_input_check.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab_launch_trace.py",
+    "source": "src/telemetry/lab_launch_trace.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab_output.py",
+    "source": "src/dispatch/lab_output.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab_output_check.py",
+    "source": "src/dispatch/lab_output_check.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker"
+    ],
+    "path": "/usr/libexec/lab_pool_worker.py",
+    "source": "src/dispatch/lab_pool_worker.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab_route.py",
+    "source": "src/dispatch/lab_route.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker"
+    ],
+    "path": "/usr/libexec/lab_storage_acl.py",
+    "source": "src/dispatch/lab_storage_acl.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/local/bin/lab-cancel",
+    "link": "/opt/lab-slurm/bin/lab-cancel"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/usr/local/bin/lab-gpu-handoff",
+    "source": "src/ha/lab-gpu-handoff.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/local/bin/lab-mps-run",
+    "link": "/shared/tools/lab-mps-run"
+  },
+  {
+    "nodes": [
+      "head",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/local/bin/lab-pool-mkdir",
+    "link": "/opt/lab-slurm/bin/lab-pool-mkdir"
+  },
+  {
+    "nodes": [
+      "head",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/local/bin/lab-shared-mps",
+    "link": "/shared/tools/lab-shared-mps"
+  },
+  {
+    "nodes": [
+      "head",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/local/bin/lab-submit",
+    "link": "/opt/lab-slurm/bin/lab-submit"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/local/lib/lab-job-audit/audit.py",
+    "source": "src/guards/lab-job-audit/audit.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/local/lib/lab-job-audit/client.py",
+    "source": "src/guards/lab-job-audit/client.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/usr/local/lib/lab-job-audit/flags.py",
+    "source": "src/guards/lab-job-audit/flags.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker"
+    ],
+    "path": "/usr/local/lib/lab-storage-guard/guard.py",
+    "source": "src/guards/lab-storage-guard/guard.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "edge"
+    ],
+    "path": "/usr/local/lib/lab-storage-guard/guard.py",
+    "source": "variants/edge/src/guards/lab-storage-guard/guard.py.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/usr/local/libexec/lab-gpu-activity/lab_gpu_activity.py",
+    "source": "src/telemetry/lab_gpu_activity.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/local/libexec/lab-share-guard/audit.py",
+    "source": "src/guards/lab-share-guard/audit.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/local/libexec/lab-share-guard/gate.py",
+    "source": "src/guards/lab-share-guard/gate.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_web_policy.py",
+    "source": "src/dashboard/lab_web_policy.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_enrollment.py",
+    "source": "src/policy/lab_enrollment.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/usr/libexec/lab-node-userctl",
+    "source": "src/dispatch/lab-node-userctl.in",
+    "mode": "0o755"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "source": "src/dashboard/lab_metrics.py.in",
+    "path": "/opt/lab-slurm/bin/lab_metrics.py",
+    "mode": "0o644"
+  }
+]

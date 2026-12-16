@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Create a /shared/users/<user>/... directory routed to the local node's HDD pool (or roomiest healthy pool).
+set -euo pipefail
+if [[ $# -lt 1 ]]; then
+  echo "Usage: lab-pool-mkdir /shared/users/<user>/projects/<proj>/<run_dir> [...]" >&2
+  exit 2
+fi
+ARGS=()
+for d in "$@"; do
+  ARGS+=(--out-dir "$d")
+done
+exec /opt/lab-slurm/bin/lab-pool-exec --mkdir-only "${ARGS[@]}"

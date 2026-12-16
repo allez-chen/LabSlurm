@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Bi-directional Slurm ctld StateSaveLocation HA replicator & safe failback helper.
+- On @@HEAD@@ (normal 15s timer): pushes consistent /var/lib/slurm/ctld snapshot (with SHA-256)
+  + /etc/slurm/user_bindings.json to backup @@STANDBY@@ (@@STANDBY_IP@@:8766).
+- Backup ownership is recorded by SlurmctldPrimaryOnProg, never inferred from ping.
+- On @@HEAD@@ (--pre-primary-start ExecStartPre): pulls latest flushed ctld state from @@STANDBY@@
+  if @@STANDBY@@ had taken control while @@HEAD@@ was down, preventing any job loss on failback.
+"""
+import base64, hashlib, hmac, json, os, socket, subprocess, sys, tempfile, time, urllib.request
+from pathlib import Path
+
+sys.path.insert(0, '/opt/lab-slurm/bin')
+import lab_ha_role as role
+import lab_controller_health as health
+import lab_notice_state
+import lab_queue_view as views
+
+SLURM_BIN = "/opt/lab-slurm/25.11.9/bin"
+KEY_PATH = Path("/etc/slurm/dispatch_hmac.key")
+BINDINGS_PATH = Path("/etc/slurm/user_bindings.json")
+WEB_SESSIONS_PATH = Path("/var/lib/slurm/web_sessions.json")
+CTLD_DIR = Path("/var/lib/slurm/ctld")
+LAST_SYNC_PATH = Path("/run/lab-ha-last-sync.json")
+BACKUP_URL_BASE = "http://@@STANDBY_IP@@:8766"
+
+
+def _write_last_sync(obj):
+    try:
+        fd, tmp = tempfile.mkstemp(dir=str(LAST_SYNC_PATH.parent), prefix=".ha_sync.")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, LAST_SYNC_PATH)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    except Exception:
+        pass
+
+
+def _post_hmac(url, obj, timeout=8):
+    key = KEY_PATH.read_text(encoding="utf-8").strip().encode("utf-8")
+    raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ts = str(int(time.time()))
+    sig = hmac.new(key, (ts + "\n").encode("utf-8") + raw, hashlib.sha256).hexdigest()
+    req = urllib.request.Request(
+        url,
+        data=raw,
+        method="POST",
+        headers={"Content-Type": "application/json", "X-Lab-Ts": ts, "X-Lab-Sig": sig},
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def _pack_ctld_b64():
+    return role.pack(CTLD_DIR)
+
+
+WINDOW = Path("/etc/slurm/uid-window.json")
+
+
+def handoff_bindings(pulled):
+    """Window transactions own the local binding file, including its undo log."""
+    ub = pulled.get("user_bindings")
+    if WINDOW.exists():
+        local = json.loads(BINDINGS_PATH.read_bytes())
+        if not isinstance(ub, dict) or not local.get("users") or ub.get("users") != local["users"]:
+            raise RuntimeError("account snapshots diverged during maintenance")
+        return None
+    if Path("/etc/slurm/lab-shard-v02.since").exists():
+        import lab_identity
+
+        if not isinstance(ub, dict) or not lab_identity.index(ub.get("users")):
+            raise RuntimeError("unverified V0.2 bindings")
+    return ub
+
+
+def pre_primary_start():
+    # Called on @@HEAD@@ via slurmctld ExecStartPre before primary starts
+    try:
+        st = _post_hmac(f"{BACKUP_URL_BASE}/api/internal/ha_status", {}, timeout=5)
+    except Exception as e:
+        if health.probe(1).state != 'unreachable':
+            sys.stderr.write(
+                f"[lab-ha-sync] FATAL: backup slurmctld is reachable or indeterminate but ha_status HTTP check failed ({e}); "
+                "refusing unsafe primary start!\n"
+            )
+            sys.exit(1)
+        sys.stderr.write(
+            f"[lab-ha-sync] pre_primary_start: backup offline ({e}); proceeding with local state\n"
+        )
+        return
+    if not role.need_pull(st):
+        print("[lab-ha] standby only, keeping local controller state", flush=True)
+        return
+    try:
+        pulled = _post_hmac(
+            f"{BACKUP_URL_BASE}/api/internal/ha_relinquish_and_pull",
+            {"promotion": st["promotion"]},
+            timeout=25,
+        )
+        if (
+            not pulled.get("ok")
+            or not pulled.get("had_control")
+            or pulled.get("promotion") != st["promotion"]
+        ):
+            raise RuntimeError("unconfirmed handover")
+        ub = handoff_bindings(pulled)
+        raw = base64.b64decode(pulled["ctld_tar_gz"], validate=True)
+        stamp = role.install(raw, pulled["ctld_sha256"])
+        role.write(role.ACK, st["promotion"])
+        print("[lab-ha] verified failback", stamp, flush=True)
+        if isinstance(ub, dict) and "users" in ub:
+            fd, tmp = tempfile.mkstemp(dir=str(BINDINGS_PATH.parent), prefix=".ub.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(ub, f, ensure_ascii=False, indent=2)
+                os.chmod(tmp, 0o644)
+                os.replace(tmp, BINDINGS_PATH)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        lab_notice_state.sync(pulled.get("notice_state"))
+        views.sync(pulled.get("queue_views"))
+        ws = pulled.get("web_sessions")
+        if isinstance(ws, dict):
+            fd, tmp = tempfile.mkstemp(dir=str(WEB_SESSIONS_PATH.parent), prefix=".ws.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump(ws, f, ensure_ascii=False)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, WEB_SESSIONS_PATH)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+        _write_last_sync(
+            {"ok": True, "mode": "failback_pull", "ts": time.time(), "sha256": pulled["ctld_sha256"]}
+        )
+    except Exception as e:
+        sys.stderr.write(
+            f"[lab-ha-sync] FATAL: backup held control, handover/pull failed ({e}); "
+            "blocking stale primary start (systemd will retry)!\n"
+        )
+        sys.exit(1)
+
+
+def main():
+    host = socket.gethostname().split(".")[0]
+    if len(sys.argv) >= 2 and sys.argv[1] == "--pre-primary-start":
+        if host == "@@HEAD@@":
+            pre_primary_start()
+        return
+
+    if WINDOW.exists() or any(
+        Path('/etc/slurm', item).exists()
+        for item in (
+            'lab-controller-plan.json',
+            'lab-controller-away.json',
+            'lab-controller-receiving.json',
+            'lab-controller-delegated.json',
+        )
+    ):
+        return
+    ctld_active = (
+        subprocess.run(["systemctl", "is-active", "--quiet", "slurmctld"], check=False).returncode == 0
+    )
+    if not ctld_active:
+        return
+
+    if host == "@@HEAD@@":
+        if health.probe(0).state != 'active':
+            return
+        now_ts = time.time()
+        for retry in range(3):
+            generation = role.STATE.stat()
+            ctld_b64, sha256_hex, fcnt = _pack_ctld_b64()
+            after = role.STATE.stat()
+            if (after.st_ino, after.st_mtime_ns) == (generation.st_ino, generation.st_mtime_ns):
+                break
+        else:
+            raise RuntimeError("job_state changed during replication")
+        token = role.epoch(role.ACK)
+        payload = {
+            "ack_promotion": token,
+            "ctld_tar_gz": ctld_b64,
+            "ctld_sha256": sha256_hex,
+            "snapshot_ts": now_ts,
+            "file_count": fcnt,
+        }
+        if BINDINGS_PATH.exists():
+            try:
+                payload["user_bindings"] = json.loads(BINDINGS_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        payload["notice_state"] = lab_notice_state.safe_snapshot()
+        payload["queue_views"] = views.snapshot()
+        if WEB_SESSIONS_PATH.exists():
+            try:
+                payload["web_sessions"] = json.loads(WEB_SESSIONS_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                pass
+        uf_p = Path("/run/lab-normal-usage-factor")
+        if uf_p.exists():
+            payload["usage_factor"] = uf_p.read_text(encoding="utf-8").strip()
+        try:
+            resp = _post_hmac(f"{BACKUP_URL_BASE}/api/internal/ha_state_push", payload, timeout=8)
+            if not resp.get("ok"):
+                sys.stderr.write(f"[lab-ha-sync] backup rejected ha_state_push: {resp}\n")
+                sys.exit(1)
+            if token and resp.get("ack_promotion") == token and role.epoch(role.ACK) == token:
+                role.ACK.unlink(missing_ok=True)
+            _write_last_sync(
+                {
+                    "ok": True,
+                    "mode": "primary_push",
+                    "ts": now_ts,
+                    "sha256": sha256_hex,
+                    "file_count": fcnt,
+                }
+            )
+        except Exception as e:
+            sys.stderr.write(f"[lab-ha-sync] failed to push HA snapshot to {BACKUP_URL_BASE}: {e}\n")
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

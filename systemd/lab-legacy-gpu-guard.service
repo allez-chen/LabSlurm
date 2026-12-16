@@ -1,0 +1,7 @@
+[Unit]
+Description=Protect GPUs occupied by legacy non-Slurm compute processes
+After=slurmctld.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/lab-slurm/lab-legacy-gpu-guard.py

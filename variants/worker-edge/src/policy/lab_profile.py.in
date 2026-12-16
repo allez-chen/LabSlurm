@@ -1,0 +1,338 @@
+"""Account settings. Display labels never determine Linux access or job ownership."""
+
+import html, json, logging, re, subprocess, threading, os, tempfile
+from pathlib import Path
+import lab_billing_identity as ids
+
+LOCK = threading.Lock()
+FILES = {
+    'names': Path('/etc/slurm/display_names.json'),
+    'aliases': Path('/etc/slurm/billing_aliases.json'),
+}
+DEFAULTS = @@DISPLAY_DEFAULTS@@
+USER = re.compile(r'[a-z0-9][a-z0-9._-]{0,31}')
+LABEL = re.compile(r'[A-Za-z0-9_\u3400-\u9fff][A-Za-z0-9_.\-\u3400-\u9fff]{0,31}')
+
+
+class Problem(Exception):
+    pass
+
+
+def read(kind):
+    p = FILES[kind]
+    if kind == 'names' and not p.exists():
+        return {}
+    obj = json.loads(p.read_text())
+    return obj['billing_aliases'] if kind == 'aliases' else obj
+
+
+def update_node(req):
+    kind = req['kind']
+    path = FILES[kind]
+    old = read(kind)
+    data = req['new']
+    if old != req['old'] or not isinstance(data, dict):
+        return {'ok': False, 'error': 'configuration mismatch'}
+    if sum(old.get(k) != data.get(k) for k in set(old) | set(data)) > 1:
+        return {'ok': False, 'error': 'multiple changes'}
+    valid = LABEL if kind == 'names' else USER
+    if any(not USER.fullmatch(k) or not valid.fullmatch(v) for k, v in data.items()):
+        return {'ok': False, 'error': 'invalid value'}
+    if kind == 'aliases' and set(data) & set(data.values()):
+        return {'ok': False, 'error': 'conflicting accounts'}
+    if data == old:
+        return {'ok': True}
+    obj = {'billing_aliases': data} if kind == 'aliases' else data
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode='w') as f:
+        json.dump(obj, f, ensure_ascii=False, sort_keys=True)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(f.name, 0o644)
+    os.replace(f.name, path)
+    return {'ok': True}
+
+
+class Labels:
+    def __init__(self, bindings):
+        self.names = {**DEFAULTS, **read('names')}
+        self.alias = read('aliases')
+        self.local = {
+            (n, e['user']): p for p, m in bindings.items() for n, e in m.items() if e.get('user')
+        }
+        self.mapped = {p for p in bindings}
+
+    def name(self, p):
+        return self.names.get(p.lower(), p)
+
+    def __call__(self, p, node=''):
+        if p not in self.mapped:
+            p = self.local.get((node, p), p)
+        root = self.alias.get(p.lower())
+        return self.name(p) + (' → ' + self.name(root) if root else '')
+
+    def peer(self, value, node):
+        who, mark, job = value.partition(' #')
+        return self(who, node) + mark + job
+
+
+def settings(s, bindings, nodes, primary):
+    if not s.get('is_personal'):
+        return ''
+    labels = Labels(bindings)
+    user = s['primary_user']
+    key = user.lower()
+    token = html.escape(s['csrf'])
+    name = html.escape(labels.name(user))
+    if not primary:
+        return '<div class="set-row"><div><div class="set-title">显示用户名与关联其他账户</div><div class="set-desc">请在<a href="http://@@VIP@@/settings">集群主入口</a>管理。</div></div></div>'
+    form = f'<input type="hidden" name="csrf" value="{token}">'
+    result = f"""<div class="set-row"><div><label for="profile-name" class="set-title">显示用户名</label>
+    <div class="set-desc">用于集群总览和作业队列。登录名、文件路径与权限保持不变。</div></div>
+    <form method="post" action="/settings" class="profile-edit">{form}<input type="hidden" name="action" value="name">
+    <input id="profile-name" class="uinput" name="display" value="{name}" maxlength="32" required autocomplete="off">
+    <button class="btn btn-secondary" type="submit">保存</button></form></div>"""
+    desc = '仅当你本人同时使用两个独立账户时才需要关联。同一账户跨服务器使用，请选择“开通其他服务器”。'
+    root = labels.alias.get(key, key)
+    linked = [a for a, b in labels.alias.items() if b == root]
+    if linked:
+        pairs = '、'.join(html.escape(labels(a)) for a in linked)
+        return (
+            result
+            + f'<div class="set-row"><div><div class="set-title">关联其他账户<span class="chip ok">已关联</span></div><div class="set-desc">{desc}</div><div class="set-desc">合并计费与公平分，登录及文件权限各自独立。</div></div><strong class="mono">{pairs}</strong></div>'
+        )
+    opts = ''.join(f'<option value="{n}">{n}</option>' for n in nodes)
+    return (
+        result
+        + f"""<details class="profile-link"><summary class="set-row">
+    <span><span class="set-title">关联其他账户</span><span class="set-desc">{desc}</span></span>
+    <span class="btn btn-secondary"><span>关联账户</span><span>收起</span></span></summary>
+    <form method="post" action="/settings" class="profile-form">{form}<input type="hidden" name="action" value="link">
+    <div class="set-desc">另一账户 → <b>{name}</b>。两个账户的历史用量和公平分将合并，同卡时按一人计算。登录、文件和任务操作权限各自独立。更正关联请联系管理员。</div>
+    <div class="profile-fields">
+    <label>当前账户密码<input class="uinput" type="password" name="current" required autocomplete="off"></label>
+    <label>另一账户所在服务器<select class="uinput" name="node" required>{opts}</select></label>
+    <label>另一账户登录名<input class="uinput" name="other" required maxlength="32" autocomplete="off"></label>
+    <label>另一账户密码<input class="uinput" type="password" name="other_pw" required autocomplete="off"></label></div>
+    <div class="profile-action" style="justify-content:flex-end">
+    <button class="btn btn-primary" type="submit">验证并关联</button></div></form></details>"""
+    )
+
+
+def sync(api, kind, old, new, hosts):
+    def push(n, prev, data):
+        return api['call_node_userctl'](
+            n, dict(action='sync_profile', kind=kind, old=prev, new=data), timeout=9
+        ).get('ok')
+
+    if kind == 'names':
+        for n in hosts:
+            if not push(n, old, old):
+                raise Problem('节点配置尚未同步，请联系管理员。')
+    done = []
+    try:
+        for n in hosts:
+            done.append(n)
+            if not push(n, old, new):
+                raise RuntimeError(n)
+    except Exception:
+        for n in reversed(done):
+            try:
+                if not (push(n, new, old) or push(n, old, old)):
+                    raise RuntimeError(n)
+            except Exception:
+                logging.exception('Profile rollback failed %s', n)
+        raise
+
+
+def assoc(api, a, b):
+    raw = subprocess.check_output(
+        [
+            api['SLURM_BIN'] + '/sacctmgr',
+            '-nP',
+            'show',
+            'assoc',
+            'where',
+            'cluster=lab-gpu',
+            'account=u_' + a + ',u_' + b,
+            'format=account,parentname,user,share,defaultqos',
+        ],
+        timeout=8,
+        text=True,
+    )
+    out = {}
+    for line in raw.splitlines():
+        acc, parent, user, share, qos = line.split('|')
+        if acc not in ('u_' + a, 'u_' + b):
+            continue
+        out[(acc[2:], user)] = (parent, share, qos)
+    return out
+
+
+def merge(api, a, b):
+    # Both identities must have an existing, separate personal Slurm account.
+    if not USER.fullmatch(a) or not USER.fullmatch(b) or a == b:
+        raise Problem('这两个登录名已属于同一账户，或账户格式不支持关联。')
+    old = read('aliases')
+    if {a, b} & (set(old) | set(old.values())):
+        raise Problem('其中一个账户已关联，请核对当前计费关系。')
+    for n in api['NODES']:
+        check = api['call_node_userctl'](
+            n, dict(action='sync_profile', kind='aliases', old=old, new=old), timeout=9
+        )
+        if not check.get('ok'):
+            raise Problem('计费节点暂未就绪，请稍后再试。')
+    before = assoc(api, a, b)
+    for x in (a, b):
+        users = {u for name, u in before if name == x}
+        if users not in ({'', '_labdispatch'}, {'', '_labdispatch', x}) or any(
+            before[x, u] != ('' if u else 'lab', '1', 'q_' + x) for u in users
+        ):
+            raise Problem('请确认两个账户均已开通独立的 Slurm 个人计费。特殊账户请联系管理员。')
+
+    def change(kind, where, setting):
+        subprocess.run(
+            [
+                api['SLURM_BIN'] + '/sacctmgr',
+                '-i',
+                'modify',
+                kind,
+                'where',
+                'cluster=lab-gpu',
+                *where,
+                'set',
+                setting,
+            ],
+            check=True,
+            capture_output=True,
+            timeout=12,
+        )
+
+    ops = [
+        ('account', ['name=u_' + b], 'parent=u_' + a, 'parent=lab'),
+        ('account', ['name=u_' + b], 'fairshare=parent', 'fairshare=1'),
+    ]
+    for x in (a, b):
+        users = ','.join(sorted(u for name, u in before if name == x and u))
+        ops.append(('user', ['name=' + users, 'account=u_' + x], 'fairshare=parent', 'fairshare=1'))
+    undo = []
+    try:
+        for kind, where, op, back in ops:
+            undo.append((kind, where, back))
+            change(kind, where, op)
+        after = assoc(api, a, b)
+        expected = {
+            k: (('u_' + a if k == (b, '') else p), ('1' if k == (a, '') else 'parent'), q)
+            for k, (p, _, q) in before.items()
+        }
+        if after != expected:
+            raise RuntimeError('association check')
+        sync(
+            api,
+            'aliases',
+            old,
+            {**old, b: a},
+            [n for n in api['NODES'] if n != '@@HEAD@@'] + ['@@HEAD@@'],
+        )
+    except Exception:
+        for task in reversed(undo):
+            try:
+                change(*task)
+            except Exception:
+                logging.exception('Check Slurm rollback %s', task)
+        if assoc(api, a, b) != before:
+            logging.error('Slurm recovery required for %s, %s', a, b)
+        raise
+    ids.ALIASES = {**old, b: a}
+    logging.info('Verified account link %s -> %s', b, a)
+
+
+def primary_for(api, node, user, uid):
+    if type(uid) != int or not 1000 <= uid < 60000:
+        raise Problem('仅支持个人账户。')
+    names = (api['read_node_state_json'](node) or {}).get('user_uids', {})
+    if names.get(user) != uid:
+        raise Problem('账户信息尚未同步，请稍后重新登录。')
+    bindings = api['load_bindings']()['users']
+    for p, row in bindings.items():
+        item = row.get(node, {})
+        if item.get('user') == user and item.get('uid') == uid:
+            return p
+    if user in bindings:
+        raise Problem('同名账户归属不明确，请先核对账号映射。')
+    return user
+
+
+def save(api, s, form, ip):
+    if api['_local_slurm_node']() != '@@HEAD@@' or not api['lab_email'].active():
+        raise Problem('请从集群主入口修改设置。')
+    current = (s['login_node'], s['login_user'], s['uid'])
+    p = primary_for(api, *current)
+    if p != s['primary_user']:
+        raise Problem('账户绑定已变化，请重新登录。')
+    key = p.lower()
+    if not USER.fullmatch(key):
+        raise Problem('当前账户不支持此操作。')
+    if form.get('action') == 'name':
+        name = form.get('display', '').strip()
+        if not LABEL.fullmatch(name):
+            raise Problem(
+                '请输入 1 至 32 个中文、字母、数字、下划线、点或短横线，开头不能是点或短横线。'
+            )
+        with LOCK:
+            old = read('names')
+            used = {**DEFAULTS, **old}
+            reserved = {'admin', 'root', 'slurm', '_labdispatch', '_labmps', '管理员', '系统'}
+            for n in api['NODES']:
+                names = (api['read_node_state_json'](n) or {}).get('user_uids', {})
+                for u, uid in names.items():
+                    if u.casefold() == name.casefold() and primary_for(api, n, u, uid) != p:
+                        reserved.add(u.casefold())
+            reserved.update(v.casefold() for k, v in used.items() if k != key)
+            if name.casefold() in reserved:
+                raise Problem('这个用户名已被占用，请换一个。')
+            if old.get(key) != name:
+                sync(
+                    api,
+                    'names',
+                    old,
+                    {**old, key: name},
+                    ['@@STANDBY@@', '@@HEAD@@'],
+                )
+        return '显示用户名已保存。'
+    if form.get('action') != 'link':
+        raise Problem('无效的设置操作。')
+    node = form.get('node', '')
+    other = form.get('other', '').strip()
+    if node not in api['NODES'] or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,31}', other):
+        raise Problem('请填写另一账户的服务器和登录名。')
+    verified = []
+    for n, u, password in [
+        (current[0], current[1], form.get('current', '')),
+        (node, other, form.get('other_pw', '')),
+    ]:
+        if not api['check_rate_limit'](ip, u):
+            raise Problem('验证次数过多，请稍后再试。')
+        if not password or any(c in password for c in '\r\n\0'):
+            raise Problem('请填写两个账户的密码。')
+        ok, info = api['verify_ssh_login'](api['NODE_IPS'][n], u, password, check_sudo=False)
+        if not ok:
+            api['record_auth_fail'](ip, u)
+            raise Problem('账户验证失败，请核对服务器、登录名和密码。')
+        verified.append((n, u, info['uid']))
+    with LOCK, api['STATE_LOCK']:
+        if verified[0] != current or primary_for(api, *verified[0]) != p:
+            raise Problem('请重新登录后再试。')
+        q = primary_for(api, *verified[1])
+        for n, u, uid in verified:
+            if (
+                n != '@@HEAD@@'
+                and primary_for(api, n, u, uid) not in api['load_bindings']()['users']
+            ):
+                if any(
+                    u in (api['read_node_state_json'](other_node) or {}).get('user_uids', {})
+                    for other_node in api['NODES']
+                    if n != other_node
+                ):
+                    raise Problem('多台服务器上有未绑定的同名账户，请先核对账号映射或联系管理员。')
+        merge(api, key, q.lower())
+    return '账户已关联，历史用量与公平分已合并。'

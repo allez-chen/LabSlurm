@@ -1,0 +1,14 @@
+[Unit]
+Description=GPU placement snapshot for Slurm select/cons_tres
+After=slurmctld.service
+[Service]
+Type=oneshot
+User=slurm
+Group=slurm
+RuntimeDirectory=lab-dispatch
+RuntimeDirectoryPreserve=yes
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab-dispatch-feed.py
+TimeoutStartSec=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes

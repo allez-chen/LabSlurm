@@ -1,0 +1,182 @@
+"""Shared binding checks. The same UID on a second host grants nothing."""
+
+import base64, hashlib, hmac, json, re, socket
+from pathlib import Path
+
+HOSTS = @@HOST_ALIASES@@
+NODES = set(HOSTS.values())
+BINDINGS = Path('/etc/slurm/user_bindings.json')
+
+
+def local():
+    return HOSTS[socket.gethostname().split('.')[0]]
+
+
+def name(x):
+    return isinstance(x, str) and re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}', x)
+
+
+def resolve(node, login, uid, db=BINDINGS):
+    if node not in NODES or not name(login) or type(uid) != int or not 1000 <= uid < 60000:
+        raise ValueError('invalid local identity')
+    users = json.loads(db.read_text())['users']
+    matched = []
+    for owner, m in users.items():
+        row = m.get(node)
+        if row and (row.get('user') == login or row.get('uid') == uid):
+            if row.get('user') != login or row.get('uid') != uid:
+                raise ValueError('stale binding: local username and UID must both match')
+            matched.append(owner)
+    if not matched:
+        if any(x.lower() == login.lower() for x in users):
+            raise ValueError(
+                'name belongs to a registered identity; check /account/servers or contact the cluster operator'
+            )
+        return login, {node: dict(user=login, uid=uid)}
+    if len(matched) != 1:
+        raise ValueError('ambiguous binding')
+    owner = matched[0]
+    if not name(owner):
+        raise ValueError('invalid primary account')
+    targets = {}
+    for n, r in users[owner].items():
+        if (
+            n not in NODES
+            or not name(r.get('user'))
+            or type(r.get('uid')) != int
+            or not 1000 <= r['uid'] < 60000
+        ):
+            raise ValueError('invalid binding for ' + n)
+        if any(
+            n in other and (other[n].get('user') == r['user'] or other[n].get('uid') == r['uid'])
+            for k, other in users.items()
+            if k != owner
+        ):
+            raise ValueError('duplicate binding for ' + n)
+        targets[n] = dict(user=r['user'], uid=r['uid'])
+    return owner, targets
+
+
+def box(key, context):
+    from cryptography.fernet import Fernet
+
+    return Fernet(base64.urlsafe_b64encode(hmac.new(key, context, hashlib.sha256).digest()))
+
+
+def seal(key, ctx, plain):
+    return box(key, ctx).encrypt(plain.encode()).decode()
+
+
+def unpack(key, ctx, token):
+    return box(key, ctx).decrypt(token.encode()).decode()
+
+
+# Preserve application settings, never import submit-side identity, GPU assignment,
+# SSH state, shell initialization, credentials or scheduler control variables.
+_EXACT = {
+    'PATH',
+    'LD_LIBRARY_PATH',
+    'PYTHONPATH',
+    'VIRTUAL_ENV',
+    'CONDA_PREFIX',
+    'CONDA_DEFAULT_ENV',
+    'LANG',
+    'LANGUAGE',
+    'TZ',
+    'TERM',
+    'CUDA_HOME',
+    'CUDA_PATH',
+    'CUDA_DEVICE_ORDER',
+    'CUDA_LAUNCH_BLOCKING',
+    'CUDA_MODULE_LOADING',
+    'CUDA_CACHE_PATH',
+    'CUDA_CACHE_MAXSIZE',
+    'WANDB_MODE',
+    'WANDB_DIR',
+    'WANDB_PROJECT',
+    'WANDB_ENTITY',
+    'WANDB_BASE_URL',
+    'WANDB_RUN_ID',
+    'WANDB_NAME',
+    'WANDB_RESUME',
+    'WANDB_GROUP',
+    'WANDB_DISABLED',
+    'WANDB_SILENT',
+    'WANDB_OFFLINE',
+    'HF_HOME',
+    'HF_HUB_CACHE',
+    'HF_HUB_OFFLINE',
+    'TRANSFORMERS_CACHE',
+    'TOKENIZERS_PARALLELISM',
+    'XDG_CACHE_HOME',
+    'MPLCONFIGDIR',
+    'NUMEXPR_NUM_THREADS',
+    'MUJOCO_GL',
+    'DISPLAY',
+    'EGL_DEVICE_ID',
+    'HEADLESS',
+    'ENABLE_CAMERAS',
+    'LIVESTREAM',
+    'RAY_ADDRESS',
+    'RAY_TMPDIR',
+    'RUST_LOG',
+    'TMPDIR',
+    'http_proxy',
+    'https_proxy',
+    'no_proxy',
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'NO_PROXY',
+}
+_PREFIX = (
+    'OMP_',
+    'MKL_',
+    'KMP_',
+    'OPENBLAS_',
+    'TORCH_',
+    'PYTORCH_',
+    'TORCHINDUCTOR_',
+    'CUBLAS_',
+    'CUDNN_',
+    'NCCL_',
+    'JAX_',
+    'XLA_',
+    'ISAAC_',
+    'ISAACLAB_',
+    'OMNI_',
+    'WARP_',
+    'TRITON_',
+    'HYDRA_',
+    'LC_',
+    'PYTHONUNBUFFERED',
+    'PYTHONHASHSEED',
+    'PYTHONWARNINGS',
+    'PYTHONDONTWRITEBYTECODE',
+)
+
+
+def environment(source):
+    out = {}
+    for k, v in source.items():
+        if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', k) or not isinstance(v, str) or '\x00' in v:
+            continue
+        if k not in _EXACT and not k.startswith(_PREFIX):
+            continue
+        if re.search('PASSWORD|PASSWD|SECRET|TOKEN_|_TOKEN|CREDENTIAL|API_KEY|PRIVATE_KEY', k, re.I):
+            continue
+        if '://' in v and '@' in v:
+            continue
+        out[k] = v
+    return out
+
+
+def verify_target(req, local_node, pw, db=BINDINGS):
+    if local_node != local():
+        raise ValueError('Slurm node and hostname disagree')
+    primary, allowed = resolve(local_node, pw.pw_name, pw.pw_uid, db)
+    if primary != req['primary_user']:
+        raise ValueError('target binding changed since submission')
+    origin = req['origin']
+    source, targets = resolve(origin['node'], origin['user'], origin['uid'], db)
+    if source != primary or targets.get(local_node) != allowed[local_node]:
+        raise ValueError('submission binding changed or removed')

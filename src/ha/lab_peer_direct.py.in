@@ -1,0 +1,152 @@
+"""Local IPv4 routing for lab endpoints only. Never rewrite global routes, DNS or proxy rules."""
+
+from pathlib import Path
+import json, socket, subprocess, sys
+
+TABLE = 32350
+PRIO = 110
+HOSTS = @@HOST_IPS@@
+VIP = '@@VIP@@'
+NETWORK = '@@LAN@@'
+PEERS = (*HOSTS.values(), VIP)
+
+
+def ip(*args):
+    return subprocess.check_output(
+        ['/usr/sbin/ip', '-4', *map(str, args)], text=True, timeout=3
+    ).strip()
+
+
+def rows(*args):
+    return json.loads(ip('-j', *args))
+
+
+def dest(r):
+    return r.get('dst', '').split('/32')[0]
+
+
+def inspect():
+    rules = rows('rule', 'show')
+    owned = set()
+    for r in rules:
+        priority = r.get('priority', -1)
+        ours = str(r.get('table')) == str(TABLE)
+        if not ours and not PRIO <= priority < PRIO + len(PEERS):
+            continue
+        if (
+            not ours
+            or not PRIO <= priority < PRIO + len(PEERS)
+            or dest(r) != PEERS[priority - PRIO]
+            or r.get('src') != 'all'
+            or r.get('iif', r.get('iifname')) != 'lo'
+            or dest(r) in owned
+        ):
+            raise RuntimeError('policy conflict: ' + str(r))
+        owned.add(dest(r))
+    routes = {}
+    for r in rows('route', 'show', 'table', 'all'):
+        if str(r.get('table')) != str(TABLE):
+            continue
+        if (
+            dest(r) not in PEERS
+            or r.get('protocol') != 'static'
+            or r.get('scope') != 'link'
+            or 'gateway' in r
+            or dest(r) in routes
+        ):
+            raise RuntimeError('route table conflict: ' + str(r))
+        routes[dest(r)] = r
+    return owned, routes
+
+
+def interface(source, fixture=False):
+    for r in rows('route', 'show', 'table', 'main'):
+        dev = r.get('dev', '')
+        if (
+            r.get('dst') == NETWORK
+            and r.get('protocol') == 'kernel'
+            and r.get('scope') == 'link'
+            and r.get('prefsrc') == source
+            and 'linkdown' not in r.get('flags', [])
+            and (fixture or (Path('/sys/class/net') / dev / 'device').exists())
+        ):
+            return dev
+    raise RuntimeError('no connected physical LAN for ' + source)
+
+
+def change(operation, source, fixture=False):
+    owned, routes = inspect()
+    if operation == 'remove':
+        for index, addr in enumerate(PEERS):
+            if addr in owned:
+                ip(
+                    'rule',
+                    'del',
+                    'pref',
+                    PRIO + index,
+                    'to',
+                    addr + '/32',
+                    'iif',
+                    'lo',
+                    'lookup',
+                    TABLE,
+                )
+        for addr, r in routes.items():
+            ip('route', 'del', addr + '/32', 'table', TABLE, 'dev', r['dev'], 'proto', 'static')
+        return
+    dev = interface(source, fixture)
+    if operation == 'install':
+        for addr in PEERS:
+            row = routes.get(addr, {})
+            if (row.get('dev'), row.get('prefsrc')) != (dev, source):
+                ip(
+                    'route',
+                    'replace',
+                    addr + '/32',
+                    'table',
+                    TABLE,
+                    'scope',
+                    'link',
+                    'dev',
+                    dev,
+                    'src',
+                    source,
+                    'proto',
+                    'static',
+                )
+        for index, addr in enumerate(PEERS):
+            if addr not in owned:
+                ip(
+                    'rule',
+                    'add',
+                    'pref',
+                    PRIO + index,
+                    'to',
+                    addr + '/32',
+                    'iif',
+                    'lo',
+                    'lookup',
+                    TABLE,
+                )
+        owned, routes = inspect()
+    if not set(PEERS) == owned == set(routes):
+        raise RuntimeError('incomplete routes')
+    for addr in PEERS:
+        r = rows('route', 'get', addr)[0]
+        if r.get('type') == 'local' and addr in (source, VIP):
+            continue
+        if (
+            r.get('dev') != dev
+            or r.get('prefsrc') != source
+            or 'gateway' in r
+            or str(r.get('table')) != str(TABLE)
+        ):
+            raise RuntimeError('direct route not selected: ' + str(r))
+    if operation == 'check' or len(sys.argv) > 2:
+        print(source, dev, 'direct paths checked', len(owned))
+
+
+if __name__ == '__main__':
+    if len(sys.argv) < 2 or sys.argv[1] not in ('check', 'install', 'remove'):
+        raise SystemExit(2)
+    change(sys.argv[1], HOSTS[socket.gethostname().split('.')[0]])
