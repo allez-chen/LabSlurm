@@ -101,8 +101,9 @@ a{color:var(--info-fg)}
 .nav-tab.active{color:var(--text-primary);font-weight:600}
 .nav-tab.active::after{content:"";position:absolute;left:9px;right:9px;bottom:0;height:2px;background:var(--accent);border-radius:2px 2px 0 0}
 .header-right{margin-left:auto;display:inline-flex;align-items:center;gap:8px;flex-shrink:0}
-.icon-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:30px;padding:0 9px;border-radius:6px;border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);font-family:inherit;font-size:12px;font-weight:500;line-height:1;cursor:pointer;transition:border-color .15s ease,color .15s ease,background .15s ease;white-space:nowrap}
+.icon-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px;height:30px;padding:0 9px;border-radius:6px;border:1px solid var(--border-default);background:var(--bg-surface);color:var(--text-secondary);font-family:inherit;font-size:12px;font-weight:500;line-height:1;cursor:pointer;transition:border-color .15s ease,color .15s ease,background .15s ease;white-space:nowrap;text-decoration:none}
 .icon-btn:hover{color:var(--text-primary);border-color:var(--border-strong);background:var(--bg-hover)}
+.icon-btn.icon-only{padding:0;aspect-ratio:1}
 .user-chip{display:inline-flex;align-items:center;height:30px;border-radius:6px;border:1px solid var(--border-default);background:var(--bg-surface);overflow:hidden;font-size:12px;line-height:1}
 .user-chip.active{border-color:var(--accent)}
 .user-chip-id{display:inline-flex;align-items:center;gap:6px;padding:0 10px;color:var(--text-primary);font-size:12.5px;font-weight:500;line-height:1;text-decoration:none;height:100%}
