@@ -2588,7 +2588,7 @@ def render_account_page(acct_sess, msg_ok="", msg_err="", job_query="", recent_e
 
 <div class="panel billing-weights">
   <div class="panel-head">
-    <div class="panel-title-group"><h3 class="panel-title">各机型算力折算权重</h3><span class="panel-meta"><span>R 正常计费</span> · <span>ST 保留资源按全额计费</span> · <span>PD 不计费</span> · <span>历史半衰期 24 小时</span></span></div>
+    <div class="panel-title-group"><h3 class="panel-title">各机型算力折算权重</h3><span class="panel-meta"><span>R 每项任务每小时另计 0.10 标准卡时</span> · <span>ST 保留资源按全额计费</span> · <span>PD 不计费</span> · <span>历史半衰期 24 小时</span></span></div>
     <span class="tag-mono">MAX_TRES 主导资源计费 · max(GPU, CPU, RAM)</span>
   </div>
   <div class="table-wrap"><table class="data-table">

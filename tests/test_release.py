@@ -236,3 +236,47 @@ class JobIdReuse(unittest.TestCase):
         self.assertEqual(rows['1']['sub'], now-100)
         self.assertEqual(history['1',now-5000]['end'],now-4945)
         self.assertEqual(len(history),2)
+
+
+class RunningFee(unittest.TestCase):
+    def test_fee_once_after_discounts(self):
+        import lab_billing as b
+        row = dict(st='R', hold=False, account='u_demo', qos='q_demo', base=40, share=.75, idle=.5)
+        for _ in range(2):
+            b.price_run(row)
+            self.assertAlmostEqual(row['base']*row['factor'], 25)
+        other = dict(row, base=20, share=1, idle=1)
+        b.price_run(other)
+        self.assertEqual(b.qos_targets({'1':row,'2':other}, {'q_demo':1})['q_demo'], round(55/60,2))
+        for change in [dict(st='ST'),dict(st='PD'),dict(hold=True),dict(account='root')]:
+            copy = dict(row, **change)
+            b.price_run(copy)
+            self.assertEqual(copy['fee_points'], 0)
+
+    def test_rollout_cutoff_and_replay(self):
+        import lab_billing as b
+        with tempfile.TemporaryDirectory() as root:
+            db = b.connect(Path(root))
+            row = dict(st='R', start=50, hold=False, account='u_demo', qos='q_demo',
+                       node='gpu', base=40, share=.75, idle=1, actual=.75, before=.75)
+            b.price_run(row)
+            prev = dict(ts=100, since=50, jobs={})
+            state = dict(ts=160, jobs={'1':row}, fee_since=130)
+            for _ in range(2):
+                b.settle(db, prev, state, {})
+            self.assertEqual(db.execute('SELECT count(*),sum(dt*base*factor) FROM spans').fetchone(),
+                             (1,60*30+30*10))
+            db.close()
+
+    def test_short_job_crosses_activation_and_exempts_hold(self):
+        import lab_billing as b
+        with tempfile.TemporaryDirectory() as root:
+            db = b.connect(Path(root))
+            prev = dict(ts=100, since=50, jobs={}, pools={'n': {'factor': .5}})
+            state = dict(ts=160, jobs={}, fee_since=130, repriced=200, holds=['2'],
+                         pools={'n': {'prices': {}}})
+            item = (120, 150, 'COMPLETED', {'billing':40}, 'u_demo', 'q_demo', 'n', 'gpu')
+            b.settle(db, prev, state, {'1': item, '2': item})
+            self.assertEqual(db.execute('SELECT j,round(dt*base*factor,8) FROM spans ORDER BY j').fetchall(),
+                             [('1',800), ('2',600)])
+            db.close()

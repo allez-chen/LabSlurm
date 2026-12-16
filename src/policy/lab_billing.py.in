@@ -136,6 +136,22 @@ def stabilize(v, prev, ts, competition):
     )
 
 
+# 100 billing points = 1 standard GPU. Keep base as the resource price
+# and store an effective factor so existing reports read old and new spans.
+RUN_POINTS = 10.0
+
+
+def charge_factor(base, resource_factor, fee_points):
+    return resource_factor + fee_points / base if base > 0 else resource_factor
+
+
+def price_run(row):
+    eligible = row['st'] == 'R' and not row['hold'] and row['account'].startswith('u_')
+    row['fee_points'] = RUN_POINTS if eligible and row['base'] > 0 else 0.0
+    row['resource_factor'] = round(row['share'] * row['idle'], 5)
+    row['factor'] = charge_factor(row['base'], row['resource_factor'], row['fee_points'])
+
+
 def qos_targets(rows, actual):
     sums = defaultdict(lambda: [0.0, 0.0])
     for r in rows.values():
@@ -205,11 +221,14 @@ def collect(ctx, now, alloc, prev):
         '-S',
         'now-15minutes',
         '-o',
-        'JobIDRaw,Start,End,State,AllocTRES,Account,QOS,NodeList,ElapsedRaw,Partition',
+        'JobIDRaw,Start,End,State,AllocTRES,Account,QOS,NodeList,ElapsedRaw,Partition,JobName',
     )
     history = {}
+    holds = set()
     for x in df.splitlines():
-        j, start, end, st, t, a, q, n, sec, part = x.split('|')
+        j, start, end, st, t, a, q, n, sec, part, name = x.split('|', 10)
+        if name.startswith('legacy-gpu-hold-'):
+            holds.add(j)
         if n not in PART or not j.isdigit() or not epoch(start):
             continue
         history[j] = (epoch(start), epoch(end), st, tres(t), a, q, n, part)
@@ -349,7 +368,7 @@ def collect(ctx, now, alloc, prev):
             old=old.get(j, {}).get('cur', 1.0),
         )
     missing = [j for j, r in current.items() if r[3] in ('R', 'ST') and j not in rows]
-    return dict(ts=now, pools=pools, jobs=rows, pending=len(pending), missing=missing), history, actual
+    return dict(ts=now, pools=pools, jobs=rows, pending=len(pending), missing=missing, holds=sorted(holds)), history, actual
 
 
 def connect(base):
@@ -387,6 +406,11 @@ def settle(db, prev, s, hist):
         dt = max(0, min(t, right) - max(beg if quality != 'short_estimate' else prev['since'], left))
         if dt <= 0:
             return
+        factor = r['factor']
+        if r.get('fee_points'):
+            # A first observation or a short job can straddle the rollout.
+            charged = min(dt, max(0, min(t, right) - s['fee_since']))
+            factor = charge_factor(r['base'], r['resource_factor'], r['fee_points'] * charged / dt)
         wrote = db.execute(
             'INSERT OR IGNORE INTO spans VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (
@@ -403,7 +427,7 @@ def settle(db, prev, s, hist):
                 r.get('mps', False),
                 r['share'],
                 r['idle'],
-                r['factor'],
+                factor,
                 r['actual'],
                 r['qos'],
                 quality if valid else 'gap',
@@ -452,6 +476,9 @@ def settle(db, prev, s, hist):
                 share=1.0,
                 idle=factor,
                 factor=factor,
+                resource_factor=factor,
+                hold=j in s.get('holds', ()),
+                fee_points=(RUN_POINTS if a.startswith('u_') and j not in s.get('holds', ()) else 0),
                 actual=prev.get('qos', {}).get(q, 1.0),
             ),
             start,
@@ -472,6 +499,9 @@ def update(s, hist, q, base, apply=False):
         s['since'] = prev.get('since', now)
         s['repriced'] = prev.get('repriced', now)
         s['errors'] = []
+        s['fee_since'] = prev.get('fee_since', now)
+        for row in rows.values():
+            price_run(row)
         want = qos_targets(rows, q)
         for name in q:
             if re.fullmatch(r'q_[a-z0-9_.-]+', name) and name not in want:
@@ -568,6 +598,8 @@ def public(r):
             'factor',
             'actual',
             'personal',
+            'fee_points',
+            'resource_factor',
             'share',
             'idle',
             'rate',
