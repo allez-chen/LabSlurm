@@ -7,7 +7,6 @@ import hmac
 import json
 import re
 import subprocess
-import sys
 
 import lab_plan as plan
 

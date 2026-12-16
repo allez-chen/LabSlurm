@@ -5,6 +5,7 @@ import hmac
 import json
 import re
 import subprocess
+import sys
 import time
 
 import lab_auto

@@ -123,3 +123,17 @@ class Edit(unittest.TestCase):
             self.assertIn('TimeLimit=15',args)
             self.assertFalse(any(a.startswith('Partition=') for a in args))
             self.assertNotIn('scancel',args)
+
+    def test_refusal_reaches_broker_without_traceback(self):
+        logs=[]
+        for exc in (edit.Refused('No unique pending job'), ValueError('private')):
+            stderr=io.StringIO()
+            with patch.object(edit,'lock',return_value=contextlib.nullcontext()), patch.object(
+                u,'snapshot',side_effect=exc
+            ),contextlib.redirect_stderr(stderr):
+                rc=u.handle('gpua','alice',1200,'alice','["55","--mem","6G"]',
+                            lambda a,r,c:logs.append((r,c)))
+            self.assertEqual(rc,1)
+            self.assertIn('[lab-update]',stderr.getvalue())
+            self.assertNotIn('private',stderr.getvalue())
+            self.assertEqual(logs[-1],('refused',1))
