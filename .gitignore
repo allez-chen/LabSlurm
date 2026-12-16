@@ -231,6 +231,7 @@
 !/systemd/slurmctld.service.d/80-lab-planned.conf
 !/systemd/slurmd.service
 !/systemd/slurmdbd.service
+!/tests/test_bound_access.py
 !/tests/test_cpu_auto.py
 !/tests/test_direct_warning.py
 !/tests/test_disk_walk.py
@@ -265,6 +266,7 @@
 !/tools/package.py
 !/tools/release_agent.py
 !/tools/release_setup.py
+!/tools/repair_bound_acl.py
 !/tools/resources.py
 !/tools/test.py
 !/tools/topology.py

@@ -29,7 +29,11 @@ def validate(req):
         raise ValueError('wrong owner')
     if owner not in json.loads(route.BINDINGS.read_text())['users']:
         local = Path('/var/lib/lab-share-local') / (owner + '.uid')
-        if req['node'] != route.local() or not local.is_file() or int(local.read_text()) != req['uid']:
+        if (
+            req['node'] != route.local()
+            or not local.is_file()
+            or int(local.read_text()) != req['uid']
+        ):
             raise ValueError('unregistered account')
     entries = req['items']
     if not isinstance(entries, list) or not 1 <= len(entries) <= 64:
@@ -85,12 +89,133 @@ class RetryBudget:
                 time.sleep(delay)
 
 
-def patch_acl(fd, st, need, inherit, stats):
+def guarded_ids(owner, root, requested):
+    """Allow the intersection of bindings and the provisioned, guarded owner root."""
+    import grp, pwd
+
+    if not route.name(owner):
+        raise ValueError("bad account name")
+    users = json.loads(route.BINDINGS.read_bytes())['users']
+    rows = users.get(owner)
+    if not rows or len(rows) < 2:
+        return ()
+    ids = {row['uid'] for row in rows.values()}
+    if ids != set(requested) or any(type(v) is not int or not 1000 <= v < 60000 for v in ids):
+        raise ValueError('invalid bound identities')
+    for node, row in rows.items():
+        if (
+            not route.name(row['user'])
+            or node not in route.NODES
+            or any(
+                node in other
+                and (other[node]['uid'] == row['uid'] or other[node]['user'] == row['user'])
+                for name, other in users.items()
+                if name != owner
+            )
+        ):
+            raise ValueError('ambiguous bound identity')
+    guard = Path('/run/lab-share-guard')
+    base = guard / POOL
+    home = base / 'view/.access' / owner
+    for p in (guard, base):
+        st = p.lstat()
+        if st.st_uid or not stat.S_ISDIR(st.st_mode) or st.st_mode & 0o077:
+            raise ValueError('unprotected storage path')
+    entry = rows.get(route.local())
+    st = home.lstat()
+    if (
+        not stat.S_ISDIR(st.st_mode)
+        or st.st_uid
+        or stat.S_IMODE(st.st_mode) != (0o710 if entry else 0o700)
+    ):
+        raise ValueError('unprotected account gate')
+    if entry:
+        pw = pwd.getpwnam(entry['user'])
+        if (
+            pw.pw_uid != entry['uid']
+            or pw.pw_gid != entry['gid']
+            or st.st_gid != pw.pw_gid
+            or any(u.pw_gid == pw.pw_gid and u.pw_name != pw.pw_name for u in pwd.getpwall())
+            or set(grp.getgrgid(pw.pw_gid).gr_mem) - {pw.pw_name}
+        ):
+            raise ValueError('account gate is not private')
+    top = os.fstat(root)
+    if (
+        top.st_uid
+        or top.st_gid
+        or top.st_mode & 7
+        or not os.path.samestat(top, (home / 'files').stat())
+    ):
+        raise ValueError('storage identity changed')
+    paths = [Path('/shared_pools') / POOL / 'users']
+    if POOL == 'p_5090':
+        paths.append(Path('/shared/users'))
+    for path in paths:
+        if not path.samefile(base / 'view') or not (path / '.access' / owner).samefile(home):
+            raise ValueError('account view is not mounted')
+    try:
+        blob = os.getxattr(root, ACCESS)
+    except OSError as exc:
+        if exc.errno == errno.ENODATA:
+            return ()
+        raise
+    entries = {(a, c): b for a, b, c in struct.iter_unpack('<HHI', blob[4:])}
+    mask = entries.get((acl.MASK, acl.NOID), 0)
+    return tuple(sorted(v for v in ids if entries.get((acl.NAMED, v), 0) & mask == 7))
+
+
+def bound_acl(blob, mode, owner_uid, bound, need):
+    """Restore only requested owner-equivalent rights. Preserve unrelated effective bits."""
+    if not bound or not need:
+        return blob
+    if blob is None:
+        rows = {
+            (acl.U, acl.NOID): (mode >> 6) & 7,
+            (acl.G, acl.NOID): (mode >> 3) & 7,
+            (acl.OTHER, acl.NOID): mode & 7,
+        }
+    else:
+        if blob[:4] != struct.pack('<I', 2):
+            raise ValueError('ACL version')
+        rows = {(a, c): b for a, b, c in struct.iter_unpack('<HHI', blob[4:])}
+    mask = rows.get((acl.MASK, acl.NOID), rows[acl.G, acl.NOID])
+    need &= rows[acl.U, acl.NOID]
+    if not need:
+        return blob
+    grants = {}
+    for uid in bound:
+        if uid == owner_uid:
+            continue
+        key = (acl.NAMED, uid)
+        if key in rows:
+            current = rows[key] & mask
+        else:
+            # Adding a named entry must not silently remove fallback permissions.
+            current = rows[acl.OTHER, acl.NOID]
+            for (tag, _), bits in rows.items():
+                if tag in (acl.G, acl.GROUP):
+                    current |= bits & mask
+            if current & ~need:
+                continue
+        if key not in rows or current & need != need:
+            grants[key] = current | need
+    if not grants:
+        return blob
+    for k in rows:
+        if k[0] in (acl.NAMED, acl.G, acl.GROUP):
+            rows[k] &= ~(need & ~mask)
+    rows.update(grants)
+    rows[acl.MASK, acl.NOID] = mask | need
+    return struct.pack('<I', 2) + b''.join(
+        struct.pack('<HHI', t, b, i) for (t, i), b in sorted(rows.items())
+    )
+
+
+def patch_acl(fd, st, need, inherit, stats, bound=()):
     # O_PATH does not open file data or break a writer lease. On Linux,
     # route xattr calls through the validated, still-open descriptor.
     target = fd if stat.S_ISDIR(st.st_mode) else '/proc/self/fd/%d' % fd
-    # Only add effective rights for the service. Never broaden an existing ACL mask
-    # for other principals. Do not change defaults where none were provisioned.
+    # Existing defaults are updated only inside authenticated account views.
     for key in (ACCESS, DEFAULT) if inherit else (ACCESS,):
         try:
             blob = os.getxattr(target, key)
@@ -100,23 +225,31 @@ def patch_acl(fd, st, need, inherit, stats):
             if key == DEFAULT:
                 continue
             blob = None
-        new = acl.add_access(blob, st.st_mode, need)
-        if new is None:
-            continue
-        # A named user takes precedence over group/other. Do not turn
-        # pre-existing fallback access into a restriction for running jobs.
-        if blob:
-            rows = {(a, c): b for a, b, c in struct.iter_unpack('<HHI', blob[4:])}
-            if (acl.NAMED, @@MPS_UID@@) not in rows:
-                # Parent defaults on this installation already include @@MPS_UID@@.
-                if key == DEFAULT:
-                    continue
-                need |= rows.get((acl.OTHER, acl.NOID), 0)
-        else:
-            need |= st.st_mode & 7
-        new = acl.add_access(blob, st.st_mode, need)
-        if new is not None:
-            os.setxattr(target, key, new)
+        original = blob
+        # Apply named owner grants first, before the service narrows masked entries.
+        blob = bound_acl(blob, st.st_mode, st.st_uid if key == ACCESS else None, bound, need)
+        service_need = need
+        if key == ACCESS and original is None:
+            service_need |= st.st_mode & 7
+        service = acl.add_access(blob, st.st_mode, service_need)
+        if service is not None and (
+            key == ACCESS
+            or any(
+                a == acl.NAMED and c == acl.SERVICE
+                for a, b, c in struct.iter_unpack('<HHI', original[4:])
+            )
+        ):
+            blob = service
+        if blob != original:
+            try:
+                check = os.getxattr(target, key)
+            except OSError as exc:
+                if exc.errno != errno.ENODATA:
+                    raise
+                check = None
+            if check != original:
+                raise OSError(errno.EAGAIN, 'ACL changed while preparing access')
+            os.setxattr(target, key, blob)
             stats['written'] += 1
 
 
@@ -179,7 +312,9 @@ class Monitor:
                     if key[2] == 'env':
                         rec['changed'] = time.monotonic()
                     p = rel + ((name,) if name else ())
-                    rec['dirty'][p] = bool(rec['dirty'].get(p) or (mask & 0x180 and mask & 0x40000000))
+                    rec['dirty'][p] = bool(
+                        rec['dirty'].get(p) or (mask & 0x180 and mask & 0x40000000)
+                    )
                     if len(rec['dirty']) > 50000:
                         self.lost = True
                 if mask & 0x8000:
@@ -203,7 +338,7 @@ def opened(parent, name, dev):
     return fd, st
 
 
-def prepare(root, owner, uids, mode, rel, monitor, stats, retry=None):
+def prepare(root, owner, uids, mode, rel, monitor, stats, retry=None, bound=()):
     retry = retry or RetryBudget(stats)
     dev = os.fstat(root).st_dev
     runtime = mode == 'env' or rel.startswith('envs/')
@@ -229,11 +364,16 @@ def prepare(root, owner, uids, mode, rel, monitor, stats, retry=None):
 
             def apply_acl():
                 current = os.fstat(fd)
-                if (current.st_uid, current.st_mode & 0o7700) != (st.st_uid, st.st_mode & 0o7700) or (
-                    not directory and current.st_nlink != 1
-                ):
+                if (current.st_uid, current.st_mode & 0o7700) != (
+                    st.st_uid,
+                    st.st_mode & 0o7700,
+                ) or (not directory and current.st_nlink != 1):
                     raise ValueError('changed ACL target')
-                patch_acl(fd, current, need & bits, directory and not ancestor, stats)
+                if bound:
+                    actual = Path(os.readlink('/proc/self/fd/%d' % fd))
+                    if Path(os.readlink('/proc/self/fd/%d' % root)) not in actual.parents:
+                        raise ValueError('moved outside owner root')
+                patch_acl(fd, current, need & bits, directory and not ancestor, stats, bound)
 
             retry.run(apply_acl)
 
@@ -249,7 +389,7 @@ def prepare(root, owner, uids, mode, rel, monitor, stats, retry=None):
         grant(fd, st, (), mode == 'parent')
         if not stat.S_ISDIR(st.st_mode) or mode in ('file', 'log', 'parent'):
             return
-        key = (owner, uids, mode, rel)
+        key = (owner, uids, mode, rel, bound)
         monitor.drain()
         if monitor.lost or len(monitor.cache) > 512:
             monitor.reset()
@@ -351,10 +491,11 @@ def handle(req):
     try:
         if os.fstat(root).st_dev != raw.stat().st_dev:
             raise ValueError('owner mount changed')
+        bound = guarded_ids(owner, root, uids)
         for mode, rel in req['items']:
-            prepare(root, owner, uids, mode, rel, watch, stats, retry)
+            prepare(root, owner, uids, mode, rel, watch, stats, retry, bound)
             if mode == 'env' and rel.startswith('envs/') and len(rel.split('/')) == 2:
-                rec = watch.cache.get((owner, uids, mode, rel))
+                rec = watch.cache.get((owner, uids, mode, rel, bound))
                 if rec is not None:
                     rec['runtime_request'] = dict(req, items=[('env', rel)])
     finally:
@@ -461,7 +602,8 @@ class Handler(socketserver.StreamRequestHandler):
             if isinstance(e, ValueError) and str(e) == 'storage mount not local':
                 code = 'acl_mount'
             result = dict(
-                ok=False, error='storage permission preparation failed: ' + (code or type(e).__name__)
+                ok=False,
+                error='storage permission preparation failed: ' + (code or type(e).__name__),
             )
             if code in ('acl_mount', 'acl_stale', 'acl_timeout'):
                 result['infra'] = code

@@ -447,12 +447,16 @@ def main():
             )
     if mps_nodes and not args.dry_run:
         # Prepare only after validating account-side access. Never execute job code.
-        eligible_nodes = lab_candidate.eligible(BROKER_BIN, eligible_nodes, args, out_dirs_abs, cmd)
-        mps_nodes = [n for n in mps_nodes if n in eligible_nodes]
-        if mps_nodes:
+        initial = lab_candidate.eligible(BROKER_BIN, eligible_nodes, args, out_dirs_abs, cmd)
+        if any(n in initial for n in mps_nodes):
             prepare_access(cmd, access_env, out_dirs_abs)
-            approved = lab_candidate.eligible(BROKER_BIN, mps_nodes, args, out_dirs_abs, cmd, mps_nodes)
-            eligible_nodes = [n for n in eligible_nodes if n not in mps_nodes or n in approved]
+            # A bound account can now traverse a previously masked project. Repeat
+            # both identity checks before signing the final candidate set.
+            eligible_nodes = lab_candidate.eligible(
+                BROKER_BIN, eligible_nodes, args, out_dirs_abs, cmd, mps_nodes
+            )
+        else:
+            eligible_nodes = initial
     else:
         eligible_nodes = lab_candidate.eligible(
             BROKER_BIN, eligible_nodes, args, out_dirs_abs, cmd, mps_nodes
