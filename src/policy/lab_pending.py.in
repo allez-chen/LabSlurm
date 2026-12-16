@@ -82,6 +82,7 @@ def pending(text):
         yield dict(
             id=j,
             owner=owner,
+            billing_owner=identity.accounts(account)[0],
             tag=tag,
             start=epoch(submitted),
             nodes=[plan.NODE[p] for p in parts],
@@ -264,7 +265,43 @@ def choose_whole(jobs, now, cards):
     return result
 
 
-def shard_targets(jobs, now, cards, whole, unit=4, fit=None):
+def accruing_jobs(now):
+    """Only a job with an active Slurm age slot can represent its billing owner."""
+    try:
+        raw = subprocess.check_output(
+            [BIN / 'squeue', '-ha', '-t', 'PD', '-O', 'JobID:12,SubmitTime:22,AccrueTime:22'],
+            timeout=3, text=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    heads = set()
+    for line in raw.splitlines():
+        fields = line.split()
+        if len(fields) != 3 or not fields[0].isdigit():
+            continue
+        submitted, accruing = map(epoch, fields[1:])
+        if 0 < submitted <= accruing <= now:
+            heads.add((fields[0], submitted))
+    return heads
+
+
+def reservation_heads(jobs, accruing):
+    # Select before checking age, whole-card reservations or fit. A blocked
+    # head cannot pass its protection to a later job. Offline inputs without
+    # identities represent distinct owners.
+    seen = set()
+    for row in sorted(jobs, key=queue_order):
+        if not row['priority'] or row['reason'] not in RESOURCE_REASONS:
+            continue
+        if accruing is not None and (row['id'], row['start']) not in accruing:
+            continue
+        owner = row.get('billing_owner') or row.get('owner', '').lower() or row['id']
+        if owner not in seen:
+            seen.add(owner)
+            yield row
+
+
+def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None):
     """One contiguous-on-device budget per job. Never reserve on several nodes."""
     @lru_cache(maxsize=None)
     def ready(node, idx, width, mode):
@@ -274,9 +311,8 @@ def shard_targets(jobs, now, cards, whole, unit=4, fit=None):
     waiting_modes = {}
     placements = {}
     assigned = {entry['id'] for entry in whole.values() if 'id' in entry}
-    for row in sorted(jobs, key=queue_order):
-        if (row['id'] in assigned or not row['priority'] or now - row['start'] < SHARD_WAIT
-                or row['reason'] not in RESOURCE_REASONS or row['id'] in placements):
+    for row in reservation_heads(jobs, accruing):
+        if row['id'] in assigned or now - row['start'] < SHARD_WAIT:
             continue
         mode = int('LAB_MPS=1;' in row.get('tag', ''))
         choices = []
@@ -492,7 +528,9 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
         profiles = estimates.get('profiles', {}) if 0 <= now - estimates.get('ts', 0) <= 900 else {}
         cards = card_inventory(now, *resources, held, disabled | excluded, profiles, unit, forecasts)
         targets = choose_whole(jobs, now, cards)
-        aged = shard_targets(jobs, now, cards, targets, unit, plan.read_fit)
+        if any(now - j['start'] >= SHARD_WAIT for j in jobs):
+            aged = shard_targets(jobs, now, cards, targets, unit, plan.read_fit,
+                                 accruing=accruing_jobs(now))
     publish_whole(targets, now)
     publish_shards(aged, now)
     for job in sorted(jobs, key=lambda r: (-r['priority'], r['start'])):

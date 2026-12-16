@@ -44,7 +44,7 @@ LABEL = {
     "mixed_load_missing": "等待异模式混跑所需的 GPU 负载记录",
     "mixed_compute_mode": "未确认 GPU 处于允许混跑的默认计算模式",
     "whole_drain": "正在为等待整卡的作业留卡，暂不接收可能延迟释放的作业",
-    "aged_shards": "同卡部分分片已为等待满 2 小时的作业预留",
+    "aged_shards": "同卡部分分片已为等待满 2 小时的个人队首作业预留",
     "external_busy": "存在未通过整卡空闲确认的非 Slurm 进程",
     "external_unknown": "等待确认非 Slurm 显存占用",
     "vram": "存在非 Slurm 占用，实际空闲显存不足（含余量）",

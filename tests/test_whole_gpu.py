@@ -197,6 +197,31 @@ class Whole(unittest.TestCase):
             Path(tmp, 'whole.json').unlink()
             self.assertEqual(lab_plan.read_fit('gpub', 2, 4, True, NOW+4), 3)
 
+    def test_only_accruing_owner_heads_reserve(self):
+        cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
+        x = dict(self.job, owner='userA', billing_owner='u_a', start=NOW-9000, width=3)
+        y = dict(x, id='43', owner='linked', nodes=['gpua'], start=NOW-8000, priority=600)
+        z = dict(x, id='44', billing_owner='u_b', owner='userB')
+        rows = [x,y,z]
+        age = {(r['id'],r['start']) for r in (x,z)}
+        out = pending.shard_targets(rows,NOW,cards,{},accruing=age)
+        self.assertEqual(set(out), {'42','44'})
+        # Duplicate age slots cannot create multiple reservations per owner.
+        self.assertEqual(set(pending.shard_targets(rows,NOW,cards,{})), {'43','44'})
+        self.assertFalse(pending.shard_targets(rows,NOW,cards,{},accruing=set()))
+        self.assertFalse(pending.shard_targets([x,y],NOW,cards,{},accruing={('42',NOW-9001)}))
+        self.assertFalse(pending.shard_targets([x,y],NOW,cards,{'gpub':{'id':'42'}},accruing=age))
+        self.assertFalse(pending.shard_targets([dict(x,nodes=[]),y],NOW,cards,{},accruing=age))
+        # Promotion keeps the submission clock even if the age slot just changed.
+        with patch.object(pending.subprocess,'check_output',return_value=(
+                '43 2030-03-17T00:00:00 2030-03-17T02:10:00\n42 2030-03-17T00:00:00 N/A\n')):
+            start = pending.epoch('2030-03-17T00:00:00')
+            now = start + 7800
+            selected = pending.accruing_jobs(now)
+            self.assertEqual(selected, {('43',start)})
+            self.assertEqual(list(pending.shard_targets([dict(y,start=start)],now,cards,{},
+                                                        accruing=selected)), ['43'])
+
     def test_shard_wait_threshold_and_packing(self):
         cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
         cards = {k:v for k,v in cards.items() if k[0]=='gpua'}
