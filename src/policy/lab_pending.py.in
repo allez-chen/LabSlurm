@@ -11,6 +11,7 @@ import tempfile
 import time
 
 import lab_plan as plan
+from lab_wait_reason import RESOURCE_REASONS, normalize
 import lab_observations as obs
 import lab_drain
 import lab_billing_identity as identity
@@ -78,7 +79,7 @@ def pending(text):
             priority=int(priority),
             limit=seconds(limit),
             expected=epoch(expected),
-            reason=reason,
+            reason=normalize(reason),
         )
 
 
@@ -158,8 +159,7 @@ def whole_targets(jobs, now, live, devices, allocations, holds, disabled, profil
     for row in sorted(jobs, key=lambda x: (-x['priority'], x['start'], int(x['id']))):
         age = now - row['start']
         if (row.get('width') != 0 or not row['priority'] or age < 0
-                or row['reason'] not in ('Resources', 'Priority', 'None', 'BeginTime',
-                   'Nodes_required_for_job_are_DOWN,_DRAINED_or_reserved_for_jobs_in_higher_priority_partitions')):
+                or row['reason'] not in RESOURCE_REASONS | {'BeginTime'}):
             continue
         candidates = [n for n in row['nodes'] if n in choices and n not in result]
         if not candidates:
@@ -186,12 +186,7 @@ def publish_whole(targets, now):
 def pressure(queue, unit, now):
     result = {}
     for job in sorted(queue, key=lambda x: (-x['priority'], x['start'], int(x['id']))):
-        if not job['width'] or not job['priority'] or job['reason'] not in (
-            'Resources',
-            'Priority',
-            'None',
-            'Nodes_required_for_job_are_DOWN,_DRAINED_or_reserved_for_jobs_in_higher_priority_partitions',
-        ):
+        if not job['width'] or not job['priority'] or job['reason'] not in RESOURCE_REASONS:
             continue
         for n in job['nodes']:
             total = plan.HARDWARE[n][0] // unit

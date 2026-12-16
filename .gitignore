@@ -148,6 +148,7 @@
 !/src/policy/lab_recovery.py.in
 !/src/policy/lab_slurm_gres.py
 !/src/policy/lab_storage_view.py.in
+!/src/policy/lab_wait_reason.py
 !/src/telemetry/lab-gpu-probe.py.in
 !/src/telemetry/lab_cpu_agent.py.in
 !/src/telemetry/lab_disk_scans.py.in

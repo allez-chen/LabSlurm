@@ -8,6 +8,7 @@ import subprocess
 import time
 from collections import defaultdict
 from pathlib import Path
+from lab_wait_reason import normalize
 
 CONTROLLERS = ("@@HEAD@@", "@@STANDBY@@")
 PART = @@PART_NODE@@
@@ -211,14 +212,14 @@ def capacity(job, node, status, telemetry, now):
 
 
 def explanation(job, history, nodes, devices=None, now=0):
-    raw = str(job.get("reason") or "").strip().strip("()")
+    raw = normalize(job.get("reason"))
     key = re.sub(r"[\s_]+", "", raw).lower()
     native = NATIVE.get(key)
     if native:
         return native, []
     if key.startswith(("qos", "assoc")):
         return "受账号配额限制", []
-    reserved = key.startswith(("reqnodenotavail", "nodesrequiredforjob"))
+    reserved = key == "noderesources" or key.startswith("reqnodenotavail")
     if not reserved and key not in ("resources", "waitingforresources", ""):
         return "等待调度条件满足", [raw] if re.fullmatch(r"[A-Za-z0-9_]{1,50}", raw) else []
     try:

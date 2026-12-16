@@ -1438,6 +1438,15 @@
       "head",
       "standby"
     ],
+    "path": "/opt/lab-slurm/bin/lab_wait_reason.py",
+    "source": "src/policy/lab_wait_reason.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
     "path": "/opt/lab-slurm/bin/lab_pending.py",
     "source": "src/policy/lab_pending.py.in",
     "mode": "0o644"

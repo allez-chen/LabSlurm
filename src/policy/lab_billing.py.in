@@ -5,6 +5,7 @@ from pathlib import Path
 from collections import defaultdict, Counter
 from contextlib import closing
 import lab_billing_identity as billing_id
+from lab_wait_reason import RESOURCE_REASONS, normalize
 
 BASE = Path('/var/lib/lab-billing')
 BIN = '/opt/lab-slurm/25.11.9/bin/'
@@ -81,7 +82,7 @@ def congestion(nodes, pending):
     left = {n: dict(v, slots=list(v.get('slots', [v['largest']]))) for n, v in nodes.items()}
     for parts, reason, req, cpu, mem, gres, dep, features, exclude in pending:
         if (
-            reason not in ('Resources', 'Priority', 'None', '(null)')
+            normalize(reason) not in RESOURCE_REASONS and reason != '(null)'
             or dep not in ('(null)', 'N/A', 'None', '')
             or features not in ('(null)', 'N/A', 'None', '')
         ):

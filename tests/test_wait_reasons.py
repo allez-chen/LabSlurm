@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / "source"))
 import lab_queue_wait as w
+from lab_wait_reason import RESOURCE_REASONS, normalize
 
 NOW = int(time.time())
 J = dict(
@@ -93,6 +94,19 @@ class Reasons(unittest.TestCase):
         self.assertEqual(w.parse(event(TRACE).replace("select/cons_tres:", "wrong:"), NOW), [])
         self.assertNotIn("<script>", str(w.explanation(dict(J, reason="<script>"), {}, {})))
         self.assertEqual(w.cells([dict(J, state="R")], {}, NOW), {})
+
+    def test_one_reason_across_slurm_formats(self):
+        raw = "Nodes required for job are DOWN, DRAINED or reserved for jobs in higher priority partitions"
+        for text in [raw, raw.replace("DRAINED", "DRAINED, REBOOTING")]:
+            for value in [text, f"({text})", "Reason=" + text.replace(" ", "_"),
+                          text.replace(" ", "_"), text.replace(" ", "  ")]:
+                self.assertEqual(normalize(value), "NodeResources")
+                self.assertEqual(normalize(normalize(value)), "NodeResources")
+                self.assertIn(normalize(value), RESOURCE_REASONS)
+                self.assertIn("目标节点", w.explanation(dict(J, reason=value), {}, {})[0])
+        for value in ["Dependency", "JobHeldUser", "ReqNodeNotAvail, Reserved for maintenance",
+                      raw + " unrelated", "Reservation", "BeginTime"]:
+            self.assertNotIn(normalize(value), RESOURCE_REASONS)
 
     def test_native_priority_and_lost_telemetry(self):
         history = {("51262", "gpub"): (NOW, [(0, "card_limit")])}

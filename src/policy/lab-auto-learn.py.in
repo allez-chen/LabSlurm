@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lab_auto as a
+from lab_wait_reason import normalize
 from lab_gpu_admit import blocked
 from lab_slurm_gres import query_slurm_gres_allocations
 
@@ -92,6 +93,7 @@ def queue_snapshot():
         if not j.isdigit():
             continue
         if st == "PD":
+            reason = normalize(reason)
             pending[j] = (reason, part, gres)
             rows.append(
                 "|".join((j, uid, st, acct, submitted, part, gres, priority, limit, t, reason, tag))

@@ -164,6 +164,11 @@ class Queue(unittest.TestCase):
         )
         with patch.dict(ctx, call=lambda *args: [line, line.replace("112|PD", "113|R")]):
             rows, audit, pending = ctx["queue_snapshot"]()
+            description = "Nodes required for job are DOWN, DRAINED or reserved for jobs in higher priority partitions"
+            ctx['call'] = lambda *args: [line.replace("Resources", description)]
+            _, canonical, canonical_rows = ctx['queue_snapshot']()
+            self.assertEqual(canonical['112'][0], 'NodeResources')
+            self.assertIn('|NodeResources|', canonical_rows)
         self.assertEqual(set(rows), {"112", "113"})
         self.assertEqual(set(audit), {"112"})
         self.assertEqual(
