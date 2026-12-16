@@ -114,3 +114,40 @@ class Routing(unittest.TestCase):
             self.assertIsNone(route())
         w.JOB_ROUTES.unlink()
         self.assertEqual(route(),self.source)
+
+
+class JobNames(unittest.TestCase):
+    def setUp(self):
+        with patch.object(sys, 'path', list(sys.path)), patch.dict(
+            sys.modules, lab_email=types.ModuleType('lab_email'),
+            subscriptions=types.ModuleType('subscriptions')
+        ):
+            self.enrich = runpy.run_path(str(src / 'sender.py'))['_job_names']
+        self.ts = int(time.time())
+        fmt = lambda t: datetime.datetime.fromtimestamp(t).isoformat()
+        self.line = f'17|{fmt(self.ts-100)}|{fmt(self.ts)}|gpu|训练 A|seed=2'
+        self.event = ['17', self.ts, 'gpu']
+
+    def test_exact_attempt(self):
+        with patch('subprocess.check_output', return_value=self.line):
+            for kind in ('done', 'oom', 'cancel', 'timeout', 'error'):
+                self.assertEqual(self.enrich(kind, self.event)[-1], '训练 A|seed=2')
+            self.assertEqual(self.enrich('start', self.event), self.event)
+            for kind, offset in [('start', 100), ('idle', 10)]:
+                self.assertEqual(self.enrich(kind, ['17', self.ts-offset, 'gpu'])[-1], '训练 A|seed=2')
+            self.assertEqual(self.enrich('done', ['17', self.ts, 'other']), ['17', self.ts, 'other'])
+
+    def test_fallback_and_code(self):
+        with patch('subprocess.check_output', side_effect=OSError) as query:
+            self.assertEqual(self.enrich('code', '123456'), '123456')
+            query.assert_not_called()
+            self.assertEqual(self.enrich('done', self.event), self.event)
+        with patch('subprocess.check_output', return_value=self.line + '\n' + self.line):
+            self.assertEqual(self.enrich('done', self.event), self.event)
+
+    def test_large_batch(self):
+        with patch('subprocess.check_output', return_value=self.line + '测'*120):
+            items = self.enrich('batch', [['done', *self.event]]*200)
+        self.assertEqual(len(items), 200)
+        self.assertTrue(all(row[-1].startswith('训练') for row in items))
+        self.assertLess(len(json.dumps(items, ensure_ascii=False).encode()), 32768)

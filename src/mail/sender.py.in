@@ -3,6 +3,7 @@
 from pathlib import Path
 import json, http.client, ssl, time, hmac, os, hashlib, sys
 from contextlib import closing
+import datetime, re, subprocess
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lab_email as web
@@ -28,7 +29,7 @@ def read_health():
 
 def post(data, timeout=18):
     path = '/api/slurm/v1/storage'
-    raw = json.dumps(data, separators=(',', ':')).encode()
+    raw = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode()
     key = (Path(os.environ['CREDENTIALS_DIRECTORY']) / 'secret').read_bytes()
     ts = str(int(time.time()))
     sig = hmac.digest(key, (path + '\ndelivery\n' + ts + '\n').encode() + raw, 'sha256').hex()
@@ -64,6 +65,63 @@ def probe(timeout=5):
         return False
 
 
+def _job_names(kind, data):
+    """Enrich only authorized outbox events. Never send command lines or account data."""
+    if kind == 'code':
+        return data
+    rows = data if kind == 'batch' else [[kind, *data]]
+    ids = {row[1] for row in rows}
+    if not ids or not all(re.fullmatch(r'[0-9_+]{1,40}', job) for job in ids):
+        return data
+    try:
+        raw = subprocess.check_output(
+            ['/opt/lab-slurm/25.11.9/bin/sacct', '-XnPD', '-j', ','.join(sorted(ids)),
+             '-o', 'JobIDRaw,Start,End,NodeList,JobName%256'],
+            timeout=5, text=True, stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return data
+    records = {}
+    for line in raw.splitlines():
+        parts = line.split('|', 4)
+        if len(parts) != 5 or parts[0] not in ids:
+            continue
+        job, start, end, node, text = parts
+        name = ' '.join(''.join(c if c.isprintable() else ' ' for c in text).split())[:128]
+        try:
+            times = [int(datetime.datetime.fromisoformat(v).timestamp()) if v != 'Unknown' else None
+                     for v in (start, end)]
+        except (ValueError, OverflowError, OSError):
+            continue
+        records.setdefault((job, node), []).append((*times, name))
+
+    named = []
+    for event, job, ts, node in rows:
+        matches = []
+        for start, end, name in records.get((job, node), ()):
+            if event == 'idle':
+                match = start is not None and start <= ts and (end is None or ts <= end)
+            else:
+                match = (start if event == 'start' else end) == ts
+            if match:
+                matches.append(name)
+        item = [event, job, ts, node]
+        if len(matches) == 1 and matches[0]:
+            item.append(matches[0])
+        named.append(item)
+    if kind != 'batch':
+        return named[0][1:]
+    # Keep the existing 32 KiB signed request limit, including envelope and address.
+    while len(json.dumps(named, ensure_ascii=False, separators=(',', ':')).encode()) > 31000:
+        longest = max((len(x[4]) for x in named if len(x) == 5), default=0)
+        if longest <= 4:
+            return data
+        for row in named:
+            if len(row) == 5 and len(row[4]) > longest // 2:
+                row[4] = row[4][:longest // 2 - 1] + '…'
+    return named
+
+
 def send(ticket, addr, kind, created, data):
     try:
         result = post(
@@ -72,7 +130,7 @@ def send(ticket, addr, kind, created, data):
                 address=addr,
                 kind=kind,
                 created=created,
-                data=data,
+                data=_job_names(kind, data),
             )
         )
         if result not in ('accepted', 'duplicate'):
