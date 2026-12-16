@@ -208,6 +208,7 @@
 !/systemd/lab-pool-pressure.service.in
 !/systemd/lab-pool-pressure.timer
 !/systemd/lab-progress.service
+!/systemd/lab-progress.service.d/ada.conf.in
 !/systemd/lab-progress.socket
 !/systemd/lab-reboot-handoff.service.in
 !/systemd/lab-reboot-handoff.timer.in

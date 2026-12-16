@@ -1,0 +1,4 @@
+[Service]
+ProtectHome=tmpfs
+BindReadOnlyPaths=@@WORKER_MOUNT@@/opt/lab-slurm/bin
+UMask=0022

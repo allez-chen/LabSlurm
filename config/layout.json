@@ -2368,5 +2368,13 @@
     "path": "/etc/systemd/system/lab-progress.service",
     "source": "systemd/lab-progress.service",
     "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "worker"
+    ],
+    "path": "/etc/systemd/system/lab-progress.service.d/ada.conf",
+    "source": "systemd/lab-progress.service.d/ada.conf.in",
+    "mode": "0o644"
   }
 ]
