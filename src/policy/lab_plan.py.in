@@ -16,7 +16,7 @@ STATE = Path('/run/lab-dispatch')
 HOME = Path('/var/lib/lab-auto')
 PREFIX = b'# lab-placement-v1 '
 MAX_WAIT = 7 * 86400
-MIXED_FIT = 0.5  # Behind every homogeneous fit (1, 2) and idle card (3).
+MIXED_FIT = 0.25  # Behind every homogeneous fit (1, 2) and idle card (3).
 
 
 def parse_wait(text):
@@ -165,7 +165,8 @@ def read_fit(n, width, unit, mps, now):
             ):
                 if mode == (1 if mps else 2):
                     fit = max(fit, 2 if low else 1)
-                elif len(rest) >= 11 and rest[10] == 1 and (mode != 3 or num >= 2):
+                elif (len(rest) >= 12 and rest[10] == 1 and 0 <= rest[11] <= 50
+                      and (mode != 3 or num >= 2)):
                     fit = max(fit, MIXED_FIT)
         return fit
     except (OSError, ValueError, TypeError):

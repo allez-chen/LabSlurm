@@ -39,6 +39,8 @@ LABEL = {
     "card_limit": "账号用卡上限限制新增显卡",
     "shards_or_allocation_mismatch": "暂时无法分配所需分片",
     "incompatible_mode": "无法确认新作业的 MPS 模式",
+    "mixed_gpu_busy": "近期 GPU 平均利用率超过 50%，暂不新增异模式混跑",
+    "mixed_load_missing": "等待异模式混跑所需的 GPU 负载记录",
     "mixed_compute_mode": "未确认 GPU 处于允许混跑的默认计算模式",
     "vram": "可用显存不足，含安全余量",
     "whole_busy": "整卡已被占用",
@@ -69,6 +71,8 @@ SHARING = {
     "manual_efficiency",
     "incompatible_mode",
     "mixed_compute_mode",
+    "mixed_gpu_busy",
+    "mixed_load_missing",
 }
 NATIVE = {
     "priority": "等待更高优先级作业先调度",

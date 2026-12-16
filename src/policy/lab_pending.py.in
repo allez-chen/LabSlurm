@@ -163,6 +163,10 @@ def next_spec(job, item, now, press, disabled, estimates, fit=plan.read_fit):
         estimates=estimates,
         fit=fit,
     )
+    # Keep the initial preference for two minutes when a homogeneous fit
+    # exists. Widen afterwards so a busy compatible node cannot starve a job.
+    if elapsed < 120 and not item['prefer'] and len(nodes) > 1:
+        nodes = plan.first_pass(nodes, item, now, lambda n, *args: 0 if n in disabled else fit(n, *args))
     if set(nodes) == set(job['nodes']) and (item['whole'] or width == job['width']):
         return
     # Changing a partition is itself PENDING-only. Change GRES in the

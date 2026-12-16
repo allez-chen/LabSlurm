@@ -165,11 +165,11 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
 #define LAB_DENY(reason) { LAB_TRACE(" %d/%d:%s",t,physical,reason); continue; }
     for(int i=0;i<slots;i++){
         unsigned host_mb=0, left_mb=0, sampled_mb=0;
-        int bw=-1,cpu=-1,total=0,reason=0,physical=i,src=0,load_state=0,compute_default=0;
+        int bw=-1,cpu=-1,total=0,reason=0,physical=i,src=0,load_state=0,compute_default=0,mixed_gpu=-1;
         unsigned int sig=0;
         int t,shards,n,mode,free_mb,w,limit,sm,avg_w=-1,avg_sm=-1,low=0;
         row=strtok_r(NULL,"\n",&save);
-        if(!row || sscanf(row,"%d %d %d %d %d %d %d %d %u %d %d %d %d %d %d %d %d %d %d %u %u %u %d",&t,&shards,&n,&mode,&free_mb,&w,&limit,&sm,&sig,&avg_w,&avg_sm,&low,&bw,&cpu,&total,&reason,&physical,&src,&load_state,&host_mb,&left_mb,&sampled_mb,&compute_default)<8 || t!=i){info("lab-placement job=%u node=%s reject=bad_snapshot",job->job_id,node);return -1;}
+        if(!row || sscanf(row,"%d %d %d %d %d %d %d %d %u %d %d %d %d %d %d %d %d %d %d %u %u %u %d %d",&t,&shards,&n,&mode,&free_mb,&w,&limit,&sm,&sig,&avg_w,&avg_sm,&low,&bw,&cpu,&total,&reason,&physical,&src,&load_state,&host_mb,&left_mb,&sampled_mb,&compute_default,&mixed_gpu)<8 || t!=i){info("lab-placement job=%u node=%s reject=bad_snapshot",job->job_id,node);return -1;}
         if(!(allowed & (1U<<i))) LAB_DENY("card_limit")
         if(mode<0) LAB_DENY(reason==1?"disk":reason==2?"legacy":reason==3?"exclusive_hold":"process_mismatch")
         if(mode>3 || (mode==3 && n<2) || n<0 || shards<0 || limit<=0 || w<0 || sm<0 || sm>100 || free_mb<0 || !lab_present(sg,t)) LAB_DENY("invalid_or_unavailable")
@@ -222,6 +222,9 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
              * group needs 2 minutes for ordinary sharing and 5 for overflow.
              * Only a fresh matching forecast can bridge that gap for #4. */
             if(!sig || observed>now || now-observed>25 || w<=0) LAB_DENY("load_missing")
+            /* Field 24 is ceil(time-weighted GPU percent), not the short ranking average. */
+            if(mixed && mixed_gpu>50) LAB_DENY("mixed_gpu_busy")
+            if(mixed && mixed_gpu<0 && load_state==1) LAB_DENY("mixed_load_missing")
             if(load_state==2) LAB_DENY("load_warmup")
             if(load_state==3) LAB_DENY("load_cpu")
             if(load_state==4) LAB_DENY("load_gpu")
@@ -275,7 +278,9 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
             bonus=3000.0;
         double rank=bonus+300*space+250*power+2*(100-sm)+150*dram+100*host;
         if(claim>=0)rank+=10000.0;
-        if(mixed)rank-=20000.0;
+        /* Never let packing incentives promote mixing. In the last tier prefer
+         * lower sustained load and fewer incumbents, retaining retry precedence. */
+        if(mixed)rank-=40000.0+bonus+10.0*mixed_gpu+100.0*n;
         LAB_TRACE(" %d/%d:score=%.2f,free=%.3f,W=%d/%d,sm=%d,bw=%d,src=%d,cpu=%d,low=%d,retry=%d,mix=%d",t,physical,rank,space,w,limit,sm,bw,src,cpu,low,claim>=0,mixed)
         /* Mixed cards form the last tier even if packing or retry points
          * are large. Still rank by least contention within that tier. */

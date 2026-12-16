@@ -242,6 +242,8 @@ def qualify(d, rows, ts, now, old, committed):
                 updated[key] = dict(
                     samples=history,
                     stats=stats,
+                    # Round up so even 50.01% fails the inclusive mixed-mode cap.
+                    mixed_gpu=math.ceil(values[1]) if values else -1,
                     low=low,
                     status=status,
                     ram=[total_mib, left_mib, committed[0]],
@@ -268,7 +270,7 @@ def low_window(n, d, rows, ts, now, committed):
         old = {}
     output, data = qualify(d, rows, ts, now, old, committed)
     publish(path.name, json.dumps(data, separators=(',', ':')))
-    return output, {k.split(':', 1)[0]: (v['status'], *v['ram']) for k, v in data.items()}
+    return output, {k.split(':', 1)[0]: (v['status'], *v['ram'], v['mixed_gpu']) for k, v in data.items()}
 
 
 def pct(x):
@@ -330,8 +332,9 @@ def main():
             rows = [
                 (
                     *extra(r, byidx[r[0]], alloc.get((n, r[0]), {}), d, blocked),
-                    *status.get(byidx[r[0]]['uuid'], (0, 0, 0, 0)),
+                    *status.get(byidx[r[0]]['uuid'], (0, 0, 0, 0, -1))[:4],
                     int(byidx[r[0]].get('compute_default') is True),
+                    status.get(byidx[r[0]]['uuid'], (-1,))[-1],
                 )
                 for r in rows
             ]

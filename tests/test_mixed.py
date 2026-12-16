@@ -45,23 +45,57 @@ class Test(unittest.TestCase):
             self.assertEqual(next(iter(old.values()))['status'],2 if i<8 else 1)
             self.assertEqual(rows[0][-1],int(i==20))
         self.assertEqual(admission([[i*15,10,80,70,30] for i in range(21)])[0],4)
+    def test_time_weighted_mixed_threshold(self):
+        row = (0, 4, 2, 1, 26000, 80, 300, 35, 33, 60, 50)
+        g = dict(slurm_idx=0, uuid='x', mem_total_mib=32000, mem_used_mib=6000)
+        d = dict(gpus=[g], host_metrics=dict(cpu_pct=42, interval_s=15),
+                 mem_avail_gib=110, mem_total_gib=120)
+        for value, expected in ((50, 50), (50.01, 51), (79, 79)):
+            old = {}
+            g['util_gpu'] = value
+            for t in range(0, 121, 15):
+                d['host_metrics']['sampled_at'] = t
+                _, old = qualify(d, [row], t, t, old, (1024, 8, {}))
+                slot = next(iter(old.values()))
+                self.assertEqual(slot['mixed_gpu'], -1 if t < 120 else expected)
+            self.assertEqual(slot['status'], 1)
+
+    def test_pending_homogeneous_preference_expires(self):
+        import lab_pending
+        a, b = 'gpua', 'gpub'
+        item = dict(prefer='', wait=0, widths={a:3,b:3}, unit=4, whole=False, mps=True)
+        job = dict(priority=5, start=100, width=3, nodes=[a,b])
+        def fit(node, *args):
+            return plan.MIXED_FIT if node == a else 1
+        self.assertEqual(lab_pending.next_spec(job,item,219,{},set(),{},fit),
+                         ['Partition='+plan.PART[b]])
+        self.assertIsNone(lab_pending.next_spec(job,item,220,{},set(),{},fit))
+        self.assertIsNone(lab_pending.next_spec(job,item,110,{},{b},{},fit))
+
     def test_fit(self):
         with tempfile.TemporaryDirectory() as root,patch.object(plan,'STATE',Path(root)):
-            def fit(mode,default=1,load=1,mps=True):
-                (Path(root)/'gpua.slots').write_text(f'v1 101 100 1\n0 2 2 {mode} 26000 100 300 20 32 100 20 0 10 15 32000 0 0 1 {load} 128000 89000 0 {default}\n')
+            def fit(mode,default=1,load=1,mps=True,avg=20):
+                (Path(root)/'gpua.slots').write_text(f'v1 101 100 1\n0 2 2 {mode} 26000 100 300 20 32 100 20 0 10 15 32000 0 0 1 {load} 128000 89000 0 {default} {avg}\n')
                 return plan.read_fit('gpua',2,4,mps,102)
             self.assertEqual(fit(1),1)
-            self.assertEqual(fit(2),.5)
-            self.assertEqual(fit(1,mps=False),.5)
-            self.assertEqual(fit(3),.5)
+            self.assertEqual(fit(2),plan.MIXED_FIT)
+            self.assertEqual(fit(1,mps=False),plan.MIXED_FIT)
+            self.assertEqual(fit(3),plan.MIXED_FIT)
             self.assertEqual(fit(2,default=0),0)
             self.assertEqual(fit(3,load=2),0)
             self.assertEqual(fit(3,load=4),0)
             self.assertEqual(fit(-1),0)
+            self.assertEqual(fit(2,avg=50),plan.MIXED_FIT)
+            self.assertEqual(fit(2,avg=51),0)
+            self.assertEqual(fit(1,mps=False,avg=51),0)
+            self.assertEqual(fit(3,avg=51),0)
+            self.assertEqual(fit(2,avg=''),0)
+            self.assertEqual(fit(1,avg=79),1)
+            self.assertEqual(fit(2,mps=False,avg=79),1)
     def test_widen(self):
         a,b='gpua','gpub'
         q=dict(prefer='',wait=0,widths={a:3,b:3},unit=4,whole=False,mps=True)
-        f=lambda site,*rest: .5 if site==a else 1
+        f=lambda site,*rest: plan.MIXED_FIT if site==a else 1
         self.assertEqual(plan.first_pass([a,b],q,100,f),[b])
         self.assertEqual(plan.first_pass([a],q,100,f),[a])
         self.assertEqual(plan.select(q,100,1,current=3,fit=f),([a,b],3))
