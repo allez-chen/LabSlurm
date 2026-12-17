@@ -191,9 +191,11 @@ def remaining(job, start, now, estimates):
     if minutes:
         parts.append(f'{minutes} 分钟')
     text = ' '.join(parts) if seconds >= 60 else '不足 1 分钟'
-    hint = '' if row.get('low_confidence') is False else (
-        '<span class="td-sub eta-warning">高偏差</span>'
-    )
+    hint = ''
+    if row.get('has_progress') is True or row.get('method') == 'progress':
+        hint = '<span class="td-sub eta-warning">中偏差</span>'
+    elif row.get('low_confidence') is not False:
+        hint = '<span class="td-sub eta-warning">高偏差</span>'
     return f'<span class="lab-timing">{text}</span>{hint}'
 
 

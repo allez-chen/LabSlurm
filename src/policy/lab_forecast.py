@@ -105,10 +105,9 @@ def conditional(rows, age, skip):
     return n, completed, curve
 
 
-def _progress_signal(points, start, now):
-    """Use only recent, increasing wall-clock observations for this incarnation."""
+def _progress_rows(points, start, now):
     if not isinstance(points, list) or not points:
-        return None
+        return []
     if any(
         not isinstance(p, list)
         or len(p) != 3
@@ -117,8 +116,14 @@ def _progress_signal(points, start, now):
         or p[2] == 0
         for p in points
     ):
-        return None
-    rows = [p for p in points if max(start, now - 1800) <= p[0] <= now]
+        return []
+    return [p for p in points if max(start, now - 1800) <= p[0] <= now]
+
+
+
+def _progress_signal(points, start, now):
+    """Use only recent, increasing wall-clock observations for this incarnation."""
+    rows = _progress_rows(points, start, now)
     if len(rows) < 3 or now - rows[-1][0] > 120 or rows[-1][0] - rows[0][0] < 60:
         return None
     last, current, total = rows[-1]
@@ -216,6 +221,8 @@ def forecast(job, start, now, deadline, groups, pools, points=(), matched=None):
         eta=now + min(remaining, cap),
         capped=remaining >= cap,
         low_confidence=weak,
+        # Display only. Never change confidence used for scheduling.
+        has_progress=bool(_progress_rows(points, start, now)),
         slowdown=1.0 if method == 'progress' else round(slowdown, 3),
         prob=[1.0 if h >= cap else round(p, 5) for h, p in zip(HORIZONS, probs)],
     )

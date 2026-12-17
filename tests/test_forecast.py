@@ -102,6 +102,10 @@ class Forecast(unittest.TestCase):
         self.assertEqual(exact['eta'], 500)
         self.assertTrue(estimate('exact:x', [500] * 6, 450)['capped'])
         points = [[60 * i, i, 20] for i in range(6)]
+        self.assertTrue(f._progress_rows([[50, 1, 100]], 50, 200))
+        self.assertFalse(f._progress_rows([[49, 1, 100]], 50, 200))
+        self.assertFalse(f._progress_rows([[50, 1, 100]], 50, 1900))
+        self.assertTrue(f.forecast('a', 0, 120, 2000, [], {}, points[:3])['has_progress'])
         self.assertTrue(f.forecast('a', 0, 120, 2000, [], {}, points[:3])['low_confidence'])
         self.assertFalse(f.forecast('a', 0, 300, 2000, [], {}, points)['low_confidence'])
 

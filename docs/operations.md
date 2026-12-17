@@ -186,7 +186,7 @@ PY
 
 在计算节点启用 `lab-progress.socket`，服务按需启动并核对本机批作业 cgroup。新提交的 Python 任务由 `lab-submit` 提供 `/usr/libexec/lab-fast-logs/lab_slurm.py`，普通 CUDA、MPS 和关闭日志暂存的作业使用同一接口。若包装器清除了 `PYTHONPATH`，请在训练入口恢复该目录。使用 Python 隔离模式时可在入口显式添加这个受信任的路径。集群外运行代码可选择仅在存在 `SLURM_JOB_ID` 时导入。
 
-全局 rank 0 在每次更新后调用 `lab_slurm.progress(completed, total)`，使用整个作业的累计值，满足 `0 <= completed <= total <= 10**15` 且总量大于零。返回 True 仅表示已启动异步发送。限频、无效计数、非主进程或没有作业号时返回 False。无需重试或同步等待。非 Python 作业可使用 `/opt/lab-slurm/bin/lab-progress CURRENT TOTAL`。采样不足或过期时沿用历史预测，不扫描训练日志。
+全局 rank 0 在每次更新后调用 `lab_slurm.progress(completed, total)`，使用整个作业的累计值，满足 `0 <= completed <= total <= 10**15` 且总量大于零。返回 True 仅表示已启动异步发送。限频、无效计数、非主进程或没有作业号时返回 False。无需重试或同步等待。非 Python 作业可使用 `/opt/lab-slurm/bin/lab-progress CURRENT TOTAL`。采样不足或过期时沿用历史预测，不扫描训练日志。本次运行近 30 分钟内有进度回执且存在剩余时间估计时，网页统一显示“中偏差”，调度仍使用原始置信度。
 
 失败重试预留不会把整张卡从候选列表剔除。每张卡的预计释放时刻取运行作业最晚预计结束时间和同卡所有有效预留最晚到期时间中的较晚者。时间相同优先选择任务少、已用分片比例低的卡。存量进程保护占位仍会排除整张卡。重试成功后，调度器会根据新作业重算目标。排队页展示同卡预留的到期时间，不能将此时间当作整卡作业的启动承诺。
 
