@@ -106,3 +106,29 @@ class Reporting(unittest.TestCase):
                 with server.accept()[0] as peer:
                     self.assertEqual(peer.recv(80), b'42 5 20')
                     peer.sendall(b'1')
+
+
+class Receipt(unittest.TestCase):
+    def test_receipt(self):
+        from unittest.mock import patch
+        sys.path.insert(0, str(Path(__file__).resolve().parent / 'source'))
+        import lab_update as u
+        import re
+        uid = re.search(r"uid != '([0-9]+)'", Path(u.__file__).read_text())[1]
+        node = next(iter(u.plan.PART))
+        raw = f'17|{uid}|u_alice|R|{node}|date|LAB_OWNER=alice;LAB_TARGET=auto;'
+        points = [[800,1,99]]
+        sample = dict(ts=999,items={'_progress':{'17':points}})
+        with patch.object(u,'run',return_value=raw), patch.object(u.time,'time',return_value=1000), \
+             patch.object(u.pending,'epoch',return_value=850), patch.object(Path,'read_text') as read:
+            with self.assertRaises(u.Refused):
+                u.progress_status('17','bob')
+            read.assert_not_called()
+            for row,status in [(None,'no_samples'),([890,2,99],'received'),([950,3,99],'advancing')]:
+                if row:
+                    points.append(row)
+                read.return_value = json.dumps(sample)
+                self.assertEqual(u.progress_status('17','alice')['status'],status)
+            sample['ts']=400
+            read.return_value=json.dumps(sample)
+            self.assertEqual(u.progress_status('17','alice')['status'],'unavailable')

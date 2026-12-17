@@ -372,6 +372,58 @@ def transact(owner, before, after, audit):
     raise Refused('Verification failed. Previous allocation restored.')
 
 
+def progress_status(job, owner):
+    """Read only the current attempt of a managed job owned by this broker caller."""
+    from pathlib import Path
+    from lab_forecast import progress
+
+    if not edit.JID.fullmatch(job):
+        raise Refused('Invalid job')
+    raw = run('squeue', '-h', '-j', job, '-o', '%i|%U|%a|%t|%N|%S|%k')
+    fields = raw.strip().split('|')
+    if len(fields) != 7:
+        raise Refused('No unique active job')
+    j, uid, account, state, node, started, tag = fields
+    if (j != job or uid != '@@DISPATCH_UID@@' or 'LEGACY_HOLD=' in tag
+            or account not in identity.accounts('u_' + owner.lower())
+            or identity.dispatch_owner('--comment=' + tag) != owner):
+        raise Refused('Not your managed job')
+    result = dict(job=j, state=state, status='not_running')
+    if state != 'R':
+        return result
+    start = pending.epoch(started)
+    if node not in plan.PART or not start:
+        raise Refused('Unknown execution node or start')
+    result.update(node=node, start=started, status='unavailable')
+    now = int(time.time())
+    try:
+        feed = json.loads((Path('/run/lab-private-ram') / (node + '.json')).read_text())
+        if not -3 <= now - feed['ts'] <= 60:
+            return result
+        points = feed['items']['_progress'].get(j, [])
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return result
+    if not isinstance(points,list) or any(
+        not isinstance(p,list) or len(p)!=3 or not all(type(v) is int for v in p)
+        or not 0 <= p[1] <= p[2] <= 10**15 or not p[2] for p in points
+    ):
+        return result
+    rows = [p for p in points if start <= p[0] <= now]
+    result.update(samples=len(rows), status='no_samples')
+    if rows:
+        stamp, current, total = rows[-1]
+        status = 'received'
+        if now - stamp > 120:
+            status = 'stale'
+        elif len(rows) >= 2:
+            t, prev, target = rows[-2]
+            if target == total and prev < current and 0 < stamp - t <= 180:
+                status = 'advancing'
+        result.update(status=status, current=current, total=total, last_epoch=stamp,
+                      age_s=now-stamp, eta_s=progress(rows,start,now))
+    return result
+
+
 def handle(origin, login, uid, owner, text, log):
     audit = dict(operation='update', source=origin, actor=login, uid=uid, started=time.time())
     rc = 1
@@ -386,6 +438,11 @@ def handle(origin, login, uid, owner, text, log):
             )
         ):
             raise Refused('Invalid update arguments')
+        if len(args) == 2 and args[0] == '--progress-status':
+            audit.update(operation='progress-status', job=args[1])
+            print(json.dumps(progress_status(args[1], owner)))
+            rc = 0
+            return rc
         opts = edit.parse(args)
         audit.update(job=opts.job, preview=opts.dry_run)
         with edit.lock(opts.job):

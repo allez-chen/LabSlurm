@@ -287,7 +287,7 @@ def main():
     )
     args = p.parse_args()
     print(
-        '[lab-submit] Training: check progress reporting before every run. Verify delivery after start. '
+        '[lab-submit] Training: check progress reporting before every run. Verify delivery after start: /opt/lab-slurm/bin/lab-progress --status JOB_ID (expect advancing). '
         'See http://@@VIP@@/llms.txt',
         file=sys.stderr,
     )
