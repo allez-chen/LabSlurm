@@ -203,6 +203,20 @@ def elastic_price(n, j, a, start, t, w, now, price, pts, cache):
         return price, pts
 
 
+def original_shards(t, job, node, start, recorded, markers):
+    """sacct can omit AdminComment. Match a live first-attempt loan by epoch and node."""
+    from lab_vram_loan import parse
+    state, restarts, live = markers.get(job, ('', 0, ''))
+    tag = recorded if recorded.startswith('lv1:') else live
+    loan = parse(job, tag)
+    if (loan and loan['node'] == node and loan['submit'] <= start <= loan['until'] + 120
+            and (tag == recorded or (state != 'PD' and restarts == 0))
+            and str(t.get('gres/shard')) == str(loan['width'] - 1)):
+        # Use the original price but keep Slurm's native billing for QoS.
+        return dict(t, **{'gres/shard': str(loan['width'])})
+    return t
+
+
 def collect(ctx, now, alloc, prev):
     import lab_cpu
 
@@ -223,6 +237,12 @@ def collect(ctx, now, alloc, prev):
         '-o',
         'JobIDRaw,Start,End,State,AllocTRES,Account,QOS,NodeList,ElapsedRaw,Partition,AdminComment,JobName',
     )
+    import lab_vram_loan
+    try:
+        markers = lab_vram_loan.tokens()
+    except (OSError, subprocess.SubprocessError):
+        logging.warning('Live VRAM loan metadata unavailable, using accounting records')
+        markers = {}
     history = {}
     holds = set()
     for x in df.splitlines():
@@ -231,15 +251,7 @@ def collect(ctx, now, alloc, prev):
             holds.add(j)
         if n not in PART or not j.isdigit() or not epoch(start):
             continue
-        alloc_tres = tres(t)
-        if admin.startswith('lv1:'):
-            from lab_vram_loan import parse
-            loan = parse(j, admin)
-            if (loan and loan['node'] == n and
-                    str(alloc_tres.get('gres/shard')) == str(loan['width'] - 1)):
-                # Keep the original GPU price; native billing is still the
-                # smaller physical GRES allocation used for QoS conversion.
-                alloc_tres['gres/shard'] = str(loan['width'])
+        alloc_tres = original_shards(tres(t), j, n, epoch(start), admin, markers)
         history[j] = (epoch(start), epoch(end), st, alloc_tres, a, q, n, part)
     current = {}
     starts = {}

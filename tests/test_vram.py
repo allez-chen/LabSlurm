@@ -202,3 +202,15 @@ class RealLoans(unittest.TestCase):
                 self.assertEqual(v.stable(r,r['last']),diff==0)
             self.assertFalse(v.stable(r,r['last']+46))
             self.assertFalse(v.stable(dict(r, observed_since=200),r['last']))
+
+    def test_missing_accounting_comment(self):
+        import lab_billing as billing
+        allocation = {'gres/shard':'2','billing':'25'}
+        def billed(start=1700000120, node='gpua'):
+            return billing.original_shards(allocation,'27',node,start,'',self.jobs)
+        self.assertEqual(billed(),{'gres/shard':'3','billing':'25'})
+        self.assertEqual(billed(node='gpub'),allocation)
+        self.assertEqual(billed(start=1699999900),allocation)
+        self.assertEqual(billed(start=1700000900),allocation)
+        self.jobs['27']=('R',1,self.tag)
+        self.assertEqual(billed(),allocation)
