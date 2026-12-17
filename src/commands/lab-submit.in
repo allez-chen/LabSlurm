@@ -286,6 +286,11 @@ def main():
         '--strict', dest='strict_node', choices=sorted(NODE_META), help='Strict node, same as -w'
     )
     args = p.parse_args()
+    print(
+        '[lab-submit] Training: check progress reporting before every run. Verify delivery after start. '
+        'See http://@@VIP@@/llms.txt',
+        file=sys.stderr,
+    )
     if sum(bool(v) for v in (args.prefer, args.nodelist, args.strict_node)) > 1:
         p.error('Choose one of --prefer, -w, --strict')
     if args.prefer_wait is not None and not args.prefer:
