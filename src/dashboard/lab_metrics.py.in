@@ -155,7 +155,7 @@ def gpu_memory_meter(g, valid):
         return dual_meter(actual, total, None, "Slurm 分配数据待核对")
     used = shards if slot.get("exclusive") else slot.get("used_shards", 0)
     reason = (
-        "整卡存量保护" if slot.get("hold_jids") else "整卡独占" if slot.get("exclusive") else "分片分配"
+        "整卡保护" if slot.get("hold_jids") else "整卡独占" if slot.get("exclusive") else "分片分配"
     )
     tip = f"Slurm {reason} · 已提交 {used}/{shards} 片，折合约 {total*used/shards:.1f} GiB · 按分片比例折算"
     return dual_meter(actual, total, 100 * used / shards, tip)

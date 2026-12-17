@@ -1405,7 +1405,7 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
             else " · 未发现占用资源的用户作业，等待维护检查"
         )
         bypass_tip = (
-            "；排空期允许临时绕过 Slurm 直连本机空闲卡启动（升级期间不重启宿主机、不终止非 Slurm 进程，升级恢复后自动纳入存量保护）。"
+            "；排空期允许临时绕过 Slurm 直连本机空闲卡启动（升级期间不重启宿主机、不终止非 Slurm 进程，升级恢复后自动纳入整卡保护）。"
             if is_upgrade_drain
             else ""
         )
@@ -1506,7 +1506,7 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
                 all_users = sorted(
                     {identity_label(resolve_proc_user(x, job_users)[0], n) for x in active_procs}
                 )
-                badge = f'<span class="chip err" title="{html.escape(tip)}"><span class="dot err"></span>Slurm+存量混跑 · {html.escape(", ".join(all_users))} ({len(active_procs)}进程)</span>{cg_tag}'
+                badge = f'<span class="chip err" title="{html.escape(tip)}"><span class="dot err"></span>Slurm 与非 Slurm 混跑 · {html.escape(", ".join(all_users))} ({len(active_procs)}进程)</span>{cg_tag}'
             elif slr:
                 by_owner = {}
                 bare_owners = []
@@ -1527,7 +1527,7 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
             elif active_leg:
                 users = sorted({identity_label(x["user"], n) for x in active_leg})
                 cnt_s = f" ({len(active_leg)}进程)" if len(active_leg) > 1 else ""
-                badge = f'<span class="chip warn" title="{html.escape(tip)}"><span class="dot warn"></span>存量保护 · {html.escape(",".join(users))}{cnt_s}</span>{cg_tag}'
+                badge = f'<span class="chip warn" title="{html.escape(tip)}"><span class="dot warn"></span>非 Slurm 任务 · {html.escape(",".join(users))}{cnt_s}</span>{cg_tag}'
             else:
                 gc_mode = (g.get("colocate") or {}).get("mode", "idle")
                 if gc_mode == "retry":
@@ -1588,7 +1588,7 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
                     '<span class="chip neutral"><span class="dot neutral"></span>启动检测中</span>'
                 )
             else:
-                par_cell = '<span class="chip neutral"><span class="dot neutral"></span>未开启 · 存量保护</span>'
+                par_cell = '<span class="chip neutral"><span class="dot neutral"></span>未开启 · 整卡保护</span>'
 
             for identifier in sorted({str(proc.get("job_id")) for proc in slr}):
                 if identifier in alert_jobs:
@@ -1720,7 +1720,7 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
   <div class="kpi-cell"><div class="kpi-label"><span class="dot ok"></span>空闲可分配</div><div class="kpi-val num">{free_gpus}</div><div class="kpi-foot">可直接申请单卡或 MPS 分片</div></div>
   <div class="kpi-cell"><div class="kpi-label"><span class="dot ok"></span>MPS 可拼卡运行中</div><div class="kpi-val num">{mps_open_gpus}</div><div class="kpi-foot num">共余 {mps_open_shards} 个 MPS 并行分片</div></div>
   <div class="kpi-cell"><div class="kpi-label"><span class="dot info"></span>Slurm 占用中</div><div class="kpi-val num">{slurm_gpus}</div><div class="kpi-foot"><a href="/jobs" style="text-decoration:none">查看作业队列 ({len(real_jobs)})</a></div></div>
-  <div class="kpi-cell"><div class="kpi-label"><span class="dot warn"></span>存量保护中</div><div class="kpi-val num">{legacy_gpus}</div><div class="kpi-foot">自动防撞卡占位保护</div></div>
+  <div class="kpi-cell"><div class="kpi-label"><span class="dot warn"></span>非调度占用</div><div class="kpi-val num">{legacy_gpus}</div><div class="kpi-foot">自动防撞卡占位保护</div></div>
 </div>
 {''.join(node_cards)}
 {history_card}
@@ -2038,7 +2038,7 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
   <div class="kpi-cell"><div class="kpi-label"><span class="dot info"></span>运行中作业 (R)</div><div class="kpi-val num">{run_cnt}</div><div class="kpi-foot">当前正在执行的用户 Slurm 作业</div></div>
   <div class="kpi-cell"><div class="kpi-label"><span class="dot warn"></span>排队等待中 (PD)</div><div class="kpi-val num">{pd_cnt}</div><div class="kpi-foot">{'全队列按当前优先级排位，实际启动还取决于资源匹配' if mine_mode and pd_cnt else '按 Fair-Share 与节点余量自动派发'}</div></div>
   <div class="kpi-cell"><div class="kpi-label"><span class="dot ok"></span>MPS 并行作业</div><div class="kpi-val num">{mps_cnt}</div><div class="kpi-foot">已启用跨用户共享 MPS 与显存硬隔离</div></div>
-  <div class="kpi-cell"><div class="kpi-label"><span class="dot neutral"></span>系统存量保护占位</div><div class="kpi-val num">{len(hold_jobs)}</div><div class="kpi-foot">已自动从下方用户队列折叠</div></div>
+  <div class="kpi-cell"><div class="kpi-label"><span class="dot neutral"></span>整卡保护占位</div><div class="kpi-val num">{len(hold_jobs)}</div><div class="kpi-foot">已自动从下方用户队列折叠</div></div>
 </div>
 {views.panels(job_rows)}
 {recent_html}
