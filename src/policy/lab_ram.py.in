@@ -130,8 +130,15 @@ def sample(node=None):
             print('idle sample unavailable', type(e).__name__, flush=True)
     try:
         points = json.loads(Path('/run/lab-progress/points.json').read_bytes())
-        out['_progress'] = {j: points[j] for j in groups if j in points
-                            and 0 <= time.time() - points[j][-1][0] <= 120}
+        # Keep one stale receipt for the owner, never enough to generate an ETA.
+        out['_progress'] = {}
+        now = time.time()
+        for j in groups:
+            rows = points.get(j)
+            if rows:
+                age = now - rows[-1][0]
+                if 0 <= age <= 1800:
+                    out['_progress'][j] = rows if age <= 120 else rows[-1:]
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         pass
     return out

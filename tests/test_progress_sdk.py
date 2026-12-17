@@ -129,6 +129,11 @@ class Receipt(unittest.TestCase):
                     points.append(row)
                 read.return_value = json.dumps(sample)
                 self.assertEqual(u.progress_status('17','alice')['status'],status)
+            points[:] = [[870, 2, 99]]
+            read.return_value = json.dumps(sample)
+            stale = u.progress_status('17','alice')
+            self.assertEqual(stale['status'], 'stale')
+            self.assertIsNone(stale['eta_s'])
             sample['ts']=400
             read.return_value=json.dumps(sample)
             self.assertEqual(u.progress_status('17','alice')['status'],'unavailable')
