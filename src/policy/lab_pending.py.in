@@ -3,6 +3,8 @@
 from pathlib import Path
 import datetime as dt
 import fcntl
+import hashlib
+import hmac
 import os
 import re
 import socket
@@ -127,6 +129,40 @@ def read_plan(row, secret):
             return None
         return item
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
+
+
+def loan_plan(row, secret):
+    """A static lab-submit job has no placement line. Never widen its targets."""
+    item = read_plan(row, secret)
+    if item:
+        return item
+    j = row['id']
+    width = row['width']
+    if (not re.fullmatch('[1-9][0-9]{0,8}', j) or width < 2 or not row['nodes']
+            or row['reason'] not in RESOURCE_REASONS or ';LAB_MPS=1;' not in row['tag']
+            or ';LAB_AUTO=1;' not in row['tag']):
+        return None
+    budget = re.search(r';LAB_VRAM=([1-9][0-9]?);',row['tag'])
+    if not budget or any(n not in plan.HARDWARE or width*4 >= plan.HARDWARE[n][0]
+                         or plan.expected(n,4,int(budget[1]),False) != width for n in row['nodes']):
+        return None
+    # Verify the MAC over the opaque dispatch envelope. Never decrypt the
+    # application command. A malformed signed placement must not fall back.
+    path = SPOOL / ('hash.' + j[-1]) / ('job.' + j) / 'script'
+    try:
+        with path.open('rb') as f:
+            lines = f.read(121001).rstrip(b'\x00\n').splitlines()
+            if f.read(1) or len(lines) != 2 or lines[0] != b'#!/usr/bin/env bash':
+                return None
+        m = re.fullmatch(rb'exec /usr/libexec/lab-dispatch-suid (gAAAA[A-Za-z0-9_=-]+) ([a-f0-9]{64})', lines[1])
+        if not m or not hmac.compare_digest(hmac.new(secret,m[1],hashlib.sha256).hexdigest(), m[2].decode()):
+            return None
+        if lab_edit.admin(j) not in ('', '(null)'):
+            return None
+        return dict(widths=dict.fromkeys(row['nodes'],width), unit=4, whole=False, mps=True,
+                    prefer='', wait=0, static_mac=m[2].decode())
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
 
@@ -488,7 +524,8 @@ def _amend(job, spec, secret, submitted_plan, retries):
         fresh[0][k] != job[k] for k in ('id', 'start', 'owner', 'tag', 'width', 'nodes')
     ):
         return 'changed'
-    if fresh[0]['priority'] == 0 or read_plan(fresh[0], secret) != submitted_plan:
+    verify = loan_plan if submitted_plan.get('static_mac') else read_plan
+    if fresh[0]['priority'] == 0 or verify(fresh[0], secret) != submitted_plan:
         return 'changed'
     # A partition/GRES update never changes a running allocation.
     proc = subprocess.run(

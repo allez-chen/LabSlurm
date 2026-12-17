@@ -167,6 +167,14 @@ class RealLoans(unittest.TestCase):
             self.assertFalse(ok())
             r[key]=old
         live['31']['submitted']=99
+        self.assertTrue(ok())
+        req['start']=90
+        self.assertTrue(ok())
+        self.assertFalse(ok(t=99))
+        req['start']=1090
+        self.assertFalse(ok())
+        req['start']=90
+        live['31']['submitted']=0
         self.assertFalse(ok())
 
     def test_pressure_above_original_allowance(self):

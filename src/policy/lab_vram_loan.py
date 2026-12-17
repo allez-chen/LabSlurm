@@ -133,7 +133,7 @@ def stable(row, now):
 def eligible(row, req, live, report, status, since, now):
     j = req['id']
     if (row['reasons'] or not req.get('mps') or req['width'] < 2
-            or req['start'] < since or req['start'] + 60 > now or not req['priority']
+            or not 0 < since <= now or not 0 < req['start'] <= now - 60 or not req['priority']
             or row['request'] != req['width'] * 4096
             or row['reserved'] + row['request'] != (round(row['capacity'] / 4096) + 1) * 4096
             or row['worst_free'] < 4096 or row['samples'] < 300):
@@ -146,7 +146,7 @@ def eligible(row, req, live, report, status, since, now):
         resident = report['active'].get(peer, {})
         p = live.get(peer, {})
         if (status.get(peer) not in [('R', 0, '(null)'), ('R', 0, '')]
-                or not p.get('submitted') or p['submitted'] < since or p.get('st') != 'R'
+                or not 0 < p.get('submitted', 0) <= p.get('start', 0) or p.get('st') != 'R'
                 or p.get('start') != resident.get('start') or not stable(resident, now)
                 or p.get('node') != row['node'] or not p.get('mps')
                 or resident.get('oom') or resident.get('rising')
@@ -194,7 +194,7 @@ def dispatch(now, pending, live, report, ram, queue, replay):
         n, j = row['node'], req['id']
         if req['reason'] not in pending.RESOURCE_REASONS:
             continue
-        item = pending.read_plan(req, key)
+        item = pending.loan_plan(req, key)
         if (not item or item['whole'] or not item['mps'] or item['unit'] != 4
                 or set(item['widths'].values()) != {req['width']}
                 or any(req['width']*4 >= pending.plan.HARDWARE[h][0] for h in item['widths'])

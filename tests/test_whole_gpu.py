@@ -222,6 +222,25 @@ class Whole(unittest.TestCase):
             self.assertEqual(list(pending.shard_targets([dict(y,start=start)],now,cards,{},
                                                         accruing=selected)), ['43'])
 
+    def test_static_signed_job_is_loan_only_and_pinned(self):
+        import hashlib, hmac
+        job = dict(self.job, width=2, tag='LAB_OWNER=x;LAB_MPS=1;LAB_VRAM=8;LAB_AUTO=1;')
+        body = b'gAAAAfixture'
+        mac = hmac.new(b'key',body,hashlib.sha256).hexdigest().encode()
+        script = b'#!/usr/bin/env bash\nexec /usr/libexec/lab-dispatch-suid '+body+b' '+mac+b'\n\0'
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pending,'SPOOL',Path(tmp)), patch.object(
+                pending.lab_edit,'admin',return_value='(null)'):
+            p = Path(tmp)/'hash.2/job.42/script'
+            p.parent.mkdir(parents=True)
+            p.write_bytes(script)
+            self.assertIsNone(pending.read_plan(job,b'key'))
+            self.assertEqual(pending.loan_plan(job,b'key')['widths'],{'gpub':2})
+            self.assertIsNone(pending.loan_plan(job,b'wrong'))
+            self.assertIsNone(pending.loan_plan(dict(job,width=3),b'key'))
+            self.assertIsNone(pending.loan_plan(dict(job,reason='Dependency'),b'key'))
+            p.write_bytes(script.replace(b'\nexec ',b'\n# lab-placement-v1 invalid\nexec '))
+            self.assertIsNone(pending.loan_plan(job,b'key'))
+
     def test_shard_wait_threshold_and_packing(self):
         cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
         cards = {k:v for k,v in cards.items() if k[0]=='gpua'}
