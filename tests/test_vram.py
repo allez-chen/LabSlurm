@@ -159,6 +159,12 @@ class RealLoans(unittest.TestCase):
         resident['last']=1100
         self.assertFalse(ok(worst_free=4095))
         self.assertFalse(ok(reserved=28672))
+        self.assertTrue(self.loan.eligible(dict(row,reserved=28672),req,live,report,
+                                           self.jobs,100,1100,limit=2))
+        self.assertFalse(self.loan.eligible(dict(row,reserved=28672,worst_free=4095),req,
+                                            live,report,self.jobs,100,1100,limit=2))
+        self.assertFalse(self.loan.eligible(dict(row,reserved=32768),req,live,report,
+                                            self.jobs,100,1100,limit=2))
         self.assertFalse(ok(reasons=['candidate_history']))
         for key,val in [('rising',True),('oom',True),('clients',2),('evidence','risk')]:
             r=report['active']['31']
@@ -214,3 +220,33 @@ class RealLoans(unittest.TestCase):
         self.assertEqual(billed(start=1700000900),allocation)
         self.jobs['27']=('R',1,self.tag)
         self.assertEqual(billed(),allocation)
+
+    def test_shadow_width_requires_physical_grant(self):
+        def need(used,request):
+            return self.loan.required_shards(dict(capacity=32607,reserved=used*4096,request=request*4096))
+        self.assertEqual(need(8,2),0)
+        self.assertEqual(need(6,2),0)
+        self.assertEqual(need(7,2),1)
+        self.assertEqual(need(7,3),2)
+        self.assertEqual(need(6,4),2)
+        self.assertEqual(need(7,4),3)
+
+    def test_parallel_limits_count_alternatives_without_allocating(self):
+        now=2100
+        report=dict(active={'31':dict(start=100,observed_since=100,last=now,clients=1,
+                     evidence='limited',growth_mib_h={'300':0},projection_mib=11000,current=11000)},
+                     profiles={})
+        card=dict(uuid='u',index=1,slurm_idx=2,mem_total_mib=32607,slurm_pids=[dict(type='M')])
+        gpu={'n':dict(probe_ok=True,apps_query_ok=True,data_timestamp=now,gpus=[card])}
+        trace={'u':[[t,12000,['31']] for t in range(now-310,now+1)]}
+        queue=[dict(id=str(i),width=k,priority=4,nodes=['n'],mps=1,key='test')
+               for i,k in enumerate((2,3,3,4),start=10)]
+        alloc={('n',2):dict(user_jobs=[dict(id='31')],used_shards=7)}
+        result=v.shadow(now,report,trace,queue,gpu,alloc)
+        self.assertEqual(result['comparison']['1']['memory_pass'],1)
+        self.assertEqual(result['comparison']['2']['memory_pass'],3)
+        self.assertEqual(result['comparison']['2']['distinct_cards'],1)
+        self.assertEqual(alloc[('n',2)]['used_shards'],7)
+        alloc[('n',2)]['used_shards']=8
+        result=v.shadow(now,report,trace,queue,gpu,alloc)
+        self.assertEqual(result['comparison']['2']['feasible_width'],0)

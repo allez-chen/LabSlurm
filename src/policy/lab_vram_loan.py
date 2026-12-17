@@ -130,12 +130,22 @@ def stable(row, now):
             and '300' in row.get('growth_mib_h', {}))
 
 
-def eligible(row, req, live, report, status, since, now):
+def required_shards(row):
+    """Return zero if this proposal cannot keep at least one physical shard."""
+    used, request = row['reserved'], row['request']
+    if used <= 0 or request <= 0 or used % 4096 or request % 4096:
+        return 0
+    capacity = round(row['capacity'] / 4096)
+    available = capacity - used // 4096
+    return request // 4096 - available if 0 < available < request // 4096 else 0
+
+
+def eligible(row, req, live, report, status, since, now, *, limit=1):
     j = req['id']
     if (row['reasons'] or not req.get('mps') or req['width'] < 2
             or not 0 < since <= now or not 0 < req['start'] <= now - 60 or not req['priority']
             or row['request'] != req['width'] * 4096
-            or row['reserved'] + row['request'] != (round(row['capacity'] / 4096) + 1) * 4096
+            or not 1 <= required_shards(row) <= limit <= 2
             or row['worst_free'] < 4096 or row['samples'] < 300):
         return False
     v = live.get(j, {})

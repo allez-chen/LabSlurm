@@ -2,7 +2,7 @@
 import math
 from collections import Counter, defaultdict
 from statistics import median
-from lab_vram_loan import stable, warmup
+from lab_vram_loan import required_shards, stable, warmup
 
 WINDOWS = (300, 1800, 7200)
 KEEP = 30 * 86400
@@ -237,5 +237,18 @@ def shadow(now, report, traces, queue, gpu, alloc, reserve=4096):
                                  warmup_seconds=max(map(warmup, resident)),
                                  candidate_runs=candidate.get('runs', 0),
                                  **test))
-    return dict(ts=now, memory_only=True, reserve_mib=reserve, rows=rows,
+    # The comparison never writes grants. Counts are alternatives, not independent starts.
+    for row in rows:
+        row['needed_shards'] = required_shards(row)
+        row['physical_shards'] = max(0, round(row['capacity']/4096) - row['reserved']//4096)
+    comparison = {}
+    for limit in (1, 2):
+        fit = [r for r in rows if 1 <= r['needed_shards'] <= limit]
+        passed = [r for r in fit if not r['reasons']]
+        comparison[str(limit)] = dict(
+            feasible_width=len(fit), memory_pass=len(passed),
+            distinct_jobs=len({r['pending'] for r in passed}),
+            distinct_cards=len({(r['node'],r['slot']) for r in passed}),
+        )
+    return dict(ts=now, memory_only=True, reserve_mib=reserve, rows=rows, comparison=comparison,
                 counts=dict(Counter(reason for r in rows for reason in r['reasons'])))
