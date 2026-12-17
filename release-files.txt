@@ -38,6 +38,7 @@ slurm/cons_tres/limit.h
 slurm/cons_tres/ram_floor.h
 slurm/cons_tres/rank.h
 slurm/cons_tres/retry.h.in
+slurm/mps-exit.patch
 src/commands/apply-4gb-shards.py.in
 src/commands/install-ai-rule.sh.in
 src/commands/lab-cancel.in
@@ -87,6 +88,7 @@ src/dispatch/sitecustomize.py
 src/guards/lab-job-audit/audit.py.in
 src/guards/lab-job-audit/client.py
 src/guards/lab-job-audit/flags.py
+src/guards/lab-mps-exit.py
 src/guards/lab-share-guard/audit.py.in
 src/guards/lab-share-guard/gate.py.in
 src/guards/lab-storage-guard/guard.py.in
@@ -241,6 +243,7 @@ tests/test_links.py
 tests/test_log_cache.py
 tests/test_mail_routes.py
 tests/test_mixed.py
+tests/test_mps_exit.py
 tests/test_mps_runtime.py
 tests/test_output_check.py
 tests/test_packaging.py

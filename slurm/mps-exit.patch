@@ -1,0 +1,104 @@
+--- a/src/slurmd/slurmd/req.c
++++ b/src/slurmd/slurmd/req.c
+@@ -116,6 +116,47 @@
+ #include "src/slurmd/slurmd/job_mem_limit.h"
+ #include "src/slurmd/slurmd/launch_state.h"
+ #include "src/slurmd/slurmd/slurmd.h"
++
++#include <spawn.h>
++
++/* LabSlurm: barrier before the first terminating signal, never in a
++ * controller lock or the epilog. Only numeric Slurm IDs cross this boundary. */
++static void _lab_mps_exit(const slurm_step_id_t *id, uint32_t step,
++                          time_t started, const char *cause)
++{
++	char job[16], scope[16], start[32];
++	pid_t child;
++	int status, rc;
++	const char *helper = "/usr/libexec/lab-mps-exit.py";
++	if (!id || !id->job_id || id->job_id == NO_VAL ||
++	    access(helper, R_OK) != 0)
++		return;
++	snprintf(job, sizeof(job), "%u", id->job_id);
++	snprintf(start, sizeof(start), "%ld", (long) started);
++	if (step == NO_VAL)
++		strcpy(scope, "all");
++	else if (step == INFINITE)
++		strcpy(scope, "steps");
++	else if (step == SLURM_BATCH_SCRIPT)
++		strcpy(scope, "batch");
++	else
++		snprintf(scope, sizeof(scope), "%u", step);
++	char *argv[] = {"/usr/bin/timeout", "-k", "1", "4",
++	                "/usr/bin/python3", "-ISB", (char *) helper,
++	                job, scope, start, (char *) cause, NULL};
++	char *env[] = {"PATH=/usr/bin:/bin", "LANG=C.UTF-8", NULL};
++	rc = posix_spawn(&child, argv[0], NULL, NULL, argv, env);
++	if (!rc) {
++		do {
++			rc = waitpid(child, &status, 0);
++		} while (rc < 0 && errno == EINTR);
++		if (rc == child && WIFEXITED(status) && !WEXITSTATUS(status))
++			return;
++	}
++	error("LabSlurm MPS cleanup unconfirmed job=%s step=%s cause=%s; continuing Slurm teardown",
++	      job, scope, cause);
++}
++
+ 
+ #define RETRY_DELAY 15		/* retry every 15 seconds */
+ #define MAX_RETRY   240		/* retry 240 times (one hour max) */
+@@ -2875,6 +2916,18 @@
+ 		goto done;
+ 	}
+ 
++	if (req->signal == SIGTERM || req->signal == SIGKILL) {
++		uint32_t scope = req->step_id.step_id;
++		if (req->flags & KILL_FULL_JOB)
++			scope = NO_VAL;
++		else if (req->flags & KILL_JOB_BATCH)
++			scope = SLURM_BATCH_SCRIPT;
++		else if (req->flags & KILL_STEPS_ONLY)
++			scope = INFINITE;
++		else if (scope == NO_VAL || scope == INFINITE)
++			scope = SLURM_EXTERN_CONT;
++		_lab_mps_exit(&req->step_id, scope, 0, "signal");
++	}
+ 	/* security is handled when communicating with the stepd */
+ 	if ((req->flags & KILL_FULL_JOB) || (req->flags & KILL_JOB_BATCH)) {
+ 		debug("%s: sending signal %u to entire %pI flag %u",
+@@ -2930,6 +2983,7 @@
+ 		goto done2;
+ 	}
+ 
++	_lab_mps_exit(&req->step_id, req->step_id.step_id, 0, "step");
+ 	rc = stepd_terminate(fd, protocol_version);
+ 	if (rc == -1)
+ 		rc = ESLURMD_STEP_NOTRUNNING;
+@@ -3298,6 +3352,8 @@
+ 	 */
+ 	slurm_send_rc_msg(msg, SLURM_SUCCESS);
+ 
++	_lab_mps_exit(&req->step_id, req->step_id.step_id, req->start_time,
++		      msg->msg_type == REQUEST_KILL_TIMELIMIT ? "timeout" : "preempt");
+ 	if (req->step_id.step_id != NO_VAL) {
+ 		slurm_conf_t *cf;
+ 		int delay;
+@@ -4383,6 +4439,7 @@
+ 	conn_g_destroy(msg->conn, true);
+ 	msg->conn = NULL;
+ 
++	_lab_mps_exit(&req->step_id, NO_VAL, req->start_time, "abort");
+ 	if (_kill_all_active_steps(&req->step_id, SIG_ABORT, 0, req->details,
+ 				   true, msg->auth_uid)) {
+ 		/*
+@@ -4526,6 +4583,9 @@
+ 		}
+ 	}
+ 
++	if (msg->msg_type == REQUEST_TERMINATE_JOB)
++		_lab_mps_exit(&req->step_id, NO_VAL, req->start_time,
++			      IS_JOB_PENDING(req) ? "requeue" : "cancel");
+ 	if (IS_JOB_NODE_FAILED(req))
+ 		_kill_all_active_steps(&req->step_id, SIG_NODE_FAIL, 0,
+ 				       req->details, true, msg->auth_uid);

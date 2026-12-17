@@ -25,13 +25,13 @@ MPS_LINE = re.compile(
 )
 
 
-def teardown(lines, when, pid):
+def teardown(lines, when, pid, required_server=None):
     """Pair only a kernel-matched fatal client and its own server's teardown."""
     server = None
     result = {}
     for line in lines:
         m = MPS_LINE.match(line)
-        if not m:
+        if not m or (required_server is not None and int(m[2]) != required_server):
             continue
         try:
             ts = time.mktime(time.strptime(m[1], '%Y-%m-%d %H:%M:%S'))
@@ -137,6 +137,29 @@ def health(previous, data, events, pcis, now, journal_ok):
     return state
 
 
+def exit_peers(uuid, micros, pid, lines, root=Path('/run/lab-mps-exit')):
+    """Require root evidence and independent kernel, MPS and sampler identity."""
+    peers = set()
+    for path in root.glob('*.json'):
+        try:
+            ns = int(path.name.split('-')[0])
+            if not 0 <= micros * 1000 - ns <= 2_000_000_000:
+                continue
+            st = path.lstat()
+            if st.st_uid or not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
+                continue
+            r = json.loads(path.read_text())
+            if r['uuid'] != uuid or r['at'] != ns or r['outcome'] not in ('begin','ack','unconfirmed'):
+                continue
+            roles = teardown(lines, micros // 1000000, pid, int(r['server']))
+            if pid != r['pid'] and not any(p == pid and j != r['job'] for p,j in r['peers']):
+                continue
+            peers.update((p,j) for p,j in r['peers'] if p in roles and j != r['job'])
+        except (OSError, KeyError, ValueError, TypeError):
+            continue
+    return peers
+
+
 def update(snap, data, events, pcis, now):
     stamp = int(data.get('data_timestamp', 0))
     hist = snap.get('hist', [])
@@ -172,10 +195,16 @@ def update(snap, data, events, pcis, now):
         # Never infer that an unrelated MPS process sharing a mixed GPU
         # was torn down solely because a non-MPS PID encountered a fault.
         roles = {}
+        affected = set()
         if pid and any(mps and p == int(pid[1]) for p, _, mps in clients):
-            roles = teardown(mps_tail(uuid), t, int(pid[1]))
+            lines = mps_tail(uuid)
+            roles = teardown(lines, t, int(pid[1]))
+            if roles and m[2] == '31':
+                affected = exit_peers(uuid, int(row['__REALTIME_TIMESTAMP']), int(pid[1]), lines)
         for p, j, mps in clients:
             if mps and p in roles:
+                if (p,j) in affected:
+                    saved.add((j, t, 'mps_exit:31'))
                 saved.add((j, t, 'xid_' + roles[p] + ':' + m[2]))
                 continue
             match = pid and p == int(pid[1])

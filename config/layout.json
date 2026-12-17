@@ -1226,6 +1226,17 @@
       "worker",
       "edge"
     ],
+    "path": "/usr/libexec/lab-mps-exit.py",
+    "source": "src/guards/lab-mps-exit.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
     "path": "/opt/lab-slurm/bin/lab_failure_feed.py",
     "source": "src/policy/lab_failure_feed.py",
     "mode": "0o644"

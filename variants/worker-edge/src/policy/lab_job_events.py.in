@@ -96,6 +96,8 @@ def confirmed():
         proof = set()
     for j, events in read_events().items():
         for source, at, kind in events:
+            if kind == 'mps_exit:31' and source in NODES:
+                proof.add(('mps', str(j), source, at))
             if source not in ('@@HEAD@@', '@@STANDBY@@'):
                 continue
             m = re.fullmatch('aclproof:([a-z0-9]+):(acl_service|acl_mount|acl_timeout|acl_stale)', kind)
@@ -119,6 +121,13 @@ def acl_fault(x, attested):
                 return code
 
 
+def mps_fault(x, attested):
+    if x.get('st') != 'FAILED' or not x.get('start') or not x.get('end') or x.get('node') not in NODES:
+        return False
+    return any(('mps', str(x['j']), x['node'], t) in attested
+               for t in range(max(x['start'], x['end'] - 60), x['end'] + 1))
+
+
 def machine(x, attested):
     if not x['end']:
         return False
@@ -127,7 +136,7 @@ def machine(x, attested):
     if x['st'] != 'FAILED' or x['node'] not in NODES:
         return False
     return (
-        bool(acl_fault(x, attested))
+        mps_fault(x, attested) or bool(acl_fault(x, attested))
         or x['failed'] == x['node']
         or x['reason'] in ('NodeDown', 'NodeFailure', 'NodeFail', 'BootFail')
         or f"{x['j']}|{x['node']}|{x['end']}" in attested
@@ -196,7 +205,7 @@ def read_events():
                     type(t) == int
                     and isinstance(kind, str)
                     and (
-                        kind in ('scancel', 'lab-cancel', 'env', 'access', 'oom', 'elastic')
+                        kind in ('mps_exit:31', 'scancel', 'lab-cancel', 'env', 'access', 'oom', 'elastic')
                         or (
                             len(kind) <= 120
                             and kind.startswith(
@@ -304,6 +313,8 @@ def classification(x, events):
     if x.get('acl_fault'):
         label, detail = LABELS[x['acl_fault']]
         return label, 'err', detail + '（存储服务已确认）'
+    if x.get('mps_fault'):
+        return 'MPS 同卡关联故障', 'err', '同卡作业清理期间发生 Xid 31，已纳入机器故障补偿'
     if x['machine']:
         return '机器故障', 'err', '节点启动失败' if st == 'BOOT_FAIL' else '已确认节点故障'
     if st in ('TIMEOUT', 'DEADLINE'):
@@ -443,6 +454,7 @@ def parse(raw, now, attested, history=None):
             cancel=cancel[1] if cancel else '',
             restart=int(restarts),
         )
+        x['mps_fault'] = mps_fault(x, attested)
         x['acl_fault'] = acl_fault(x, attested)
         x['machine'] = machine(x, attested)
         groups.setdefault(j, {})[(x['sub'], x['restart'])] = x

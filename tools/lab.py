@@ -244,6 +244,10 @@ def prepare(upstream, rendered, work):
         cwd=src,
         check=True,
     )
+    subprocess.run(
+        ['/usr/bin/patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', str(ROOT / 'slurm/mps-exit.patch')],
+        cwd=src, check=True,
+    )
     target = src / 'src/plugins/select/cons_tres'
     for name in ('job_test.c', 'job_resources.c', 'select_cons_tres.c'):
         file = target / name
@@ -289,6 +293,10 @@ def build(out, site, upstream, jobs=2, release=None):
     bin = out / 'artifacts'
     bin.mkdir()
     shutil.copyfile(obj / plugin / '.libs/select_cons_tres.so', bin / 'select_cons_tres.so')
+    run(obj, 'make', '-C', 'src/api', 'full_version.map')
+    run(obj, 'make', '-j' + str(jobs), '-C', 'src/api', 'libslurmfull.la')
+    run(obj, 'make', '-j' + str(jobs), '-C', 'src/slurmd/slurmd', 'slurmd')
+    shutil.copy2(obj / 'src/slurmd/slurmd/slurmd', bin / 'slurmd')
     native = out / 'build-input/src/native'
     common = [
         '-Wall',

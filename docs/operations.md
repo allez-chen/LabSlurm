@@ -260,3 +260,22 @@ python3 tools/release_maintain.py export --site "$site" --repo "$repo" --install
 `lab-update` 通过现有提交代理核对调用者、原提交身份、作业签名和目标机访问权限。更新计划使用独立密钥域加密认证，绑定原始签名和作业编号，存放于 Slurm AdminComment。禁止手动覆盖该字段。控制器与执行节点共用校验代码，启动时再次检查账号绑定。控制器按现行 7 天、2000 分上限补偿换分区丢失的等待分。变更权重时需同步检查补偿计算。
 
 审计记录在主控 `journalctl -t lab-broker-action`。更新以单次含 GRES 的 Slurm RPC 限定 PD 状态。读回不符且作业仍可确认时恢复旧参数，若出现并发变化则停止并核查。上线先安装各节点执行端和共用模块，再启用控制器入口。回退前必须确认没有带 edit1- 标记的排队作业、重排或启动正在进行。
+
+### MPS teardown (v0.6.4)
+
+Build Slurm 25.11.9 on each matching OS with the pinned source and lab.py.
+Install root-owned /usr/libexec/lab-mps-exit.py (0644) first. Back up slurmd,
+verify dependencies and atomically replace only sbin/slurmd with artifacts/slurmd
+(0755). Reload slurmd one node at a time. Verify the running executable hash,
+registration and step PIDs before proceeding. Roll back by replacing the binary
+from backup and reloading. A documentation-only update cannot activate the hook.
+
+The agent waits for per-client acknowledgments before Slurm timeout, cancellation,
+preemption, abort and terminating step signals. No controller-wide lock is used.
+Inspect journal tag lab-mps-exit and slurmd errors. On failure or timeout (4 s
+plus 1 s kill grace) Slurm proceeds. Never reset the shared server. Direct
+signals outside Slurm, kernel OOM and application crashes bypass this barrier.
+Root-only local exit snapshots expire on subsequent runs after five minutes.
+An Xid 31 within two seconds with matching GPU, server, client and peer job
+evidence can qualify a different failed job for the existing one-time credit.
+This correlation does not assign blame.
