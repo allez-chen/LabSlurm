@@ -151,3 +151,21 @@ class JobNames(unittest.TestCase):
         self.assertEqual(len(items), 200)
         self.assertTrue(all(row[-1].startswith('训练') for row in items))
         self.assertLess(len(json.dumps(items, ensure_ascii=False).encode()), 32768)
+
+
+class MailWindow(unittest.TestCase):
+    def test_batch_three_minutes_after_last_notice(self):
+        sub = module('subscriptions')
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        sub.init(db)
+        db.execute("INSERT INTO subscriptions VALUES('1','test@example.org','done',0)")
+        for j, ts in [(1,100000),(2,100060)]:
+            db.execute("INSERT INTO notices(ticket,owner,kind,data,created) VALUES(?, '1', 'done', ?, ?)",
+                       (str(j), json.dumps([j,ts,'gpua']),ts))
+        sent = []
+        for now in (100239,100240,100260):
+            sub.deliver(db,lambda *args: sent.append(args),now)
+            self.assertEqual(len(sent),int(now >= 100240))
+        self.assertEqual(sent[0][2], 'batch')
+        self.assertEqual(len(sent[0][-1]), 2)

@@ -180,7 +180,7 @@ def api(db, d, now):
         raise ValueError()
 
 
-QUIET_WINDOW = 300
+QUIET_WINDOW = 180
 MAX_BATCH_ITEMS = 200
 
 
@@ -234,7 +234,7 @@ def deliver(db, send, now=None):
         sent_this_run += 1
     if remaining <= 0 or sent_this_run >= 3:
         return
-    # Phase 2: per-owner 5-minute (300s) sliding-window debounced job notifications
+    # Phase 2: group job notices by owner until the quiet window expires
     owners = [
         r[0]
         for r in db.execute(

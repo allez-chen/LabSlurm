@@ -317,7 +317,7 @@ def render(s, form, css, js, nav):
         f'<title>邮箱提醒 · lab-gpu</title><style>{css}</style>{js}</head>'
         f'<body><div class="wrap">{nav("email")}<main class="main-wrap">'
         f'<div class="page-head"><div><h1 class="page-title">邮箱提醒</h1>'
-        f'<p class="page-sub">当前账号 <span class="mono">{esc(s["login_user"])}@{esc(s["login_node"])}</span> · 作业状态变更推送（5 分钟内连续多条状态自动合并发送，验证码即时发送）</p></div>'
+        f'<p class="page-sub">当前账号 <span class="mono">{esc(s["login_user"])}@{esc(s["login_node"])}</span> · 作业状态变更推送（最后一条状态更新后等待 {subscriptions.QUIET_WINDOW // 60} 分钟合并发送，验证码即时发送）</p></div>'
         f'<div class="toolbar"><a class="btn btn-secondary" href="/login">返回账户设置</a></div></div>'
         f'<div class="mailwrap">'
     )
