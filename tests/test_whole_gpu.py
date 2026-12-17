@@ -326,7 +326,7 @@ class Native(unittest.TestCase):
             retry[:retry.index('static bool lab_grant_path')],
             retry[retry.index('static int lab_pick_grant'):retry.index('/* Personal retries carry')],
             FAKE_LEDGER,
-            text[text.index('static int lab_option'):text.index('static int lab_read')],
+            text[text.index('static unsigned lab_loan_width'):text.index('static int lab_read')],
             text[text.index('#define LAB_SLICE_GIB'):text.index('#include "limit.h"')],
             text[text.index('#include "ram_floor.h"'):text.index('static bool lab_active')],
         ]
@@ -420,6 +420,18 @@ int main(void) {
       "v1 %ld %ld 1\n0 22 1 1 17000 118 300 45 777 118 45 1 1 2 97887 0 0 1 1 100000 90000 0 1 45 0\n",now,now);
     assert(pick(&job,false)==0);
     job.admin_comment=NULL;assert(pick(&job,false)==-1);
+    tag[2]='2';job.admin_comment=tag;
+    assert(pick(&job,false)==-1); /* wrong physical grant */
+    js.gres_per_node=1;allocated[0]=23;
+    snprintf(slots,sizeof(slots),
+      "v1 %ld %ld 1\n0 23 1 1 16384 118 300 45 777 118 45 1 1 2 97887 0 0 1 1 100000 90000 0 1 45 0\n",now,now);
+    assert(pick(&job,false)==0);
+    memcpy(strstr(slots,"16384"),"16383",5);
+    assert(pick(&job,false)==-1); /* must leave 4 GiB */
+    memcpy(strstr(slots,"16383"),"16384",5);
+    tag[2]='3';assert(pick(&job,false)==-1);
+    tag[2]='1';js.gres_per_node=2;allocated[0]=22;
+    memcpy(strstr(slots,"23 1 1"),"22 1 1",6);
     job.admin_comment=tag;job.restart_cnt=1;assert(pick(&job,false)==-1);job.restart_cnt=0;
     snprintf(tag,sizeof(tag),"lv1:17:%ld:gpub:0:3:778:%ld",b.submit_time,now+15);
     assert(pick(&job,false)==-1);

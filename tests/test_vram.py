@@ -250,3 +250,73 @@ class RealLoans(unittest.TestCase):
         alloc[('n',2)]['used_shards']=8
         result=v.shadow(now,report,trace,queue,gpu,alloc)
         self.assertEqual(result['comparison']['2']['feasible_width'],0)
+
+    def test_two_shard_recovery_billing_and_identity(self):
+        import lab_billing as billing
+        from unittest.mock import patch
+        loan = self.loan
+        tag = self.tag.replace('lv1:', 'lv2:')
+        g = loan.parse('27', tag)
+        self.assertEqual((g['width'], g['physical'], g['borrowed']), (3,1,2))
+        self.assertIsNone(loan.parse('27',tag.replace(':0:3:',':0:2:')))
+        self.assertIsNone(loan.parse('27',tag.replace('lv2:', 'lv3:')))
+        for width, valid in ((1, True), (2, False)):
+            row = f"{'27':14}{'R':8}{'0':8}{'gres/shard:'+str(width):36}{tag}"
+            with patch.object(loan,'run',return_value=row):
+                self.assertEqual(loan.tokens()['27'][2] == tag, valid)
+        allocation = {'gres/shard':'1','billing':'12'}
+        billed = billing.original_shards(allocation,'27','gpua',1700000120,'',{'27':('R',0,tag)})
+        self.assertEqual(billed,{'gres/shard':'3','billing':'12'})
+        self.assertFalse(loan.over_budget('27',g,{'27':[1700000100,1700000120,12288]}))
+        self.assertTrue(loan.over_budget('27',g,{'27':[1700000100,1700000120,12289]}))
+        with patch.object(loan, 'tokens',return_value={'27':('PD',1,tag)}),patch.object(loan,'run') as call:
+            loan.recover('27','PD',1,tag,g,1700000300,[])
+            self.assertIn('Gres=shard:3',call.call_args_list[0].args)
+            call.assert_called_with('scontrol','release','27')
+
+    def test_limit_rollout(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td, patch.object(self.loan,'MAX_SHARDS',Path(td)/'limit'):
+            self.assertEqual(self.loan.live_limit(),1)
+            for value,want in [('2\n',2),('3',1),('bad',1),('1',1)]:
+                self.loan.MAX_SHARDS.write_text(value)
+                self.assertEqual(self.loan.live_limit(),want)
+
+    def test_dispatch_two_shard_offer_and_single_limit_fallback(self):
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock, patch
+        import socket, tempfile
+        now = 1700002000
+        row = dict(reasons=[], pending='27', request=12288, reserved=28672,
+                   capacity=32607, worst_free=4096, samples=301, members=['31'], node='gpua', slot=0)
+        req = dict(id='27', mps=1, width=3, start=1700000000, priority=42,
+                   reason='Resources', nodes=['gpua'])
+        live = {'27':dict(auto=True,vram=12),
+                '31':dict(st='R',start=now-1801,submitted=now-1900,mps=1,node='gpua')}
+        report = dict(active={'31': dict(start=now-1801, observed_since=now-1801,last=now,
+                      complete_runs=0,evidence='limited',clients=1,growth_mib_h={'300':0})})
+        self.jobs['27']=('PD',0,'(null)')
+        plan=NS(HARDWARE={'gpua':(32,)},PART={'gpua':'pa'},
+                read_fit=lambda n,w,*a,**kw:int(w==1))
+        pending=NS(ENDPOINTS={socket.gethostname().split('.')[0]:'gpua'},
+                   lab_drain=NS(_leader=lambda _:True), plan=plan, queue_order=lambda _:1,
+                   loan_plan=lambda *_:dict(whole=False,mps=True,unit=4,widths={'gpua':3},prefer=''),
+                   RESOURCE_REASONS={'Resources'},amend=Mock(return_value='updated'))
+        l=self.loan
+        with tempfile.TemporaryDirectory() as td, patch.object(l,'ENABLE',Path(td)/'since'), \
+                patch.object(l,'MAX_SHARDS',Path(td)/'limit'),patch.object(l.time,'time',return_value=now), \
+                patch.object(l,'tokens',return_value=self.jobs),patch.object(l,'run',return_value='Nice=0 Requeue=1 Restarts=0'):
+            l.ENABLE.write_text('1')
+            pending.KEY=l.ENABLE
+            args=(now,pending,live,report,{},[req],dict(reserve_mib=4096,rows=[row]))
+            l.dispatch(*args)
+            pending.amend.assert_not_called()
+            l.MAX_SHARDS.write_text('2')
+            l.dispatch(*args)
+            pending.amend.assert_called_once()
+            spec=pending.amend.call_args.args[1]
+            self.assertIn('Gres=shard:1',spec)
+            token=spec[-1].split('=',1)[1]
+            self.assertEqual(l.parse('27',token)['borrowed'],2)
+            self.assertEqual(l.parse('27',token)['width'],3)

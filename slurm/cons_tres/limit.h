@@ -73,7 +73,7 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
         if(j==job || !j->node_bitmap || !j->gres_list_alloc ||
            !(IS_JOB_RUNNING(j)||IS_JOB_SUSPENDED(j)||IS_JOB_COMPLETING(j)||
              IS_JOB_CONFIGURING(j))) continue;
-        bool loan=j->admin_comment && !strncmp(j->admin_comment,"lv1:",4);
+        bool loan=lab_loan_width(j->admin_comment)!=0;
         bool mine=j->account && !strcmp(j->account,job->account);
         int k=0;
         for(idx=0;(nr=next_node_bitmap(j->node_bitmap,&idx));idx++,k++){

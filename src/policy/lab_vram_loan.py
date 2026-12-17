@@ -1,4 +1,4 @@
-"""Single-shard loans. Only Slurm's privileged AdminComment authorizes a loan."""
+"""One- or two-shard loans. Only Slurm's privileged AdminComment authorizes a loan."""
 import logging
 from pathlib import Path
 import re
@@ -7,7 +7,8 @@ import time
 
 BIN = '/opt/lab-slurm/25.11.9/bin/'
 ENABLE = Path('/etc/slurm/lab-vram-loans.since')
-TAG = re.compile(r'lv1:([1-9]\d{0,8}):(\d{10}):([A-Za-z0-9_.-]{1,71}):(\d{1,2}):(\d{1,2}):(\d{1,10}):(\d{10})')
+MAX_SHARDS = Path('/etc/slurm/lab-vram-loans.max-shards')
+TAG = re.compile(r'lv[12]:([1-9]\d{0,8}):(\d{10}):([A-Za-z0-9_.-]{1,71}):(\d{1,2}):(\d{1,2}):(\d{1,10}):(\d{10})')
 BOOST = -20000
 HARD_FREE = 100 * 1024**2
 
@@ -26,7 +27,7 @@ def tokens():
                                 line[22:30].strip(), line[66:].strip())
         if j.isdigit() and restart.isdigit():
             loan = parse(j, tag)
-            if loan and line[30:66].strip() != 'gres/shard:' + str(loan['width'] - 1):
+            if loan and line[30:66].strip() != 'gres/shard:' + str(loan['physical']):
                 tag = 'invalid-allocation'
             result[j] = (st, int(restart), tag)
     return result
@@ -34,8 +35,20 @@ def tokens():
 
 def parse(j, tag):
     m = TAG.fullmatch(tag)
-    if m and m[1] == j and 2 <= int(m[5]) <= 24 and int(m[4]) < 32:
-        return dict(submit=int(m[2]), node=m[3], slot=int(m[4]), width=int(m[5]), until=int(m[7]))
+    if not m or m[1] != j or int(m[4]) >= 32:
+        return None
+    borrowed, width = int(tag[2]), int(m[5])
+    if borrowed < width <= 24:
+        return dict(submit=int(m[2]), node=m[3], slot=int(m[4]), width=width,
+                    borrowed=borrowed, physical=width-borrowed, until=int(m[7]))
+
+
+def live_limit():
+    # Protect mixed-version rollouts. Existing grants are always decoded by tag.
+    try:
+        return 2 if MAX_SHARDS.read_text().strip() == '2' else 1
+    except (OSError, UnicodeError):
+        return 1
 
 
 def update(j, *spec):
@@ -192,6 +205,7 @@ def dispatch(now, pending, live, report, ram, queue, replay):
     since = int(ENABLE.read_text().strip())
     if since <= 0 or since > now or replay['reserve_mib'] != 4096:
         return
+    limit = live_limit()
     jobs = {q['id']: q for q in queue}
     key = pending.KEY.read_bytes().strip()
     # At most one modification per poll. Slurm rechecks the live device,
@@ -199,7 +213,7 @@ def dispatch(now, pending, live, report, ram, queue, replay):
     for row in sorted(replay['rows'], key=lambda r: (pending.queue_order(jobs[r['pending']]),
                                                       -r['worst_free'])):
         req = jobs[row['pending']]
-        if not eligible(row, req, live, report, status, since, now):
+        if not eligible(row, req, live, report, status, since, now, limit=limit):
             continue
         n, j = row['node'], req['id']
         if req['reason'] not in pending.RESOURCE_REASONS:
@@ -216,14 +230,16 @@ def dispatch(now, pending, live, report, ram, queue, replay):
         if ('Extra=lab-recovery-' in detail or 'Requeue=1 Restarts=0' not in detail
                 or 'Nice=0 ' not in detail or tokens().get(j) != status[j]):
             continue
-        if pending.plan.read_fit(n, req['width'] - 1, 4, True, now, index=row['slot']) <= 0:
+        borrowed = required_shards(row)
+        physical = req['width'] - borrowed
+        if physical < 1 or pending.plan.read_fit(n, physical, 4, True, now, index=row['slot']) <= 0:
             continue
         if not 0 <= time.time() - now <= 10:
             break
-        tag = 'lv1:{}:{}:{}:{}:{}:{}:{}'.format(j, req['start'], n, row['slot'], req['width'],
+        tag = 'lv{}:{}:{}:{}:{}:{}:{}:{}'.format(borrowed, j, req['start'], n, row['slot'], req['width'],
                                                 lab_auto.signature(row['members']), now + 20)
         result = pending.amend(req, ['Partition=' + pending.plan.PART[n],
-                                     'Gres=shard:' + str(req['width']-1),
+                                     'Gres=shard:' + str(physical),
                                      'AdminComment=' + tag], key, item, retries=0)
         logging.warning('VRAM loan offer %s %s', tag, result)
         break

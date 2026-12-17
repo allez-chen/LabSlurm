@@ -109,14 +109,18 @@ if [[ -n "$SHARDS" ]]; then
   fi
   LIMIT_GIB=$((4 * SHARDS))
   # Only an administrator-issued live loan can preserve the original limit.
-  if [[ "${SLURM_JOB_ID:-}" =~ ^[1-9][0-9]{0,8}$ && "${LAB_MPS_MEM_LIMIT:-}" == "$((LIMIT_GIB+4))G" ]]; then
+  if [[ "${SLURM_JOB_ID:-}" =~ ^[1-9][0-9]{0,8}$ &&
+        ( "${LAB_MPS_MEM_LIMIT:-}" == "$((LIMIT_GIB+4))G" ||
+          "${LAB_MPS_MEM_LIMIT:-}" == "$((LIMIT_GIB+8))G" ) ]]; then
     marker="$(timeout 3 /opt/lab-slurm/25.11.9/bin/squeue -h -t R -j "$SLURM_JOB_ID" -O admin_comment:165)" || exit 75
     read -r marker _ <<<"$marker"
-    if [[ "$marker" =~ ^lv1:([0-9]+):[0-9]+:([a-zA-Z0-9_.-]+):[0-9]+:([0-9]+):[0-9]+:[0-9]+$ &&
-          "${BASH_REMATCH[1]}" == "$SLURM_JOB_ID" && "${BASH_REMATCH[2]}" == "${SLURMD_NODENAME:-}" &&
-          "${BASH_REMATCH[3]}" == "$((SHARDS+1))" ]]; then
+    if [[ "$marker" =~ ^lv([12]):([0-9]+):[0-9]+:([a-zA-Z0-9_.-]+):[0-9]+:([1-9][0-9]?):[0-9]+:[0-9]+$ &&
+          "${BASH_REMATCH[2]}" == "$SLURM_JOB_ID" && "${BASH_REMATCH[3]}" == "${SLURMD_NODENAME:-}" &&
+          "${BASH_REMATCH[4]}" == "$((SHARDS+BASH_REMATCH[1]))" &&
+          "$LAB_MPS_MEM_LIMIT" == "$((4*BASH_REMATCH[4]))G" ]]; then
+      original_width="${BASH_REMATCH[4]}"
       grep -Eq "/job_${SLURM_JOB_ID}(/|$)" /proc/self/cgroup || exit 75
-      LIMIT_GIB=$((LIMIT_GIB+4))
+      LIMIT_GIB=$((original_width*4))
     fi
   fi
   if (( LIMIT_GIB * 1024 > TOTAL_MIB )); then

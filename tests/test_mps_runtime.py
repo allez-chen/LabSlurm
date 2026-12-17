@@ -31,6 +31,7 @@ class MockMPS(unittest.TestCase):
             LAB_ACL_LAYOUT='2',
         )
         self.put('sleep', 'exit 0')
+        self.put('mock-squeue', 'echo "(null)"')
         self.put(
             'nvidia-smi',
             '''
@@ -87,7 +88,9 @@ class MockMPS(unittest.TestCase):
             content.replace('/var/tmp/', '/tmp/')
             .replace('/usr/bin/nvidia-smi', 'nvidia-smi')
             .replace('/usr/bin/python3', 'mock-python')
+            .replace('/opt/lab-slurm/25.11.9/bin/squeue', 'mock-squeue')
             .replace('/tmp/', str(self.work) + '/')
+            .replace('/proc/self/cgroup', str(self.work / 'member'))
             .replace('/proc/net/unix', str(self.work / 'socket-list'))
             .replace('@@LOCAL_USER_ROOT@@', str(self.mount))
         )
@@ -119,6 +122,23 @@ class MockMPS(unittest.TestCase):
         result = self.inner(LAB_MPS_ALLOW_FALLBACK='1')
         self.assertEqual(result.returncode, 75, result.stderr)
         self.assertFalse((self.work / 'launched').exists())
+
+    def test_borrowed_cap_requires_exact_privileged_marker(self):
+        self.put('mock-squeue', 'echo "$MARKER"')
+        member = self.work / 'member'
+        member.write_text('0::/slurm/job_200/step_batch/user')
+        for count, cap, expected in [(1,8,8), (2,12,12), (1,12,4), (2,8,4), (3,12,4)]:
+            mark = f'lv{count}:200:1700000000:gpua:0:3:123:1700000090'
+            if count == 1 and cap == 8:
+                mark = mark.replace(':0:3:',':0:2:')
+            res = self.inner(MARKER=mark, SLURMD_NODENAME='gpua',
+                             SLURM_SHARDS_ON_NODE='1', LAB_MPS_MEM_LIMIT=f'{cap}G')
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual((self.work/'launched').read_text().split()[0],f'0={expected}G')
+        member.write_text('0::/slurm/job_201/step_batch/user')
+        res = self.inner(MARKER='lv2:200:1700000000:gpua:0:3:123:1700000090',
+                         SLURMD_NODENAME='gpua', SLURM_SHARDS_ON_NODE='1', LAB_MPS_MEM_LIMIT='12G')
+        self.assertEqual(res.returncode,75)
 
     def test_shard_cap_and_custom_cache(self):
         result = self.inner(LAB_MPS_MEM_LIMIT='16G')

@@ -9,6 +9,12 @@
 #define LAB_DIR "/run/lab-dispatch/"
 #define LAB_MODE_FILE "/etc/slurm/lab-dispatch.mode"
 
+static unsigned lab_loan_width(const char *tag)
+{
+    if(!tag || strncmp(tag,"lv",2) || (tag[2]!='1' && tag[2]!='2') || tag[3]!=':')return 0;
+    return (unsigned)(tag[2]-'0');
+}
+
 static int lab_option(const char *s, const char *key, int fallback)
 {
     const char *p = s ? strstr(s,key) : NULL;
@@ -251,18 +257,19 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
         }
     }
     /* Only the controller can set AdminComment. A loan uses the last free
-     * physical shares and must fit exactly one additional 4 GiB share. */
-    bool loan=job->admin_comment && !strncmp(job->admin_comment,"lv1:",4);
+     * physical shares. lv1/lv2 encode the exact number of borrowed shares. */
+    unsigned borrowed=lab_loan_width(job->admin_comment);
+    bool loan=borrowed!=0;
     unsigned lid=0,li=0,lwidth=0,lsig=0;
     long lsubmit=0,expires=0;
     char lnode[72],extra_char;
     if(loan && (whole || !auto_mode || mps!=1 || job->restart_cnt || !job->details ||
        job->user_id!=@@DISPATCH_UID@@ ||
-       sscanf(job->admin_comment,"lv1:%u:%ld:%71[a-zA-Z0-9_.-]:%u:%u:%u:%ld%c",
+       sscanf(job->admin_comment+4,"%u:%ld:%71[a-zA-Z0-9_.-]:%u:%u:%u:%ld%c",
               &lid,&lsubmit,lnode,&li,&lwidth,&lsig,&expires,&extra_char)!=7 ||
        lid!=job->job_id || job->details->submit_time!=lsubmit || strcmp(lnode,node) ||
-       expires<now || expires>now+25 || li>=32 || lwidth<2 || lwidth>24 ||
-       js->gres_per_node!=lwidth-1 || (vram+3)/4!=lwidth))return -1;
+       expires<now || expires>now+25 || li>=32 || lwidth<=borrowed || lwidth>24 ||
+       js->gres_per_node!=lwidth-borrowed || (vram+3)/4!=lwidth))return -1;
     unsigned allowed=lab_allowed_cards(job,node);
     retry_grant grants[LAB_RETRIES],who={0};
     int length=lab_load_grants(grants);
@@ -334,7 +341,7 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
         if(full_width && (n || shards || mode!=0)) LAB_DENY("full_busy")
         if(loan && (t!=li || mode!=1 || !n || external || sig!=lsig || !sig ||
            held || waiting || claim>=0 || (fence.stage && fence.index==t) ||
-           ns->topo_gres_cnt_avail[t]!=shards+lwidth-1 ||
+           ns->topo_gres_cnt_avail[t]!=shards+lwidth-borrowed ||
            observed>now || now-observed>20 || free_mb<(int)(lwidth+1)*4096))
             LAB_DENY("vram_loan")
         if(vram>nominal || (!whole && !loan && vram>4*js->gres_per_node)) LAB_DENY("request_width")
@@ -466,7 +473,7 @@ static bool lab_ram_admit(job_record_t *job,const char *node,uint64_t allocated)
 
 static bool lab_filter(list_t *socks,job_record_t *job,const char *node,uint64_t allocated)
 {
-    if(!lab_active())return !(job->admin_comment && !strncmp(job->admin_comment,"lv1:",4));
+    if(!lab_active())return !lab_loan_width(job->admin_comment);
     if(!lab_ram_admit(job,node,allocated)){info("lab-placement job=%u node=%s reject=ram_admission",job->job_id,node);return false;}
     list_itr_t *it=list_iterator_create(socks);
     sock_gres_t *sg;

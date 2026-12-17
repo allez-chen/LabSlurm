@@ -207,11 +207,11 @@ def original_shards(t, job, node, start, recorded, markers):
     """sacct can omit AdminComment. Match a live first-attempt loan by epoch and node."""
     from lab_vram_loan import parse
     state, restarts, live = markers.get(job, ('', 0, ''))
-    tag = recorded if recorded.startswith('lv1:') else live
+    tag = recorded if recorded.startswith(('lv1:', 'lv2:')) else live
     loan = parse(job, tag)
     if (loan and loan['node'] == node and loan['submit'] <= start <= loan['until'] + 120
             and (tag == recorded or (state != 'PD' and restarts == 0))
-            and str(t.get('gres/shard')) == str(loan['width'] - 1)):
+            and str(t.get('gres/shard')) == str(loan['physical'])):
         # Use the original price but keep Slurm's native billing for QoS.
         return dict(t, **{'gres/shard': str(loan['width'])})
     return t
