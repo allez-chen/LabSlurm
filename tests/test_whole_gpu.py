@@ -74,6 +74,15 @@ class Whole(unittest.TestCase):
         eta, prob = pending.ranking_estimate(job,raw,{},NOW)
         self.assertEqual(eta,NOW+3000)
         self.assertEqual(prob,[.1,.3,.8,1,1,1])
+        fallback = dict(raw, has_progress=True, method='node')
+        self.assertEqual(pending.ranking_estimate(job,fallback,{},NOW), (eta,prob))
+        live = dict(raw, method='progress')
+        ranked, curve = pending.ranking_estimate(job,live,{},NOW)
+        self.assertEqual(ranked,NOW+2550)
+        self.assertEqual(curve,[p*.75 for p in raw['prob'][:2]] + raw['prob'][2:])
+        self.assertEqual(pending.ranking_estimate(job,dict(live,low_confidence=False),{},NOW),
+                         (raw['eta'],raw['prob']))
+        self.assertEqual(pending.ranking_estimate(job,dict(live,eta=NOW+101),{},NOW)[0],NOW+127)
         self.assertEqual(pending.ranking_estimate(job,dict(raw,low_confidence=False),{},NOW),
                          (raw['eta'],raw['prob']))
         for patch in (dict(capped=True),dict(node='other'),dict(start=NOW),dict(eta=NOW)):

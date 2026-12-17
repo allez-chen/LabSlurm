@@ -196,15 +196,17 @@ def ranking_estimate(job, estimate, profiles, now):
     probs = estimate.get('prob')
     if estimate.get('low_confidence') is False:
         return eta, probs
-    # 50% raw, 50% delayed by up to one remaining duration (at most 30 min).
+    # Only a live progress-derived ETA earns extra weight. A stale receipt
+    # on an estimate derived from history does not qualify.
+    divisor = 4 if estimate.get('method') == 'progress' else 2
     # The conservative scenario gives no release credit until that time.
     delayed = eta + min(eta - now, 1800)
     if deadline:
         delayed = min(deadline, delayed)
     if probs:
-        probs = [p * 0.5 if now + h < delayed else p
+        probs = [p * (1 - 1 / divisor) if now + h < delayed else p
                  for h, p in zip(forecast.HORIZONS, probs)]
-    return (eta + delayed + 1) // 2, probs
+    return eta + (delayed - eta + divisor - 1) // divisor, probs
 
 
 def card_inventory(now, live, devices, allocations, holds, disabled, profiles, unit, forecasts=None):
