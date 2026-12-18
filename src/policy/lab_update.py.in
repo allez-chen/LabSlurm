@@ -399,7 +399,7 @@ def transact(owner, before, after, audit):
 def progress_status(job, owner):
     """Read only the current attempt of a managed job owned by this broker caller."""
     from pathlib import Path
-    from lab_forecast import progress
+    from lab_forecast import progress, merge_points
 
     if not edit.JID.fullmatch(job):
         raise Refused('Invalid job')
@@ -441,6 +441,12 @@ def progress_status(job, owner):
     ):
         return result
     rows = [p for p in points if start <= p[0] <= now]
+    try:
+        entry = json.loads(Path('/var/lib/lab-auto/eta-progress.json').read_text()).get(j, {})
+        if (entry.get('node'), entry.get('start')) == (node, start):
+            rows = merge_points(entry.get('points', []), rows, start, now)
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
     result.update(samples=len(rows), status='no_samples')
     if rows:
         stamp, current, total = rows[-1]

@@ -210,8 +210,12 @@ def update(state, live, now, ram, gpu, alloc, completed=None):
     pending_done = set(running) - set(live)
     if pending_done:
         ids = ','.join(sorted(pending_done)[:250])
-        for line in call('sacct', '-aXnP', '-j', ids, '-o', 'JobIDRaw,State,Start,ElapsedRaw,Account'):
-            j, st, start, dur, acct = line.split('|')
+        for line in call('sacct', '-aXnP', '-j', ids, '-o', 'JobIDRaw,State,Start,ElapsedRaw,Account,End'):
+            fields = line.split('|')
+            if len(fields) not in (5, 6):
+                continue
+            j, st, start, dur, acct = fields[:5]
+            ended = fields[5] if len(fields) == 6 else ''
             if (
                 j not in pending_done
                 or j not in running
@@ -226,7 +230,11 @@ def update(state, live, now, ram, gpu, alloc, completed=None):
                 r['pressure'] = True
             past[j + '_' + str(r['start'])] = finalize(r, int(dur), st == 'COMPLETED')
             if completed is not None:
-                completed[j + '.' + str(r['start'])] = dict(account=acct, state=st,
+                try:
+                    finished = int(datetime.datetime.fromisoformat(ended).timestamp())
+                except (ValueError, OverflowError, OSError):
+                    finished = 0
+                completed[j + '.' + str(r['start'])] = dict(account=acct, state=st, finished_at=finished,
                                                             end=r['start'] + int(dur))
             del running[j]
     state['past'] = {j: r for j, r in past.items() if r['end'] > now - 30 * 86400}
@@ -413,13 +421,21 @@ def main():
 
             cache = read(ROOT / 'survival.json')
             rows = cache.get('records', []) if 0 <= now - cache.get('ts', 0) < 900 else []
+            previous = read(ROOT / 'eta-progress.json')
+            tracked = lab_forecast.track(previous, live, ram, now)
+            if tracked != previous:
+                save(ROOT / 'eta-progress.json', tracked)
             forecasts = lab_forecast.prepare(live, allocations, ram, state['past'], now,
-                                             rows, lab_pending.seconds, a.record_key)
+                                             rows, lab_pending.seconds, a.record_key, tracked)
             save(ROOT / 'forecast.json', dict(ts=now, jobs=forecasts))
         except Exception:
             logging.exception('release forecast unavailable; retaining deadline fallback')
         lab_pending.tick(now, 4, snapshot=snapshot, resources=(live, gpu, allocations),
                          forecasts=forecasts)
+        try:
+            lab_forecast.record_accuracy(ROOT / 'eta.sqlite3', live, forecasts, completed, now)
+        except Exception:
+            logging.exception('ETA evaluation skipped')
     except Exception:
         logging.exception("pending plan tick skipped")
     # Run advisory work last. A bad sample must not suppress the existing

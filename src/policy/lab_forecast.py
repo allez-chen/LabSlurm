@@ -106,42 +106,79 @@ def conditional(rows, age, skip):
 
 
 def _progress_rows(points, start, now):
-    if not isinstance(points, list) or not points:
-        return []
-    if any(
-        not isinstance(p, list)
-        or len(p) != 3
-        or not all(type(x) is int for x in p)
-        or not 0 <= p[1] <= p[2] <= 10**15
-        or p[2] == 0
-        for p in points
+    return _valid_rows(points, max(start, now - 1800), now)
+
+
+def _valid_rows(points, start, now):
+    if not isinstance(points, list) or any(
+        not isinstance(p, list) or len(p) != 3 or not all(type(x) is int for x in p)
+        or not 0 <= p[1] <= p[2] <= 10**15 or not p[2] for p in points
     ):
         return []
-    return [p for p in points if max(start, now - 1800) <= p[0] <= now]
+    return [p for p in points if start <= p[0] <= now]
 
+
+def merge_points(saved, incoming, start, now):
+    """Bounded controller history. Retain one origin and two hours of deltas."""
+    rows = _valid_rows(saved, start, now)
+    for p in _valid_rows(incoming, start, now):
+        if rows:
+            t, x, total = rows[-1]
+            if p[0] <= t:
+                continue
+            if p[2] != total or p[1] < x:
+                rows = []
+            elif p[1] == x:
+                continue
+        rows.append(p)
+    return rows[:1] + [p for p in rows[1:] if p[0] >= now - 7200][-241:]
+
+
+def track(previous, live, ram, now):
+    result = {}
+    for j, v in live.items():
+        if v.get('st') not in ('R', 'S', 'ST') or not v.get('start'):
+            continue
+        node, start = v['node'], v['start']
+        old = previous.get(j, {})
+        prior = old.get('points', []) if (old.get('node'), old.get('start')) == (node, start) else []
+        packet = ram.get(node, {})
+        new = (packet.get('items', {}).get('_progress', {}).get(j, [])
+               if -3 <= now - packet.get('ts', 0) <= 60 else [])
+        rows = merge_points(prior, new, start, now)
+        if rows:
+            result[j] = dict(node=node, start=start, points=rows)
+    return result
 
 
 def _progress_signal(points, start, now):
-    """Use only recent, increasing wall-clock observations for this incarnation."""
-    rows = _progress_rows(points, start, now)
+    """Blend seconds per unit of completed work, including validation time."""
+    rows = _valid_rows(points, start, now)
     if len(rows) < 3 or now - rows[-1][0] > 120 or rows[-1][0] - rows[0][0] < 60:
         return None
     last, current, total = rows[-1]
     if current >= total or any(
-        a[0] >= b[0] or b[0] - a[0] > 180 or a[1] >= b[1] or a[2] != total
-        for a, b in zip(rows, rows[1:])
+        a[0] >= b[0] or a[1] >= b[1] or a[2] != total for a, b in zip(rows, rows[1:])
     ):
         return None
-    rates = []
-    for width in (300, 900, 1800):
-        first = next(p for p in rows if last - p[0] <= width)
-        if last - first[0] >= 60:
-            rates.append((current - first[1]) / (last - first[0]))
-    if not rates or max(rates) > 3 * min(rates):
+    costs = []
+    for width, weight in ((300, 10), (900, 20), (1800, 25), (7200, 25), (None, 20)):
+        first = rows[0] if width is None else next(p for p in rows if last - p[0] <= width)
+        span = last - first[0]
+        if span >= 60:
+            coverage = min(1.0, span / width) if width else 1.0
+            costs.append((span / (current - first[1]), weight * coverage))
+    cost = math.fsum(c * w for c, w in costs) / math.fsum(w for _, w in costs)
+    spread = max(c for c, _ in costs) / min(c for c, _ in costs)
+    # Don't restore high confidence immediately after a gap, even if the
+    # long-term rate is available. Limit extreme cross-window disagreement.
+    recent = [p for p in rows if p[0] >= last - 1800]
+    if spread > 3:
         return None
-    seconds = max(1, math.ceil((total - current) / median(rates)) - (now - last))
-    weak = len(rows) < 6 or last - rows[0][0] < 300 or max(rates) > 1.5 * min(rates)
-    return seconds, weak
+    weak = (len(recent) < 6 or last - recent[0][0] < 300 or spread > 1.5
+            or any(b[0]-a[0] > 180 and b[0] > last-300 for a,b in zip(recent,recent[1:])))
+    seconds = math.ceil((total - current) * cost - 1e-8) - (now - last)
+    return (seconds, weak) if seconds > 0 else None
 
 
 def progress(points, start, now):
@@ -228,7 +265,7 @@ def forecast(job, start, now, deadline, groups, pools, points=(), matched=None):
     )
 
 
-def prepare(live, allocations, ram, past, now, rows, parse_limit, record_key):
+def prepare(live, allocations, ram, past, now, rows, parse_limit, record_key, tracked=None):
     pools = index(rows)
     known = {(j, start): groups for j, start, _, _, groups in rows}
     factors = sharing(past.values())
@@ -246,12 +283,9 @@ def prepare(live, allocations, ram, past, now, rows, parse_limit, record_key):
                 v['key'], (), node, v['mps'], v['cpus'], v['vram'], limit
             )
             key = record_key(v['perf'], node, v['mps'])
-            data = ram.get(node, {})
-            points = (
-                data.get('items', {}).get('_progress', {}).get(j, [])
-                if (-3 <= now - data.get('ts', 0) <= 60)
-                else []
-            )
+            entry = (tracked if tracked is not None else track({}, {j:v}, ram, now)).get(j, {})
+            points = entry.get('points', [])
+            paused = bool(points and now - points[-1][0] > 120)
             estimate = forecast(
                 j,
                 v['start'],
@@ -263,7 +297,9 @@ def prepare(live, allocations, ram, past, now, rows, parse_limit, record_key):
                 factors.get((key, len(jobs))),
             )
             if estimate:
-                result[j] = dict(estimate, start=v['start'], node=node)
+                result[j] = dict(estimate, start=v['start'], node=node, paused=paused)
+            elif paused:
+                result[j] = dict(start=v['start'], node=node, paused=True, capped=True)
     return result
 
 
@@ -291,3 +327,58 @@ def benefit(card, need):
     if not curves:
         return 0
     return round(sum(p * w for p, w in zip(curves[need], WEIGHTS)), 2)
+
+def record_accuracy(path, live, estimates, completed, now):
+    """One observation per five-minute age bucket, never feed outcomes back into ranking."""
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(path, timeout=0.2)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS samples(
+            job TEXT, start INTEGER, bucket INTEGER, node TEXT, profile TEXT,
+            observed INTEGER, method TEXT, weak INTEGER, eta INTEGER, finish INTEGER,
+            PRIMARY KEY(job,start,bucket))""")
+        db.execute("""CREATE VIEW IF NOT EXISTS errors AS
+            SELECT *, eta-finish AS signed_s, abs(eta-finish) AS absolute_s,
+              100.0*abs(eta-finish)/(finish-observed) AS relative_pct,
+              CASE WHEN 4*(observed-start)<finish-start THEN 'first_quarter'
+                   WHEN 4*(observed-start)<3*(finish-start) THEN 'middle'
+                   ELSE 'last_quarter' END AS phase
+            FROM samples WHERE finish > observed AND eta IS NOT NULL""")
+        db.execute("""CREATE VIEW IF NOT EXISTS summary AS
+            SELECT node,profile,method,weak,phase,count(*) AS snapshots,
+              count(DISTINCT job || '.' || start) AS runs,
+              round(avg(absolute_s),1) AS mae_s, round(avg(relative_pct),2) AS mape_pct,
+              round(avg(signed_s),1) AS bias_s, sum(signed_s>0) AS over, sum(signed_s<0) AS under
+            FROM errors GROUP BY node,profile,method,weak,phase""")
+        db.execute('''CREATE VIEW IF NOT EXISTS run_summary AS
+            SELECT job,start,node,profile,count(*) AS snapshots, count(eta) AS predictions,
+            round(avg(abs(eta-finish)),1) AS mae_s,
+            round(avg(100.0*abs(eta-finish)/(finish-observed)),2) AS mape_pct,
+            round(avg(eta-finish),1) AS bias_s,
+            round(100.0*sum(eta>finish)/count(eta),1) AS over_pct,
+            round(100.0*sum(eta<finish)/count(eta),1) AS under_pct
+            FROM samples WHERE finish > observed GROUP BY job,start,node,profile''')
+        for key, result in completed.items():
+            j, start = key.split('.')
+            if result['state'] == 'COMPLETED' and result.get('finished_at', 0) > int(start):
+                db.execute('UPDATE samples SET finish=? WHERE job=? AND start=? AND finish IS NULL',
+                           (result['finished_at'],j,int(start)))
+            else:
+                db.execute('DELETE FROM samples WHERE job=? AND start=? AND finish IS NULL',(j,int(start)))
+        for j,v in live.items():
+            if v.get('st') != 'R' or not 0 < v['start'] <= now:
+                continue
+            e = estimates.get(j) or {}
+            valid = (e.get('node') == v['node'] and e.get('start') == v['start']
+                     and e.get('capped') is False and e.get('eta',0) > now and not e.get('paused'))
+            db.execute("""INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,NULL)
+                ON CONFLICT(job,start,bucket) DO UPDATE SET observed=excluded.observed,
+                method=excluded.method,weak=excluded.weak,eta=excluded.eta
+                WHERE samples.eta IS NULL AND excluded.eta IS NOT NULL AND samples.finish IS NULL""",
+                (j,v['start'],(now-v['start'])//300,v['node'],v['perf'],now,
+                 e.get('method') if valid else 'missing',e.get('low_confidence') if valid else None,
+                 e.get('eta') if valid else None))
+        if now // 3600 != db.execute('PRAGMA user_version').fetchone()[0]:
+            db.execute('DELETE FROM samples WHERE observed<?',(now-30*86400,))
+            db.execute('PRAGMA user_version=%d' % (now//3600))
