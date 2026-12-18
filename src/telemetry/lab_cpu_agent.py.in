@@ -6,9 +6,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lab_cpu as cpu
 
-NODE = @@HOST_ALIASES@@.get(
-    socket.gethostname().split('.')[0], socket.gethostname().split('.')[0]
-)
+_SHORT_HOST = socket.gethostname().split('.')[0]
+NODE = @@HOST_ALIASES@@.get(_SHORT_HOST, _SHORT_HOST)
 BIN = Path('/opt/lab-slurm/25.11.9/bin')
 CG = Path('/sys/fs/cgroup')
 V1 = not (CG / 'cgroup.controllers').exists()
@@ -20,6 +19,15 @@ WINDOW = 30
 GROW_AT = 0.70
 IDLE_BELOW = 0.10
 PSI_LIMIT = 5
+
+_RE_LAB_KEY = re.compile(r';LAB_KEY=([a-f0-9]{32});')
+_RE_TRAILING_EXTRA = re.compile(
+    r'(?:^| )--extra=(cpu1-[am]-[0-9a-f]{32}-[0-9a-f]{32}) '
+    r'--qos=[a-z0-9_.-]+ --comment=LAB_OWNER=[a-zA-Z0-9_.-]+;LAB_TARGET=[a-zA-Z0-9_.-]+;[^\s]*$'
+)
+_RE_JOB_CGROUP = re.compile(r'job_([0-9]+)')
+_RE_STEP_DIR = re.compile(r'step_(?:batch|extern|interactive|[0-9]+)')
+_RE_TASK_DIR = re.compile(r'task_(?:special|[0-9]+)')
 
 
 def cpulist(raw):
@@ -76,29 +84,26 @@ def queue():
         j, uid, n, total, req, state, acct, start, submit, tag = line.split('|', 9)
         if not j.isdigit() or n != NODE or not total.isdigit():
             raise ValueError('unexpected allocation')
-        m = re.search(r';LAB_KEY=([a-f0-9]{32});', tag)
         row = dict(total=int(total), state=state)
         if (
             uid == '@@DISPATCH_UID@@'
             and state == 'R'
-            and m
             and req.isdigit()
-            and acct.startswith('u_')
+            and (acct.startswith('u_') or acct == 'lab')
             and tag.startswith('LAB_OWNER=')
             and 'LEGACY_HOLD=' not in tag
         ):
-            row.update(
-                start=iso(start), submit=iso(submit), account=acct, request=int(req), profile=m[1]
-            )
+            m = _RE_LAB_KEY.search(tag)
+            if m:
+                row.update(
+                    start=iso(start), submit=iso(submit), account=acct, request=int(req), profile=m[1]
+                )
         q[j] = row
     return q
 
 
 def trailing_marker(line):
-    m = re.search(
-        r'(?:^| )--extra=(cpu1-[am]-[0-9a-f]{32}-[0-9a-f]{32}) --qos=[a-z0-9_.-]+ --comment=LAB_OWNER=[a-zA-Z0-9_.-]+;LAB_TARGET=[a-zA-Z0-9_.-]+;[^\s]*$',
-        line,
-    )
+    m = _RE_TRAILING_EXTRA.search(line)
     return m[1] if m else ''
 
 
@@ -133,7 +138,7 @@ def paths():
     pattern = 'uid_*/job_*' if V1 else 'job_*'
     out = {}
     for p in ROOT.glob(pattern):
-        m = re.fullmatch('job_([0-9]+)', p.name)
+        m = _RE_JOB_CGROUP.fullmatch(p.name)
         if m:
             if m[1] in out:
                 raise ValueError('duplicate cgroup')
@@ -145,7 +150,10 @@ def usage(p):
     if V1:
         root = CG / 'cpu,cpuacct/slurm' / p.parent.name / p.name
         return int((root / 'cpuacct.usage').read_text()) / 1e9
-    return int(dict(x.split() for x in (p / 'cpu.stat').read_text().splitlines())['usage_usec']) / 1e6
+    for line in (p / 'cpu.stat').read_text().splitlines():
+        if line.startswith('usage_usec '):
+            return int(line.split()[1]) / 1e6
+    raise KeyError('usage_usec')
 
 
 def core_usage(p, ids):
@@ -172,8 +180,13 @@ def topology(allowed):
 def counters(allowed):
     d = {}
     for line in Path('/proc/stat').read_text().splitlines():
+        if not line.startswith('cpu'):
+            # /proc/stat lists aggregate and per-CPU lines first; stop before the massive `intr` line.
+            if d:
+                break
+            continue
         fields = line.split()
-        if fields[0].startswith('cpu') and fields[0][3:].isdigit():
+        if fields[0][3:].isdigit():
             i = int(fields[0][3:])
             if i in allowed:
                 ticks = list(map(int, fields[1:9]))
@@ -301,36 +314,67 @@ def headroom(n, used, loans, avg, current, psi, blocked, idle_count=0):
     return min(budget, max(0, n - used)), 'open' if n > used else 'full'
 
 
-def task_paths(root, v1=V1):
-    batch = root / 'step_batch'
-    if any(d.name != 'step_batch' for d in root.glob('step_*')):
-        raise ValueError('additional steps')
-    if v1:
-        if root.parent.name != 'uid_@@DISPATCH_UID@@':
-            raise ValueError('not dispatch group')
-        user = batch
-        hierarchy = [root, batch]
-    else:
-        user = batch / 'user'
-        hierarchy = [root, batch, user]
-    task = user / 'task_0'
-    if not task.is_dir() or any(t.name not in ('task_0', 'task_special') for t in user.glob('task_*')):
+def _collect_cgroup_tree(root, v1=V1):
+    """Enumerate root -> step(/user) -> task_* in ancestor-first order, supporting srun sub-steps and multi-task jobs."""
+    if v1 and root.parent.name != 'uid_@@DISPATCH_UID@@':
+        raise ValueError('not dispatch group')
+    steps = sorted((d for d in root.glob('step_*') if d.is_dir() and not d.is_symlink()), key=lambda p: p.name)
+    if not any(d.name == 'step_batch' for d in steps):
         raise ValueError('unexpected layout')
-    return hierarchy + [task]
+    for d in steps:
+        if not _RE_STEP_DIR.fullmatch(d.name):
+            raise ValueError('additional steps')
+    ordered = [root]
+    leaves = []
+    batch_task0 = False
+    for step in steps:
+        ordered.append(step)
+        containers = [step]
+        if not v1:
+            user_dir = step / 'user'
+            if user_dir.is_dir() and not user_dir.is_symlink():
+                ordered.append(user_dir)
+                containers = [user_dir]
+        for container in containers:
+            tasks = sorted(
+                (t for t in container.glob('task_*') if t.is_dir() and not t.is_symlink()),
+                key=lambda p: p.name,
+            )
+            for t in tasks:
+                if not _RE_TASK_DIR.fullmatch(t.name):
+                    raise ValueError('unexpected layout')
+                ordered.append(t)
+                leaves.append(t)
+                if step.name == 'step_batch' and t.name == 'task_0':
+                    batch_task0 = True
+    if not batch_task0:
+        raise ValueError('unexpected layout')
+    return ordered, leaves
 
 
-def check_threads(task, expected, v1=V1):
+def task_paths(root, v1=V1):
+    return _collect_cgroup_tree(root, v1)[0]
+
+
+def check_threads(tasks, expected, v1=V1):
     # Explicit affinity (taskset, NUMA binding, application pinning) always wins.
-    tids = (task / ('tasks' if v1 else 'cgroup.threads')).read_text().split()
-    if not tids or len(tids) > 8192:
-        return False
-    for t in tids:
-        try:
-            if os.sched_getaffinity(int(t)) != expected:
-                return False
-        except ProcessLookupError:
-            continue
-    return True
+    if isinstance(tasks, Path):
+        tasks = [tasks]
+    total_tids = 0
+    for task in tasks:
+        tids = (task / ('tasks' if v1 else 'cgroup.threads')).read_text().split()
+        if len(tids) > 8192:
+            return False
+        total_tids += len(tids)
+        if total_tids > 16384:
+            return False
+        for t in tids:
+            try:
+                if os.sched_getaffinity(int(t)) != expected:
+                    return False
+            except ProcessLookupError:
+                continue
+    return total_tids > 0
 
 
 def change(root, ident, base, old, new, v1=V1):
@@ -338,7 +382,7 @@ def change(root, ident, base, old, new, v1=V1):
     if not base or not base <= old or not base <= new or old == new:
         raise ValueError('invalid base')
     effective = 'cpuset.effective_cpus' if v1 else 'cpuset.cpus.effective'
-    dirs = task_paths(root, v1)
+    dirs, leaves = _collect_cgroup_tree(root, v1)
     handles = []
     modified = []
 
@@ -372,7 +416,7 @@ def change(root, ident, base, old, new, v1=V1):
                 modified.append(fd)
         if not modified or handles[0] != modified[0] or os.fstat(handles[0]).st_ino != ident:
             raise ValueError('new cgroup')
-        if not check_threads(dirs[-1], old, v1):
+        if not check_threads(leaves, old, v1):
             raise ValueError('application affinity')
 
         def apply(a, b):
@@ -387,7 +431,7 @@ def change(root, ident, base, old, new, v1=V1):
             apply(old, new)
             if any(read(fd, effective) != new for fd in handles):
                 raise ValueError('not effective')
-            if not check_threads(dirs[-1], new, v1):
+            if not check_threads(leaves, new, v1):
                 raise ValueError('affinity did not follow')
         except BaseException:
             for fd in modified:
@@ -479,6 +523,8 @@ class Agent:
         for j, p in groups.items():
             q = self.q.get(j, {})
             ids = mask(p, EFFECT)
+            sorted_ids = sorted(ids)
+            cap = len(sorted_ids)
             if q.get('state') != 'R' or not ids or not ids <= self.online:
                 exact = False
             auto, key = self.meta.get(j, (False, ''))
@@ -488,19 +534,19 @@ class Agent:
                 prev = self.persist.get('jobs', {}).get(j, {})
             if q.get('state') != 'R' or 'profile' not in q:
                 rows[j] = dict(
-                    base_ids=sorted(ids), ids=sorted(ids), base=len(ids), cap=len(ids), mode='fixed'
+                    base_ids=sorted_ids, ids=sorted_ids, base=cap, cap=cap, mode='fixed'
                 )
                 continue
-            r = dict(q, ids=sorted(ids), inode=ident, key=key)
+            r = dict(q, ids=sorted_ids, inode=ident, key=key)
             valid = registered(r, prev)
-            if not valid and len(ids) != q['total']:
+            if not valid and cap != q['total']:
                 exact = False
                 auto = False
-            base = prev['base_ids'] if valid else sorted(ids)
+            base = prev['base_ids'] if valid else sorted_ids
             r.update(
                 base_ids=base,
                 base=len(base),
-                cap=len(ids),
+                cap=cap,
                 mode='auto' if auto else 'fixed',
                 raw=usage(p),
                 ts=now,
@@ -511,7 +557,7 @@ class Agent:
                 recent=[],
                 peak=0.0,
                 last_change=0.0,
-                peak_cap=len(ids),
+                peak_cap=cap,
                 p95=0.0,
                 mean=None,
             )
@@ -526,10 +572,10 @@ class Agent:
                     peak=prev['peak'],
                     last_change=prev.get('last_change', 0),
                 )
-                if 0 < dt <= 2.5 * PERIOD and 0 <= r['raw'] - prev['raw'] <= (len(ids) + 0.25) * dt:
-                    v = min(len(ids), (r['raw'] - prev['raw']) / dt)
+                if 0 < dt <= 2.5 * PERIOD and 0 <= r['raw'] - prev['raw'] <= (cap + 0.25) * dt:
+                    v = min(cap, (r['raw'] - prev['raw']) / dt)
                     r['recent'] = [e for e in prev['recent'] if 0 <= now - e[0] < 20] + [
-                        [now, v, dt, len(ids)]
+                        [now, v, dt, cap]
                     ]
                     r['mean'] = round(
                         sum(x[1] * x[2] for x in r['recent']) / sum(x[2] for x in r['recent']), 4
@@ -541,7 +587,7 @@ class Agent:
                     r['samples'] += 1
                     if r['mode'] == 'auto' and prev['mode'] == 'auto':
                         r['cold'] = prev['cold']
-                        ratio = v / len(ids)
+                        ratio = v / cap
                         means = job_window(r, prev, ratio, dt, load)
                         r['delta'] = gauge(r, ratio, dt, means)
             r['p95'] = cpu.quantile(r['hist'])
@@ -614,15 +660,23 @@ class Agent:
         psi = pressure()
         exact = self.sample(groups, now, current)
         rows = self.cpu
-        counts = collections.Counter(c for r in rows.values() for c in r['ids'])
-        free = self.online - set(counts)
+        counts = collections.Counter()
+        core_owners = collections.defaultdict(list)
         for job, r in rows.items():
-            peers = [x for j, x in rows.items() if j != job and set(x['ids']).intersection(r['ids'])]
-            r['peer'] = (
-                'solo'
-                if not peers
-                else (cpu.shape(peers[0]) if len(peers) == 1 and peers[0].get('key') else '?')
-            )
+            for c in r['ids']:
+                counts[c] += 1
+                core_owners[c].append(job)
+        occupied = set(counts)
+        free = self.online - occupied
+        for job, r in rows.items():
+            peer_ids = {oj for c in r['ids'] for oj in core_owners[c] if oj != job}
+            if not peer_ids:
+                r['peer'] = 'solo'
+            elif len(peer_ids) == 1:
+                peer_row = rows[next(iter(peer_ids))]
+                r['peer'] = cpu.shape(peer_row) if peer_row.get('key') else '?'
+            else:
+                r['peer'] = '?'
             r['shared'] = sorted(k for k in set(r['ids']) - set(r['base_ids']) if counts[k] > 1)
         mem = snapshot(Path('/run/lab-reserve/pressure.json'))
         ok = mem.get('level') == 'ok' and -3 <= now - mem.get('ts', 0) < 30
@@ -648,23 +702,28 @@ class Agent:
         ):
             if not exact or r['mode'] != 'auto':
                 continue
+            delta = r.get('delta', 0)
             ids = set(r['ids'])
             base = set(r['base_ids'])
-            candidates = idle if gate == 'idle_only' and not r['shared'] else free
-            choices = ranking(candidates, base, load, self.numa, self.siblings, set(counts))
-            delta = r.get('delta', 0)
             if delta < 0 and ids - base:
                 drop = max(ids - base, key=lambda i: (counts[i], load[i], i))
                 if self.resize(j, rows, groups, ids - {drop}, 'return', now):
                     break
-            elif r['shared'] and choices:
-                if self.resize(j, rows, groups, ids - {r['shared'][0]} | {choices[0]}, 'move', now):
-                    break
-            elif delta > 0 and budget and choices:
-                if self.resize(j, rows, groups, ids | {choices[0]}, 'borrow', now):
-                    budget -= 1
-                    break
-            elif delta > 0 and gate == 'full' and not free:
+            elif r['shared'] or (delta > 0 and budget):
+                candidates = idle if gate == 'idle_only' and not r['shared'] else free
+                choices = (
+                    ranking(candidates, base, load, self.numa, self.siblings, occupied)
+                    if candidates
+                    else ()
+                )
+                if r['shared'] and choices:
+                    if self.resize(j, rows, groups, ids - {r['shared'][0]} | {choices[0]}, 'move', now):
+                        break
+                elif delta > 0 and budget and choices:
+                    if self.resize(j, rows, groups, ids | {choices[0]}, 'borrow', now):
+                        budget -= 1
+                        break
+            if delta > 0 and gate == 'full' and not free:
                 # No spare core. Do not initiate sharing without evidence.
                 import lab_auto
 

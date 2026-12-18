@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""Managed short-lived interactive GPU debugging shell over a Fernet-authenticated PTY bridge."""
+import argparse
+import base64
+import errno
+import fcntl
+import json
+import os
+import pty
+import re
+import secrets
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import time
+import tty
+
+sys.path.insert(0, '/usr/libexec')
+import lab_route as route
+
+SUBMIT_BIN = "/opt/lab-slurm/bin/lab-submit"
+CANCEL_BIN = "/opt/lab-slurm/bin/lab-cancel"
+SQUEUE_BIN = "/opt/lab-slurm/25.11.9/bin/squeue"
+HOST_TO_NODE = @@HOST_ALIASES@@
+NODE_IPS = @@NODE_IPS@@
+MAX_WALLTIME_SECONDS = 2 * 3600
+DEFAULT_WALLTIME = "01:00:00"
+DEFAULT_IDLE_SECONDS = 1800
+MAX_FRAME_BYTES = 262144
+PTY_CTX = b"lab/pty/v1"
+
+
+def local_node_name():
+    h = socket.gethostname().split(".")[0]
+    return HOST_TO_NODE.get(h, h)
+
+
+def parse_walltime(value):
+    text = str(value or "").strip()
+    m = re.fullmatch(r"(?:(\d+)-)?(\d{1,2})(?::(\d{2})(?::(\d{2}))?)?", text)
+    if not m:
+        raise ValueError("Use minutes or [D-]HH:MM[:SS], at most 02:00:00")
+    days_s, p1, p2, p3 = m.groups()
+    if days_s is not None:
+        if p2 is None or p3 is None:
+            raise ValueError("Use D-HH:MM:SS format")
+        sec = int(days_s) * 86400 + int(p1) * 3600 + int(p2) * 60 + int(p3)
+    elif p2 is None:
+        sec = int(p1) * 60
+    elif p3 is None:
+        sec = int(p1) * 60 + int(p2)
+    else:
+        sec = int(p1) * 3600 + int(p2) * 60 + int(p3)
+    if not 60 <= sec <= MAX_WALLTIME_SECONDS:
+        raise ValueError(
+            "Interactive lab-shell --time must be between 00:01:00 and 02:00:00 (use lab-submit for batch training)"
+        )
+    return sec
+
+
+def _read_exact(sock, size):
+    chunks = []
+    rem = size
+    while rem > 0:
+        piece = sock.recv(rem)
+        if not piece:
+            raise EOFError("connection closed")
+        chunks.append(piece)
+        rem -= len(piece)
+    return b"".join(chunks)
+
+
+def send_frame(sock, key, obj):
+    cipher = route.seal(key, PTY_CTX, json.dumps(obj, separators=(",", ":"))).encode("ascii")
+    if len(cipher) > MAX_FRAME_BYTES:
+        raise ValueError("frame too large")
+    sock.sendall(struct.pack("!I", len(cipher)) + cipher)
+
+
+def recv_frame(sock, key):
+    (length,) = struct.unpack("!I", _read_exact(sock, 4))
+    if not 1 <= length <= MAX_FRAME_BYTES:
+        raise ValueError("invalid frame length")
+    raw = _read_exact(sock, length).decode("ascii")
+    return json.loads(route.unpack(key, PTY_CTX, raw))
+
+
+def terminal_size(fd=0):
+    try:
+        rows, cols, _, _ = struct.unpack("HHHH", fcntl.ioctl(fd, termios.TIOCGWINSZ, b"\x00" * 8))
+        if rows > 0 and cols > 0:
+            return rows, cols
+    except OSError:
+        pass
+    return 24, 80
+
+
+def set_pty_winsize(fd, rows, cols):
+    try:
+        rows = max(1, min(int(rows), 500))
+        cols = max(1, min(int(cols), 1000))
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+    except OSError:
+        pass
+
+
+def run_worker(argv):
+    if len(argv) < 3:
+        sys.exit("invalid worker invocation")
+    host, port_s, idle_s, *rest = argv
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    port = int(port_s)
+    idle_limit = max(60, min(int(idle_s), MAX_WALLTIME_SECONDS))
+    ticket = os.environ.pop("LAB_PTY_TICKET", "")
+    job_id = os.environ.get("SLURM_JOB_ID", "")
+    if not ticket or not job_id.isdigit():
+        sys.exit("[lab-shell] missing interactive session ticket or Slurm allocation")
+    key = ticket.encode("ascii")
+    shell_cmd = rest if rest else [os.environ.get("SHELL") or "/bin/bash", "-i"]
+
+    with socket.create_connection((host, port), timeout=15) as sock:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        send_frame(
+            sock,
+            key,
+            {"t": "hello", "job": job_id, "node": local_node_name(), "pid": os.getpid()},
+        )
+        sock.settimeout(15)
+        ready = recv_frame(sock, key)
+        if ready.get("t") != "ready" or ready.get("job") != job_id:
+            sys.exit("[lab-shell] client handshake failed")
+        sock.settimeout(None)
+
+        master_fd, slave_fd = pty.openpty()
+        set_pty_winsize(master_fd, ready.get("rows", 24), ready.get("cols", 80))
+        env = dict(os.environ, TERM=str(ready.get("term") or os.environ.get("TERM") or "xterm-256color"))
+
+        pid = os.fork()
+        if pid == 0:
+            os.close(master_fd)
+            os.setsid()
+            try:
+                fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
+            except OSError:
+                pass
+            os.dup2(slave_fd, 0)
+            os.dup2(slave_fd, 1)
+            os.dup2(slave_fd, 2)
+            if slave_fd > 2:
+                os.close(slave_fd)
+            os.execvpe(shell_cmd[0], shell_cmd, env)
+            os._exit(127)
+
+        os.close(slave_fd)
+        last_input = time.monotonic()
+        exit_code = 0
+        reason = "exited"
+        try:
+            while True:
+                done_pid, status = os.waitpid(pid, os.WNOHANG)
+                if done_pid == pid:
+                    exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128
+                    break
+                if time.monotonic() - last_input >= idle_limit:
+                    notice = (
+                        f"\r\n[lab-shell] Idle timeout ({idle_limit}s) reached; releasing GPU allocation.\r\n"
+                    ).encode("utf-8")
+                    send_frame(sock, key, {"t": "out", "d": base64.b64encode(notice).decode("ascii")})
+                    reason = "idle_timeout"
+                    try:
+                        os.killpg(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                    break
+                rlist, _, _ = select.select([master_fd, sock], [], [], 1.0)
+                if master_fd in rlist:
+                    try:
+                        chunk = os.read(master_fd, 16384)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            chunk = b""
+                        else:
+                            raise
+                    if not chunk:
+                        _, status = os.waitpid(pid, 0)
+                        exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 0
+                        break
+                    send_frame(sock, key, {"t": "out", "d": base64.b64encode(chunk).decode("ascii")})
+                if sock in rlist:
+                    msg = recv_frame(sock, key)
+                    kind = msg.get("t")
+                    if kind == "in":
+                        raw = base64.b64decode(msg.get("d", ""))
+                        if raw:
+                            last_input = time.monotonic()
+                            os.write(master_fd, raw)
+                    elif kind == "winch":
+                        set_pty_winsize(master_fd, msg.get("rows", 24), msg.get("cols", 80))
+                        try:
+                            os.killpg(pid, signal.SIGWINCH)
+                        except OSError:
+                            pass
+                    elif kind == "close":
+                        break
+        except (EOFError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            try:
+                if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                    os.killpg(pid, signal.SIGTERM)
+                    time.sleep(0.3)
+                    if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                        os.killpg(pid, signal.SIGKILL)
+                        os.waitpid(pid, 0)
+            except OSError:
+                pass
+            try:
+                send_frame(sock, key, {"t": "exit", "code": exit_code, "reason": reason})
+            except Exception:
+                pass
+    return exit_code
+
+
+def _job_state(job_id):
+    try:
+        out = subprocess.run(
+            [SQUEUE_BIN, "-h", "-j", job_id, "-o", "%t|%N|%r"],
+            text=True,
+            capture_output=True,
+            timeout=5,
+            check=False,
+        ).stdout.strip()
+        if not out:
+            return None
+        parts = out.split("|", 2)
+        return parts if len(parts) == 3 else None
+    except Exception:
+        return None
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="lab-shell",
+        description="Managed short-lived interactive GPU debugging shell (max 2h, auto-cancels on disconnect/idle)",
+    )
+    p.add_argument("--vram", type=int, default=8, help="Per-GPU VRAM budget in GiB (default: 8)")
+    p.add_argument("--gpus", type=int, default=1, help="Number of whole GPUs on one node (default: 1)")
+    p.add_argument("--cpus", default="4", help="Logical CPUs or auto (default: 4)")
+    p.add_argument("--mem", default="auto", help="Host RAM reservation (default: auto)")
+    p.add_argument("--compute", choices=["auto", "light", "normal", "heavy"], default="auto")
+    p.add_argument("--type", choices=["C", "CG"], default="C")
+    p.add_argument(
+        "--time",
+        default=DEFAULT_WALLTIME,
+        help="Session walltime limit, max 02:00:00 (default: 01:00:00)",
+    )
+    p.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=DEFAULT_IDLE_SECONDS,
+        help="Auto-release GPU after N seconds without keyboard input (60..7200, default: 1800)",
+    )
+    p.add_argument("-J", "--name", default="lab-shell", help="Slurm job name")
+    p.add_argument("-w", "--nodelist", default="", help="Force specific node")
+    p.add_argument("--strict", dest="strict_node", default="", help="Strict node, same as -w")
+    p.add_argument("--prefer", default="", help="Preferred node")
+    p.add_argument("--prefer-wait", default="", help="Soft preference wait (e.g. 2m)")
+    p.add_argument("--exclusive-gpu", action="store_true", help="Reserve whole GPU(s) with MPS off")
+    p.add_argument("--no-mps", action="store_true", help="Disable shared MPS wrapper")
+    p.add_argument("--extra-dirs", default="", help="Extra local/shared directories for MPS ACLs")
+    p.add_argument("--dry-run", action="store_true", help="Validate placement and rate without launching")
+    p.add_argument("cmd", nargs=argparse.REMAINDER, help="Optional interactive command after --")
+    return p
+
+
+def build_submit_argv(args, callback_ip, callback_port):
+    cmd = [
+        SUBMIT_BIN,
+        "--vram",
+        str(args.vram),
+        "--gpus",
+        str(args.gpus),
+        "--cpus",
+        str(args.cpus),
+        "--mem",
+        str(args.mem),
+        "--compute",
+        args.compute,
+        "--type",
+        args.type,
+        "--time",
+        args.time,
+        "-J",
+        args.name,
+        "--no-local-output",
+        "-o",
+        "/dev/null",
+    ]
+    target_node = args.nodelist or args.strict_node
+    if target_node:
+        cmd += ["-w", target_node]
+    elif args.prefer:
+        cmd += ["--prefer", args.prefer]
+        if args.prefer_wait:
+            cmd += ["--prefer-wait", args.prefer_wait]
+    if args.exclusive_gpu:
+        cmd.append("--exclusive-gpu")
+    if args.no_mps:
+        cmd.append("--no-mps")
+    if args.extra_dirs:
+        cmd += ["--extra-dirs", args.extra_dirs]
+    if args.dry_run:
+        cmd.append("--dry-run")
+    user_cmd = args.cmd[1:] if (args.cmd and args.cmd[0] == "--") else list(args.cmd)
+    cmd += [
+        "--",
+        "/usr/bin/python3",
+        "-I",
+        "/opt/lab-slurm/bin/lab-shell",
+        "--internal-pty-worker",
+        callback_ip,
+        str(callback_port),
+        str(args.idle_timeout),
+    ]
+    if user_cmd:
+        cmd += ["--", *user_cmd]
+    return cmd
+
+
+def main(argv=None):
+    raw_argv = sys.argv[1:] if argv is None else list(argv)
+    if raw_argv[:1] == ["--internal-pty-worker"]:
+        sys.exit(run_worker(raw_argv[1:]))
+
+    p = build_parser()
+    args = p.parse_args(raw_argv)
+    try:
+        wall_sec = parse_walltime(args.time)
+    except ValueError as exc:
+        p.error(str(exc))
+    if not 60 <= args.idle_timeout <= MAX_WALLTIME_SECONDS:
+        p.error(f"--idle-timeout must be between 60 and {MAX_WALLTIME_SECONDS} seconds")
+
+    origin = local_node_name()
+    bind_ip = NODE_IPS.get(origin, "127.0.0.1")
+    if args.dry_run:
+        print(
+            f"[lab-shell] Interactive debug session: walltime={wall_sec}s (max 7200s), idle_timeout={args.idle_timeout}s",
+            flush=True,
+        )
+        sub = subprocess.run(build_submit_argv(args, bind_ip, 0))
+        return sub.returncode
+
+    ticket = secrets.token_urlsafe(32)
+    key = ticket.encode("ascii")
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind((bind_ip, 0))
+    listener.listen(2)
+    port = listener.getsockname()[1]
+
+    submit_env = dict(os.environ, LAB_PTY_TICKET=ticket)
+    job_id = None
+    is_tty = os.isatty(0)
+    saved_tty = termios.tcgetattr(0) if is_tty else None
+    winch_pending = [False]
+
+    def _cancel_job():
+        if job_id:
+            subprocess.run(
+                [CANCEL_BIN, job_id],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=10,
+            )
+
+    try:
+        res = subprocess.run(
+            build_submit_argv(args, bind_ip, port),
+            env=submit_env,
+            text=True,
+            capture_output=True,
+        )
+        if res.stdout:
+            sys.stdout.write(res.stdout)
+        if res.stderr:
+            sys.stderr.write(res.stderr)
+        if res.returncode != 0:
+            return res.returncode
+        m = re.search(r"Submitted batch job (\d+)", res.stdout)
+        if not m:
+            sys.stderr.write("[lab-shell] Could not parse submitted job ID.\n")
+            return 1
+        job_id = m.group(1)
+        print(
+            f"[lab-shell] Waiting for GPU allocation (Job {job_id}, idle-timeout={args.idle_timeout}s; Ctrl-C cancels cleanly)...",
+            file=sys.stderr,
+            flush=True,
+        )
+
+        conn = None
+        last_check = 0.0
+        while conn is None:
+            rlist, _, _ = select.select([listener], [], [], 1.0)
+            if rlist:
+                cand, _ = listener.accept()
+                cand.settimeout(8.0)
+                try:
+                    hello = recv_frame(cand, key)
+                    if hello.get("t") == "hello" and hello.get("job") == job_id:
+                        conn = cand
+                        conn.settimeout(None)
+                        conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        print(
+                            f"[lab-shell] Connected to {hello.get('node', '?')} (Job {job_id}). Type 'exit' to release the GPU.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        break
+                except Exception:
+                    pass
+                cand.close()
+            if time.monotonic() - last_check >= 3.0:
+                last_check = time.monotonic()
+                st = _job_state(job_id)
+                if st is None:
+                    sys.stderr.write(f"[lab-shell] Job {job_id} ended before attaching.\n")
+                    job_id = None
+                    return 1
+
+        listener.close()
+        rows, cols = terminal_size(0)
+        send_frame(
+            conn,
+            key,
+            {
+                "t": "ready",
+                "job": job_id,
+                "rows": rows,
+                "cols": cols,
+                "term": os.environ.get("TERM", "xterm-256color"),
+            },
+        )
+
+        if is_tty:
+            def _on_winch(signum, frame):
+                winch_pending[0] = True
+
+            signal.signal(signal.SIGWINCH, _on_winch)
+            tty.setraw(0)
+
+        exit_code = 0
+        watch_fds = [0, conn]
+        while True:
+            if winch_pending[0]:
+                winch_pending[0] = False
+                r, c = terminal_size(0)
+                send_frame(conn, key, {"t": "winch", "rows": r, "cols": c})
+            rlist, _, _ = select.select(watch_fds, [], [], 0.5)
+            if 0 in rlist:
+                data = os.read(0, 4096)
+                if not data:
+                    watch_fds = [conn]
+                    send_frame(conn, key, {"t": "close"})
+                else:
+                    send_frame(conn, key, {"t": "in", "d": base64.b64encode(data).decode("ascii")})
+            if conn in rlist:
+                msg = recv_frame(conn, key)
+                kind = msg.get("t")
+                if kind == "out":
+                    raw = base64.b64decode(msg.get("d", ""))
+                    if raw:
+                        os.write(1, raw)
+                elif kind == "exit":
+                    exit_code = int(msg.get("code", 0))
+                    break
+        conn.close()
+        return exit_code
+    except KeyboardInterrupt:
+        sys.stderr.write("\r\n[lab-shell] Interrupted; cancelling GPU allocation...\r\n")
+        return 130
+    finally:
+        if saved_tty is not None:
+            try:
+                termios.tcsetattr(0, termios.TCSAFLUSH, saved_tty)
+            except OSError:
+                pass
+        try:
+            listener.close()
+        except Exception:
+            pass
+        _cancel_job()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

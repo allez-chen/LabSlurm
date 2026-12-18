@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import stat
 import sys
 import tempfile
@@ -13,12 +14,14 @@ import weakref
 
 BASE = Path('/var/tmp')
 RESERVE = 20 * 1024**3
+RUNTIME_RESERVE = 10 * 1024**3
 INTERVAL = 30
 BLOCK = 1024**2
 NAME = re.compile(r'(?:events\.out\.tfevents\.[^/]+|run-[^/]+\.wandb)')
 SHARED = (Path('/shared/users'), Path('/shared_pools'))
 _session = None
 _lock = threading.RLock()
+_signals_installed = False
 
 
 def local_ready():
@@ -30,6 +33,14 @@ def local_ready():
     if (device / 'partition').exists():
         device = device.parent
     return (device / 'queue/rotational').read_text().strip() == '0'
+
+
+def runtime_space_ok():
+    try:
+        fs = os.statvfs(BASE)
+        return fs.f_bavail * fs.f_frsize >= RUNTIME_RESERVE
+    except OSError:
+        return False
 
 
 def shared(directory):
@@ -101,8 +112,11 @@ def copy_tail(folder, known=None, final=False):
             os.fsync(dst)
             if final:
                 compare(src, dst, size)
-                if (regular(src).st_size != size or regular(dst).st_size != size
-                        or not os.path.samestat(os.stat(target, follow_symlinks=False), st)):
+                if (
+                    regular(src).st_size != size
+                    or regular(dst).st_size != size
+                    or not os.path.samestat(os.stat(target, follow_symlinks=False), st)
+                ):
                     raise ValueError('log changed during final verification')
         finally:
             os.close(dst)
@@ -135,6 +149,8 @@ class Spool:
         self.lease = (self.root / 'lock').open('xb')
         fcntl.flock(self.lease, fcntl.LOCK_EX)
         self.stop = threading.Event()
+        self.finish_lock = threading.Lock()
+        self.finished = False
         self.wandb = {}
         self.writers = weakref.WeakSet()
         self.can_remove = True
@@ -152,31 +168,38 @@ class Spool:
         sync(self.root, offsets, self.can_remove)
 
     def finish(self):
-        for writer in list(self.writers):
-            try:
-                writer.close()
-            except Exception as exc:
-                self.can_remove = False
-                print(f'[lab-log] writer close failed: {type(exc).__name__}', file=sys.stderr)
-        self.stop.set()
-        self.thread.join(timeout=30)
-        if not self.thread.is_alive():
-            self.lease.close()
-            if list(self.root.iterdir()) == [self.root / 'lock']:
-                (self.root / 'lock').unlink()
-                self.root.rmdir()
+        with self.finish_lock:
+            if self.finished:
                 return
-        print(f'[lab-log] pending local recovery: {self.root}', file=sys.stderr)
+            self.finished = True
+            for writer in list(self.writers):
+                try:
+                    writer.close()
+                except Exception as exc:
+                    self.can_remove = False
+                    print(f'[lab-log] writer close failed: {type(exc).__name__}', file=sys.stderr)
+            self.stop.set()
+            self.thread.join(timeout=30)
+            if not self.thread.is_alive():
+                self.lease.close()
+                if self.root.exists() and list(self.root.iterdir()) == [self.root / 'lock']:
+                    (self.root / 'lock').unlink()
+                    self.root.rmdir()
+                    return
+            print(f'[lab-log] pending local recovery: {self.root}', file=sys.stderr)
 
 
 def session():
     global _session
     with _lock:
+        if _session is not None and _session.pid == os.getpid():
+            if not runtime_space_ok():
+                return None
+            return _session
         if not local_ready():
             print('[lab-log] no eligible local SSD, using original path', file=sys.stderr)
             return None
-        if _session is None or _session.pid != os.getpid():
-            _session = Spool(os.environ['SLURM_JOB_ID'])
+        _session = Spool(os.environ['SLURM_JOB_ID'])
         return _session
 
 
@@ -188,9 +211,14 @@ def finish():
 def recover(root):
     root = Path(root).absolute()
     meta = root.lstat()
-    if (root.parent != BASE or not re.fullmatch(r'lab-log-\d+-[a-z0-9_]+', root.name)
-            or not stat.S_ISDIR(meta.st_mode) or meta.st_uid != os.geteuid()
-            or meta.st_mode & 0o077 or os.geteuid() == 0):
+    if (
+        root.parent != BASE
+        or not re.fullmatch(r'lab-log-\d+-[a-z0-9_]+', root.name)
+        or not stat.S_ISDIR(meta.st_mode)
+        or meta.st_uid != os.geteuid()
+        or meta.st_mode & 0o077
+        or os.geteuid() == 0
+    ):
         raise ValueError('private spool directory required')
     with (root / 'lock').open('rb') as lease:
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -237,6 +265,7 @@ def stage(path, kind):
 
 class Proxy:
     """Override one module-local attribute without changing global TensorFlow I/O."""
+
     def __init__(self, original, **fields):
         self._original = original
         vars(self).update(fields)
@@ -276,10 +305,14 @@ def wandb(module):
         proto = original(settings, *args, **kwargs)
         sync = getattr(proto, 'sync_file', None)
         name = getattr(sync, 'value', '')
-        if (name and Path(name).name.startswith('run-') and name.endswith('.wandb')
-                and getattr(settings, 'resume', None) in (None, False, 'never')
-                and not getattr(settings, 'resume_from', None)
-                and not getattr(settings, 'fork_from', None)):
+        if (
+            name
+            and Path(name).name.startswith('run-')
+            and name.endswith('.wandb')
+            and getattr(settings, 'resume', None) in (None, False, 'never')
+            and not getattr(settings, 'resume_from', None)
+            and not getattr(settings, 'fork_from', None)
+        ):
             sync.value = stage(name, 'wandb')
         return proto
 
@@ -302,8 +335,41 @@ def reset_after_fork():
     _lock = threading.RLock()
 
 
+def _install_signal_flush():
+    global _signals_installed
+    if _signals_installed or threading.current_thread() is not threading.main_thread():
+        return
+    _signals_installed = True
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            prev = signal.getsignal(sig)
+        except ValueError:
+            continue
+        if prev == signal.SIG_IGN:
+            continue
+
+        def _make_handler(previous):
+            def _handle(signum, frame):
+                try:
+                    finish()
+                except Exception:
+                    pass
+                if callable(previous):
+                    return previous(signum, frame)
+                signal.signal(signum, signal.SIG_DFL)
+                os.kill(os.getpid(), signum)
+
+            return _handle
+
+        try:
+            signal.signal(sig, _make_handler(prev))
+        except (OSError, ValueError):
+            pass
+
+
 def install():
     atexit.register(finish)
+    _install_signal_flush()
     os.register_at_fork(after_in_child=reset_after_fork)
 
 

@@ -1,6 +1,5 @@
 [Unit]
 Description=Check live data-pool free space and evacuate eligible cold data
-ConditionHost=@@HEAD@@
 After=network-online.target slurmctld.service lab-share-guard.service lab-pool-balancer.timer
 Requisite=lab-pool-balancer.timer
 

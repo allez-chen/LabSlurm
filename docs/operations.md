@@ -13,7 +13,7 @@
 | 槽位（`slot`） | 角色定位 | 存储池与主机名约束 |
 | --- | --- | --- |
 | `head` | 主控制器与存储池 1 | 承载主共享池（`p_5090`），`data_mount` 必须为 `/data`，且 `hostname` 必须与 Slurm 节点名一致 |
-| `standby` | 备用控制器与存储池 2 | 承载备控共享池（`p_pro6000`），`data_mount` 必须为 `/data` |
+| `standby` | 备用控制器与存储池 2 | 承载备控共享池（`p_pro6000`），`data_mount` 必须为 `/data`，与 `head` 共享同一套 HA 感知 v2 存储池均衡器与水位巡检定时器 |
 | `worker` | 共享存储池节点 3 | 承载第三共享池（`p_ada`），默认使用 `data_mount` 作为用户根目录 |
 | `edge` | 独立计算节点模板 | 不加入主控高可用，不承载 `/shared` 共享池；`hostname` 必须与节点名一致 |
 | `compute5+` | 横向扩展计算节点 | 沿用 `edge` 角色文件布局，不加入主控或共享池，可自由命名 `slot`（如 `compute5`） |
@@ -23,8 +23,8 @@
 | 校验项 | 允许范围 / 规则 | 备注 |
 | --- | --- | --- |
 | 节点数量 | `4` 至 `32` 台（4 个基础槽位 + 最多 28 台扩展节点） | 已通过 4 机与 5 机示例校验；上限仅作配置校验边界 |
-| 单机 GPU | `1` 至 `4` 张同规格 GPU；显存支持 `32` / `48` / `96` GiB | 按 `4 GiB` 划分 MPS 分片 |
-| 单机 CPU | 最多 `64` 个逻辑 CPU（`sockets * cores_per_socket * threads_per_core <= 64`） | `hardware.json` 校验限制 |
+| 单机 GPU | `1` 至 `16` 张同规格 GPU；显存支持 `8` 至 `192` GiB（`4 GiB` 整数倍） | 按 `4 GiB` 划分 MPS 分片（单卡最高 `48` 分片） |
+| 单机 CPU | 最多 `256` 个逻辑 CPU（`sockets * cores_per_socket * threads_per_core <= 256`） | `hardware.json` 与 `lab_cpu.py.in` 拓扑校验边界 |
 | 网络网段 | 管理网（`LAN`）为 `/24`，代理网（`PROXY_NET`）为 `/16`，二者不可重叠 | 邮件主机示例使用不可解析保留域名（如 `.invalid`） |
 
 ### 添加扩展计算节点示例
@@ -55,7 +55,7 @@
 
 - **非特权渲染边界**：[`config/layout.json`](../config/layout.json) 记录全部安装源路径与目标权限模式。[`tools/lab.py`](../tools/lab.py) 仅向仓库外私有目录输出暂存树与 `manifest.json`，**不会**直接写入系统目录、执行安装脚本、授予 SUID 位、安装 `LD_PRELOAD` 钩子或启动任何 systemd 服务。符号链接仅以元数据形式记录在清单中，**切勿**将暂存树整目录直接覆盖到生产系统根目录。
 - **目标宿主机前置条件**：控制器与计算节点须预先具备匹配的 Slurm 25.11.9 安装、MUNGE、SlurmDBD（MariaDB）、共享存储挂载、服务账号以及受限 SSH 管理员命令通道；节点账号管理工具依赖 `shadow-utils` 与 ACL 工具（可用 `python3 -B tools/dependencies.py runtime` 和 `gpu` 辅助自检）。
-- **权限与安全复查**：主备交接依赖已有的 Slurm 持久化状态与网络配置；SUID 包装器（`lab-submit-broker`、`lab-dispatch-suid`、`lab-mps-suid`）、文件所属组、目录 ACL 与 `liblab_cuda_hook.so`（`LD_PRELOAD`）必须在与生产隔离的测试环境中独立复查。
+- **权限与安全复查**：主备交接依赖已有的 Slurm 持久化状态与网络配置；SUID 包装器（`lab-submit-broker`、`lab-dispatch-suid`、`lab-mps-suid`）、文件所属组、目录 ACL 与 `liblab_cuda_hook.so`（`LD_PRELOAD`）必须在与生产隔离的测试环境中独立复查。`liblab_cuda_hook.so` 仅信任 `/system.slice/slurmstepd.scope/job_<id>`、`/system.slice/slurmd.service/job_<id>` 与 `/slurm[/uid_<uid>]/job_<id>` 等系统级根路径并以原子 CAS 同步首次检测，防止普通用户通过自定义 scope 名称绕过拦截。
 
 ---
 
@@ -69,9 +69,37 @@
 | 节点管理与数据库凭据 | `/etc/slurm/cluster_admin_ed25519`、`/etc/slurm/cluster_known_hosts`、`/etc/slurm/slurmdbd.conf` | 使用独立站点数据库账号配置 `slurmdbd`，示例模板不含真实口令 |
 | 邮件发件与镜像密钥 | `/etc/lab-slurm-email/secret`、`/etc/lab-slurm-email/mirror` | 通过 systemd `LoadCredential` 注入；邮件后端需自行部署，仓库不打包任何账号或服务商凭据 |
 | 账号绑定与运行态账本 | `/etc/slurm/user_bindings.json`、`/etc/slurm/billing_aliases.json`、`/etc/slurm/lab-reviewed-failures.json`、`/var/lib/slurm` | 保存在外部私有路径；部署前核对各节点真实 UID/主附加组、目录 ACL 与绑定归属 |
+| 科研平台凭据 | HF 与 W&B 环境令牌 | 仅非 MPS 作业可显式使用 `--forward-ml-auth`。不复制用户凭据文件，不向共享 MPS 身份传递平台令牌。 |
 
 > [!CAUTION]
 > 虽然 [`tools/package.py`](../tools/package.py) 通过文件类型黑名单、允许清单和模式扫描降低了误提交风险，但它无法穷举所有形式的凭据。**首次公开仓库或推送分支前务必人工复查 Git 历史、已暂存文件、外部依赖许可及构建输出**；若发现凭据意外进入 Git，请优先撤销并轮换对应密钥。
+
+---
+
+## 单机多卡并行、受管交互终端与高可用降级
+
+### 单机多卡整卡并行（`--gpus 1..16`）
+
+- 当 `lab-submit`、`lab-shell` 或 `lab-update` 指定 `--gpus N`（`N >= 2`）时，控制器强制启用单节点整卡独占（`gres/gpu:N`，`MPS=OFF`），禁止跨节点拼卡或分片混跑，`--vram` 保持单张物理 GPU 的申请预算。
+- 预检估算费率、`lab_plan.validate` 签名计划、`lab_pending` 队列追踪以及 `lab_billing` 的 `MAX_TRES` GPU 计费项均按实际分配物理卡数 `N` 线性计入。
+
+### 受管交互式调试会话（`lab-shell`）
+
+- 为避免在计算节点开放 `salloc` / `srun` 引发跨机 UID 漂移或产生长期闲置的僵尸会话，[`src/commands/lab-shell.in`](../src/commands/lab-shell.in) 通过正常 `lab-submit` 提交流程申请受管短时作业（硬顶 `02:00:00`，默认 `01:00:00`）。
+- 提交端在本地管理网 IP 打开一次性监听套接字并生成 256-bit 随机票据 `LAB_PTY_TICKET`（经加密派发信封传递）；执行端工作进程启动后立即弹出该环境变量，在 `lab/pty/v1` 上下文下建立 Fernet 双向认证加密帧通道，转发 PTY 输入输出与 `SIGWINCH` 终端尺寸变更。
+- 无论用户在终端输入 `exit`、按下 `Ctrl-C`、SSH 连接意外中断，还是连续无键盘输入达到 `--idle-timeout`（`60..7200` 秒，默认 `1800` 秒），会话都会自动清理进程组并调用 `lab-cancel` 立即释放 GPU。
+
+### 隐藏式 Web 运维管理控制台（`/admin`）
+
+- 集群面板在 `http://@@VIP@@/admin` 提供不在顶部主导航、登录快捷栏或公开用户文档中展示的隐藏运维入口，响应头默认附带 `X-Robots-Tag: noindex, nofollow`。
+- 访问与变更操作要求已通过 SSH 实时核验具备 `root` 或 `sudo` 权限的管理员会话（未登录自动跳转至 `/login?next=%2Fadmin`，普通训练成员访问将被拦截并提示切换管理员身份），所有 `POST` 表单同时强制校验同源 `Origin`/`Referer` 与会话 `CSRF` 令牌。
+- 控制台包含五大分栏：**运维总览**（异常风险巡检、systemd 控制平面状态、MPS 显存借用档位、CUDA Hook 裸跑拦截策略、自动更新暂停开关与三池重均衡触发）、**节点与排空**（`RESUME` / `DRAIN` / `UPGRADE-DRAIN` / `REBOOT-DRAIN` 与 Xid 隔离复核清理）、**作业干预**（挂起/放行、紧急提权、延时与带页内二次确认的终止，自动保护 `legacy-gpu-hold-*` 系统占位）、**账号与配额**（离组账号一键冻结/解冻提交 `MaxSubmitJobs=0`、Fair-Share 权重与最大并发上限调整）以及**审计与诊断**（操作流水持久化于 `0600` `/var/lib/slurm/lab_admin_audit.jsonl` 并同步写入 `syslog` `lab-admin-action`）。
+
+### 主备接管、`slurmdbd` 离线降级与长排队令牌
+
+- **统一存储池均衡器**：主控 `head` 与备控 `standby` 部署完全一致的 v2 [`lab-pool-balancer.py.in`](../src/commands/lab-pool-balancer.py.in) 及 `lab-pool-balancer.timer`、`lab-pool-pressure.timer`，根据当前活跃 `slurmctld` 角色自动执行写入路由均衡与压力告警。
+- **`slurmdbd` 短暂离线降级**：当主控节点重启导致 `slurmdbd` 短暂不可达、而备控 `slurmctld` 已接管调度时，已缓存在内存 `assoc_mgr` 中的 `u_<user>` 专属账户直接使用；首次提交尚未建账的新用户自动回退至共享账户 `lab`（`--qos=normal`），由 `lab_pending`、`lab_update`、`lab_elastic` 与 `lab_cpu_agent` 依据签名 `LAB_OWNER` 完成一致的所有权校验与计费归属。
+- **长排队令牌续期**：派发启动令牌有效期为 `30 天`；若作业在排队期间经 `lab-update` 修改参数，执行端 `lab-dispatch-exec.py` 会结合控制器签发的 `edit1-` AdminComment 记录校验并顺延合法性。
 
 ---
 
@@ -95,7 +123,7 @@
 
 ## 局域网签名分发与版本更新
 
-日常开发可直接向 GitHub 推送代码。需要让生产集群跟进新版本时，请在 `main` 分支选定通过完整测试的提交并手动创建正式 Release（例如 `v0.4.1`）。普通 `push`、仅创建 Git 标签、Draft Release 或 Pre-release 均**不会**触发集群升级；请勿移动或复用已发布的版本标签。
+日常开发可直接向 GitHub 推送代码。需要让生产集群跟进新版本时，请在 `main` 分支选定通过完整测试的提交并手动创建正式 Release（例如 `v0.7.0`）。普通 `push`、仅创建 Git 标签、Draft Release 或 Pre-release 均**不会**触发集群升级；请勿移动或复用已发布的版本标签。
 
 ### 版本显示
 
@@ -107,7 +135,7 @@
 
 1. **单点外网轮询**：仅主分发机（`head`）访问 GitHub API，每 15 分钟查询一次 Latest Release，严格校验仓库名称、发布者数字账号 ID、语义化版本号递增以及对应提交是否为 `main` 分支祖先。
 2. **Ed25519 局域网签名**：分发机先在本机安装、验证并运行健康检查，通过后用本地私钥签署升级包，写入 `/shared/tools/lab-release/current.json`；其他节点仅从共享目录读取包、校验公钥签名后按本机模板变量与权限安装（局域网传输签名不能替代对上游代码本身的人工审核）。
-3. **自动更新边界与回滚**：兼容脚本、文档与 Web 面板支持自动同步（Web 服务会自动重启并等待健康检查通过，其他常驻进程于下次重启加载，**不会**自动重启 `slurmctld`、`slurmd` 或 MPS 守护进程）。若 `config/layout.json`、`config/hardware.json`、原生 C/C++ 源码、systemd 单元、控制器交接逻辑、关键权限程序或更新器自身变更，需由维护人员按基准单独审核更新。若自动目标与已验签的新版本渲染结果逐字节相同，可直接登记。带版本号的模板也可与同一源码用当前已安装版本号渲染的结果严格匹配，然后更新版本号。其他未知差异、校验失败或版本回退均拒绝覆盖，写入前自动备份并在失败或断电后自动回滚。发布期间允许节点间存在短暂混合版本。
+3. **自动更新边界与回滚**：兼容脚本、文档、AI 提示词与 Web 面板支持自动同步（Web 服务会自动重启并等待健康检查通过，其他常驻进程于下次重启加载，**不会**自动重启 `slurmctld`、`slurmd` 或 MPS 守护进程）。若 `config/layout.json`、`config/hardware.json`、原生 C/C++ 源码、systemd 单元、控制器交接逻辑、关键权限程序或更新器自身变更，需由维护人员按基准单独审核更新。若自动目标与已验签的新版本渲染结果逐字节相同，可直接登记。带版本号的模板也可与同一源码用当前已安装版本号渲染的结果严格匹配，然后更新版本号。其他未知差异、校验失败或版本回退均拒绝覆盖，写入前自动备份并在失败或断电后自动回滚。发布期间允许节点间存在短暂混合版本。
 
 ### 初始安装步骤
 
@@ -153,26 +181,25 @@ PY
 - [ ] 已按照目标控制器真实 ABI 重新编译 `select_cons_tres.so` 及 7 个原生程序，并通过 `SHA256SUMS` 校验
 - [ ] 已在隔离节点实测 MUNGE 认证、SlurmDBD 记账、主备 HA 同步及故障接管/回切流程
 - [ ] 已验证各节点真实 UID/GID、用户绑定（`/etc/slurm/user_bindings.json`）、共享存储 ACL 与跨用户 NVIDIA MPS 显存隔离
-- [ ] 已验证磁盘水位保护（告警/停派阈值）、弹性 CPU/RAM 扩容边界及故障后原卡预留与重试补偿
+- [ ] 已验证磁盘水位保护（告警/停派阈值）、孤儿暂存回收、弹性 CPU/RAM 扩容边界及故障后原卡预留与重试补偿
 - [ ] 如接入 Web 对外访问或个人通知，已核验反向代理 HTTPS、会话 Cookie 策略及独立外部邮件接收端签名验证
 - [ ] 已人工审阅 Git 提交历史、暂存文件及允许清单，确认无任何密钥、真实内网地址或私有路径泄漏
 
-## 高频日志暂存
+## 高频日志暂存与孤儿临时目录自动回收
 
-这是一个新增安装路径的版本，首次安装需走维护审核。先在各计算节点安装 `/usr/libexec/lab-fast-logs/` 下的两个模块，再更新提交和执行节点的 `lab_route.py`、`lab_output.py`。以生成清单中的权限安装，组件及其父目录应由 root 持有，禁止普通账号写入。不要将此目录添加到系统全局 Python 路径。
+首次安装需走维护审核。先在各计算节点安装 `/usr/libexec/lab-fast-logs/` 下的两个模块，再更新提交和执行节点的 `lab_route.py`、`lab_output.py`。以生成清单中的权限安装，组件及其父目录应由 root 持有，禁止普通账号写入。不要将此目录添加到系统全局 Python 路径。
 
-默认输出路由在切换到目标用户后，仅为作业设置 Python 启动钩子。MPS 任务在最终身份下创建自己的暂存目录。新文件须位于 `/shared/users` 或 `/shared_pools` 下。仅在 `/var/tmp` 对应可识别的非旋转块设备且开始暂存时可用空间至少为 20 GiB 时启用。这个门槛不预留空间，运行中的日志仍会增长；请监控系统盘并为长任务保留余量。
+默认输出路由在切换到目标用户后，仅为作业设置 Python 启动钩子。MPS 任务在最终身份下创建自己的暂存目录。新文件须位于 `/shared/users` 或 `/shared_pools` 下。仅在 `/var/tmp` 对应可识别的非旋转块设备且开始暂存时可用空间至少为 20 GiB 时启用；运行期间若可用空间跌破安全水位则自动停止新建暂存并透传回原路径。
 
 - TensorBoard 使用 Python EventFileWriter，新事件文件留在本地，原目录保留同名文件用于增量接收。W&B 通过 Settings.to_proto 将新建的 `run-*.wandb` 事务流交给本地写入，保留 run.dir、latest-run、模型和附件路径。显式恢复、复用旧文件、非共享路径、未知写入器和 Python 隔离模式继续走原逻辑。普通 stdout 和 stderr 不属于此功能。
-- 组件依赖 Python 启动机制及对应 SDK 接口。已用 PyTorch SummaryWriter、TensorBoard 2.20 和离线 W&B 0.27.2、0.28.0 验证。自定义启动器清除所有环境变量或禁用 site 时可能不生效。单次关闭用 `LAB_FAST_LOGS=0`，关闭整套自动输出路由用 `--no-local-output`。
-- 每个写入进程在执行节点建立随机私有目录。每 30 秒尝试同步新增字节，失败后重试。正常 Python 退出时等待后台线程最多 30 秒，完成落盘和内容比对后删除本地副本。网络故障、磁盘耗尽或强制终止可能留下未同步部分。断电且本地磁盘损坏时无法保证找回尾部记录。本机制不提供检查点备份。
-- 故障恢复需在原节点、原写入身份下进行。确认作业及所有写入进程已经结束，检查日志中的 `[lab-log]` 路径，不要只按可能重复的作业编号选择目录。MPS 作业请由维护人员核验归属后处理，不要把共享服务账号权限授予用户。恢复工具拒绝 root 直接运行，不接管被替换的远端文件。先备份异常目录，保持目标挂载和身份不变，再执行下面的命令。
+- 每个写入进程在执行节点建立随机私有目录，每 30 秒尝试同步新增字节，并链式注册 `SIGTERM` / `SIGHUP` 信号处理器确保在 `scancel` 或到时终止前执行幂等 `finish()` 尾部强制落盘。正常退出完成内容比对后删除本地副本。本机制不提供检查点备份。
+- 各节点 `lab-storage-guard` 在每次巡检时对照本机活跃 Slurm cgroup 作业集：对已退出且最后修改超过 2 小时的 `/var/tmp/lab-log-<job>-*` 目录，自动在子进程中彻底降权至目录属主 `uid:gid` 执行 `--recover` 补刷回收；对同样已无活跃 cgroup 且超过 2 小时的 `/tmp/lab-cache-<job>-*` 与 MPS `home-<job>-*` 临时目录同样降权安全清理。人工干预恢复时仍可在原节点、原写入身份下执行：
 
 ```sh
 /usr/bin/python3 -ISB /usr/libexec/lab-fast-logs/lab_log_cache.py --recover /var/tmp/lab-log-JOB-RANDOM
 ```
 
-若目标已被替换、前缀发生变化或校验失败，请保留两端副本进行人工核对。部署前可先运行一次短作业，在共享端验证曲线可读、检查点路径不变、作业结束后无未同步记录。
+若目标已被替换、前缀发生变化或校验失败，请保留两端副本进行人工核对。
 
 ## 整卡排队与严格回填
 
@@ -198,7 +225,7 @@ PY
 
 仅当前有有效 AccrueTime 的个人队首参与两小时预留，按绑定后的计费账户去重。以作业号和提交时间核对队首，缺失时本轮不发放两小时预留。队首无法放置时后续任务不能代领。自原提交时间起满 7200 秒、当前因资源或优先级等待的队首作业，按优先级从高到低、提交时间从早到晚和编号排序。先保留已有的整卡保护目标，再按每个请求在单卡上预留所需分片。其他长等的整卡请求需要另一张卡的全部分片。无法同时兑现的申请继续排队，不叠加超额承诺。原有运行作业不会被抢占。
 
-每轮按可用负载、分片释放时间和模式重新匹配。控制器的 /run/lab-auto/aged.<节点> 保存有序的份额，/var/lib/lab-auto/aged.json 用于解释选卡。原生插件复核作业编号、提交时间、等待状态、账号限额和 35 秒时效。未取得预留的普通作业只能使用未受保护的剩余容量。有效的失败重试有权优先兑现原份额。用户撤销或作业启动后，不再重复扣除其排队预留。
+每轮按可用负载、分片释放时间和模式重新匹配。控制器的 `/run/lab-auto/aged.<节点>` 保存有序的份额，`/var/lib/lab-auto/aged.json` 用于解释选卡。原生插件复核作业编号、提交时间、等待状态、账号限额和 35 秒时效。未取得预留的普通作业只能使用未受保护的剩余容量。有效的失败重试有权优先兑现原份额。用户撤销或作业启动后，不再重复扣除其排队预留。
 
 整卡排队时，同模式的已用卡合并加分从 6000 调至 8000，非目标卡另加 4500，按已分配分片比例再加 0～2400。记录中的分数只在通过所有准入检查后比较。两小时预留、原卡重试和异模式末选的约束仍然优先。
 
@@ -206,33 +233,33 @@ PY
 
 回填只采信 Slurm 作业明确的 BeginTime 下界。短任务必须有不超过 30 分钟的硬时限，另留 90 秒清理及 600 秒失败保护余量。允许超时运行、清理时间过长、时限不明或只知道预计结束时间时不回填。不自动修改任何作业的时限。普通立即提交的整卡请求通常没有这样的空档。
 
-部署需要维护审核。先安装 lab_wait_reason.py 并确认控制器可以导入，再更新节点探针及上下文校验，再更新控制器采样、等待策略和提交端，确认所有 .slots 行的第 25 列有效后，最后滚动切换原生插件。该列 0 表示无外部计算进程，1 表示存在外部进程，2 表示已有授权的空闲上下文。检查 /var/lib/lab-auto/whole.json 和调度日志，注意 Slurm 索引与物理序号可能不同。回滚时先退插件。升级与回滚均无需清除作业状态。
+部署需要维护审核。先安装 `lab_wait_reason.py` 并确认控制器可以导入，再更新节点探针及上下文校验，再更新控制器采样、等待策略和提交端，确认所有 `.slots` 行的第 25 列有效后，最后滚动切换原生插件。该列 0 表示无外部计算进程，1 表示存在外部进程，2 表示已有授权的空闲上下文。检查 `/var/lib/lab-auto/whole.json` 和调度日志，注意 Slurm 索引与物理序号可能不同。回滚时先退插件。升级与回滚均无需清除作业状态。
 
 ### 跨节点版本核对
 
-打包和渲染会拒绝未登记的多来源安装路径。所有角色共用 `src/policy/lab_billing_identity.py`。调整角色差异时须复核 `tools/lab.py` 中的 `ROLE_SOURCES` 并运行 `python3 tools/verify.py` 和 `python3 tools/test.py`。发布代理在正常轮询时核对账号模块来源，并逐项校验自动更新目标的权限与内容摘要，发现漂移时停止本次更新并在 `journalctl -u lab-release.service` 记录错误。维护时应核对受信任的构建结果和本机发布策略，避免直接把未知文件的摘要写入策略。
+打包和渲染会拒绝未登记的多来源安装路径。所有角色共用 `src/policy/lab_billing_identity.py`，主备控制器共用 `src/commands/lab-pool-balancer.py.in`。调整角色差异时须复核 `tools/lab.py` 中的 `ROLE_SOURCES` 并运行 `python3 tools/verify.py` 和 `python3 tools/test.py`。发布代理在正常轮询时核对账号模块来源，并逐项校验自动更新目标的权限与内容摘要，发现漂移时停止本次更新并在 `journalctl -u lab-release.service` 记录错误。维护时应核对受信任的构建结果和本机发布策略，避免直接把未知文件的摘要写入策略。
 
 ### GPU 故障隔离与启动等待
 
 - 内核 Xid 与同一物理卡、同一 MPS 服务的首报和清理记录匹配时，按首报进程和同卡连带退出区分。仅有同卡采样时保留关联提示。首报不能确定故障责任。
 - 对列入 `lab_failure_feed.FATAL` 的 Xid，节点采样后通过认证通道向主备发送隔离卡列表。控制器的 `/run/lab-gpu-holds/<节点>.json` 记录状态，单卡及分片选卡跳过这些卡。至少 60 秒且连续 3 次独立检查通过才解除。检查包括驱动恢复要求、温度、不可纠正 ECC 计数（如支持）、显存查询、计算模式和 MPS 控制进程响应。采样有延迟，不主动重置设备。持续隔离时检查节点日志和驱动。
 - 作业前 30 分钟内，90 秒窗口至少 3 次、跨度至少 30 秒观察到 NFS 线程等待或 cgroup I/O 压力达到 20% 时，队列显示提示。等待可以与正常计算并存。
-- 普通作业以提交用户身份创建默认缓存，MPS 作业在切换到服务身份后创建，保留显式路径和私有权限。新作业默认把生成的编译缓存放到执行节点的私有 `/tmp/lab-cache-*`，显式设置优先。系统临时盘不足 10 GiB 时沿用原路径。输出、检查点、数据集和已有作业不迁移。临时目录遵循节点清理策略，清理前确认作业和子进程都已退出。
+- 普通作业以提交用户身份创建默认缓存，MPS 作业在切换到服务身份后创建，保留显式路径和私有权限。新作业默认把生成的编译缓存放到执行节点的私有 `/tmp/lab-cache-*`，显式设置优先。系统临时盘不足 10 GiB 时沿用原路径。已退出超过 2 小时的非活跃作业缓存目录由 `lab-storage-guard` 自动降权清理。
 
-### 显存观测与受控超分配
+### 显存观测、弹性内存冷启动保护与受控超分配
 
 四机的 `lab-vram.service` 以 slurm 身份每秒查询 NVML。按物理卡和 PID 去重后，按作业合计同一时刻的显存。只传最近 60 秒作业聚合量，不读取训练日志。采样无法捕获所有亚秒尖峰。
 
-控制器在 `/var/lib/lab-auto/` 私有目录中写入以下文件，仅由当前主控在独立准入检查后发出临时授权。
+在主机内存与 CPU 弹性管理侧，`lab_cpu_agent` 支持包含 `step_0` / `step_extern` / `step_interactive`（`srun` 子步）及多任务 `task_0..N` 的分层 cgroup 核集同步；`lab_elastic` 在整机紧急内存压力下采用双层淘汰优先级：处于 `LAB_RAM=E2` 冷启动阶段（初始预留不超过 `4 GiB` 且当前使用不超过 `16 GiB`）的自动内存作业归入受保护层，优先淘汰更重的超预算作业；当整机剩余可用内存不低于 `1.5 GiB` 时，会先向目标步骤发送 `SIGTERM` 等待最多 `2.5 秒` 以便完成缓冲刷盘，超时后再执行 `cgroup.kill` / `SIGKILL`。
+
+控制器在 `/var/lib/lab-auto/` 私有目录中写入以下显存分析文件，仅由当前主控在独立准入检查后发出临时授权：
 
 - `vram-report.json` 记录运行任务的采样峰值、分位数、5/30/120 分钟增长趋势和十分钟趋势外推。历史按任务指纹、节点和 MPS 模式分组。历史上界估计取观测峰值加 10% 或 1 GiB 中较大者，仅供分析。
 - `vram-state.json` 保存最近 30 天的已结束任务档案及最多 600 个同卡采样。成功结束且至少运行 5 分钟、首尾缺失各不超过 60 秒、最大间隔不超过 60 秒、覆盖率至少 90% 的记录才计入完整样本。
 - `vram-shadow.json` 逐项将候选请求按分片满额叠加到同卡成员不变的实测轨迹，保留 4 GiB 余量。组合独立评估，不叠加多个候选。结果不代表实际可启动、一定安全或计算吞吐会提高。独占卡与失败保留卡跳过，仍须另行检查等待保护、计算负载和其他调度约束。
-- `comparison` 在同一轮采样中分别计算每卡最多借 1 片和 2 片的结果。额外作业至少要占用 1 个实体分片。每个任务与每张卡单独配对，`memory_pass` 只表示通过显存和风险筛选的组合数量，不能直接相加作为可同时启动的任务数。主备均安装新版插件且所有节点更新启动器与保护进程后，在两台控制器将 `/etc/slurm/lab-vram-loans.max-shards` 设为 `2`。缺失、异常或设为 `1` 时只允许新增单片借用。
+- `comparison` 在同一轮采样中分别计算每卡最多借 1 片和 2 片的结果。额外作业至少要占用 1 个实体分片。主备均安装新版插件且所有节点更新启动器与保护进程后，在两台控制器将 `/etc/slurm/lab-vram-loans.max-shards` 设为 `2`。缺失、异常或设为 `1` 时只允许新增单片借用。
 
-两台控制器加载匹配的选卡插件、所有节点的 `lab-vram.service` 与 `lab-vram-guard.service` 均正常后，在主备的 `/etc/slurm/lab-vram-loans.since` 写入同一启用时间（Unix 秒）。新任务先走正常调度。无正常位置时，仅考虑已排队至少 60 秒、各候选节点分片宽度相同、计算模式 Auto 的 MPS 作业。启用时间只控制开关。存量排队作业和在跑作业同样参与检查，近 30 天档案不得有显存 OOM 或增长风险。无单独调度计划的静态作业必须通过原始密封信封签名校验，只使用原候选范围。按同指纹、同节点、同模式统计完整历史。同卡已有任务有 0 或 1 次完整历史时须连续观测 30 分钟，2 次及以上时须连续观测 15 分钟。待加入任务可无历史，按完整分片额度评估。硬件实测和投影均须留足 4 GiB。
-
-控制器用 AdminComment 签发 20 秒的单卡授权。标记 lv1 或 lv2 分别表示借用 1 或 2 片。每卡同时仅允许一个借用任务，须至少分配 1 个实体分片并用完当前可分配份额，原 MPS 上限和计费量不变。插件在锁内复核目标、同卡组合、剩余容量和保护条件。授权过期未启动时恢复原宽度。显存仅剩 100 MiB 或更低时，节点仅回收已验证的额外客户端。首次运行的该作业若确认显存 OOM，也可自动重排一次。两条路径均按作业所有进程同一时刻的显存合计取采样峰值。超过借用前的完整分片额度则不自动重排，等于额度仍可重排。恢复完整分片，优先但不抢占；实际续训能力由用户脚本决定。排查用 `journalctl -u lab-vram-guard -u lab-auto-learn`。关闭时先移除两台控制器的时间标记，等所有 lv1 和 lv2 授权结束，再回退插件和守护服务。
+控制器用 AdminComment 签发 20 秒的单卡授权。标记 `lv1` 或 `lv2` 分别表示借用 1 或 2 片。每卡同时仅允许一个借用任务，须至少分配 1 个实体分片并用完当前可分配份额，原 MPS 上限和计费量不变。当某张物理卡剩余显存降至 `100 MiB` 或更低时，`lab-vram-guard` 严格校验物理 GPU `slot` 归属（避免跨卡误回收），按“是否超出原分片预算、借用片数、实测显存峰值、启动新旧”对候选客户端确定性排序；若剩余显存仍高于 `32 MiB`，先发送 `SIGTERM` 留出 `1.0 秒` 优雅退出窗口，仍未释放时再执行 MPS `terminate_client`。超过借用前完整分片额度的作业不自动重排，未超额者恢复完整分片自动优先重排一次。排查用 `journalctl -u lab-vram-guard -u lab-auto-learn`。
 
 ### 共享项目的跨机权限
 
@@ -253,15 +280,25 @@ python3 tools/test.py
 python3 tools/release_maintain.py export --site "$site" --repo "$repo" --installed "$installed" --tag "$release" --out "$work/approved"
 ```
 
-未升级正式版时两个版本参数相同。将相应角色的清单和经审核的维护脚本通过管理通道传入仅 root 可读写的目录。先安装经审核的代理，逐机执行 `python3 -IB release_maintain.py check 角色.json`。四机通过后再加 `--apply`，先备后主。该操作检查实装摘要、路径与权限，可更新版本标记和策略，不会从下载包安装新的特权组件。每台保留本机信任密钥与回滚记录。任何不符均应停下核对原始提交。恢复轮询后手动运行一次 lab-release.service 并检查结果。后续 Release 必须包含已登记的修复提交。普通 Git 推送不会触发部署。
+未升级正式版时两个版本参数相同。将相应角色的清单和经审核的维护脚本通过管理通道传入仅 root 可读写的目录。先安装经审核的代理，逐机执行 `python3 -IB release_maintain.py check 角色.json`。四机通过后再加 `--apply`，先备后主。该操作检查实装摘要、路径与权限，可更新版本标记和策略，不会从下载包安装新的特权组件。每台保留本机信任密钥与回滚记录。任何不符均应停下核对原始提交。恢复轮询后手动运行一次 `lab-release.service` 并检查结果。后续 Release 必须包含已登记的修复提交。普通 Git 推送不会触发部署。
 
 ### 排队资源调整
 
-`lab-update` 通过现有提交代理核对调用者、原提交身份、作业签名和目标机访问权限。更新计划使用独立密钥域加密认证，绑定原始签名和作业编号，存放于 Slurm AdminComment。禁止手动覆盖该字段。控制器与执行节点共用校验代码，启动时再次检查账号绑定。控制器按现行 7 天、2000 分上限补偿换分区丢失的等待分。变更权重时需同步检查补偿计算。
+`lab-update` 通过现有提交代理核对调用者、原提交身份、作业签名和目标机访问权限（支持修改 `--vram`、`--gpus`、`--cpus`、`--mem`、`--time` 与节点偏好）。更新计划使用独立密钥域加密认证，绑定原始签名和作业编号，存放于 Slurm AdminComment。禁止手动覆盖该字段。控制器与执行节点共用校验代码，启动时再次检查账号绑定。控制器按现行 7 天、2000 分上限补偿换分区丢失的等待分。变更权重时需同步检查补偿计算。
 
-审计记录在主控 `journalctl -t lab-broker-action`。更新以单次含 GRES 的 Slurm RPC 限定 PD 状态。读回不符且作业仍可确认时恢复旧参数，若出现并发变化则停止并核查。上线先安装各节点执行端和共用模块，再启用控制器入口。回退前必须确认没有带 edit1- 标记的排队作业、重排或启动正在进行。
+审计记录在主控 `journalctl -t lab-broker-action`。更新以单次含 GRES 的 Slurm RPC 限定 PD 状态。读回不符且作业仍可确认时恢复旧参数，若出现并发变化则停止并核查。上线先安装各节点执行端和共用模块，再启用控制器入口。回退前必须确认没有带 `edit1-` 标记的排队作业、重排或启动正在进行。
 
-### MPS teardown (v0.6.4)
+### v0.7.0 deployment
+
+Build against the exact target OS and pinned Slurm version. Verify all eight artifacts with
+`sha256sum -c SHA256SUMS` from the build output directory. Before installing, test the
+staged ELF daemon with the matching libslurmfull and check its installed library path.
+Use the existing manual maintenance process for the controller plugin, privileged helpers,
+admin panel, and role consolidation. A GitHub Release alone does not activate these changes.
+Reboot drain and cancellation use lab-reboot-drain start/cancel, including the primary
+controller handoff. Never substitute a generic node resume for a pending reboot.
+
+### MPS teardown (v0.6.4+)
 
 Build Slurm 25.11.9 on each matching OS with the pinned source and lab.py.
 Install root-owned /usr/libexec/lab-mps-exit.py (0644) first. Back up slurmd,

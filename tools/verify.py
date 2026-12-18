@@ -14,10 +14,17 @@ from package import approved
 
 # These imports occur inside role-gated functions. Other routes must be self-contained.
 ROLE_ONLY = {
+    ('lab_job_events.py', 'lab_retry_view'): {'head', 'standby'},
     ('lab_notice_disk.py', 'lab_notice_settings'): {'head', 'standby'},
+    ('lab_ram.py', 'lab_queue_wait'): {'head', 'standby'},
     ('lab-node-userctl', 'lab_pool_worker'): {'head', 'standby', 'worker'},
     ('lab-node-userctl', 'lab_storage_acl'): {'head', 'standby', 'worker'},
 }
+
+_RE_SERVICE_DEP = re.compile(
+    r'(?:^|\s|=)[+!-]?(/(?:opt/lab-slurm/|usr/libexec/lab[-_]|usr/local/lib(?:exec)?/lab-)[a-zA-Z0-9/_.-]+)',
+    re.M,
+)
 
 
 def imports(text):
@@ -38,6 +45,7 @@ def validate(site, lint=False):
             require(path in managed, 'Unmapped component ' + path)
     counts = collections.Counter()
     seen = set()
+    parsed_imports = {}
     if lint:
         from pyflakes.api import check
     with tempfile.TemporaryDirectory() as tmp:
@@ -59,24 +67,25 @@ def validate(site, lint=False):
                 path = base / node / target[1:]
                 raw = path.read_text()
                 kind = 'text'
-                if path.suffix == '.py' or raw.startswith('#!') and 'python' in raw.splitlines()[0]:
+                first_line = raw.splitlines()[0] if raw else ''
+                if path.suffix == '.py' or (first_line.startswith('#!') and 'python' in first_line):
                     kind = 'python'
-                    for lib in imports(raw):
-                        if not lib.startswith('lab_') or lib in available:
+                    libs = parsed_imports.get(raw)
+                    if libs is None:
+                        libs = tuple(dict.fromkeys(lib for lib in imports(raw) if lib.startswith('lab_')))
+                        parsed_imports[raw] = libs
+                    for lib in libs:
+                        if lib in available:
                             continue
                         require(
                             node not in ROLE_ONLY.get((path.name, lib), set(entries)),
                             'Missing module in ' + node + ': ' + lib,
                         )
-                elif raw.startswith('#!') and 'sh' in raw.splitlines()[0]:
+                elif first_line.startswith('#!') and 'sh' in first_line:
                     kind = 'shell'
                 elif path.suffix in ('.service', '.timer', '.socket'):
                     kind = 'unit'
-                    for dep in re.findall(
-                        r'(?:^|\s|=)[+!-]?(/(?:opt/lab-slurm/|usr/libexec/lab[-_]|usr/local/lib(?:exec)?/lab-)[a-zA-Z0-9/_.-]+)',
-                        raw,
-                        re.M,
-                    ):
+                    for dep in _RE_SERVICE_DEP.findall(raw):
                         if '/25.11.9/' not in dep and not dep.endswith(('/bin', '/sbin')):
                             require(dep in table, 'Unknown service dependency ' + dep + ' for ' + node)
                 if raw in seen:

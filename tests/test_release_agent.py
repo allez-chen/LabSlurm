@@ -117,6 +117,67 @@ class Release(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'retagged'):
             maintain.inspect(policy, dict(evidence,node='a',tag='v1.0',commit='d'*40),vars(agent))
 
+    def test_variant_consolidation_rebaseline(self):
+        import release_maintain as maintain
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'lab_profile.py'
+            body = b'print("unified")\n'
+            target.write_bytes(body)
+            target.chmod(0o644)
+            st = root.stat()
+            sha = agent.digest(body)
+            policy = dict(
+                repo='demo/test',
+                values=dict(LOCAL_NODE='gpuc'),
+                tag='v1.0',
+                commit='a' * 40,
+                manual={'variants/edge/src/guards/lab-storage-guard/guard.py.in': '1' * 64},
+                targets={
+                    str(target): dict(
+                        source='variants/worker-edge/src/policy/lab_profile.py.in',
+                        mode=0o644,
+                        sha256=sha,
+                        parent=[st.st_dev, st.st_ino],
+                    )
+                },
+            )
+            evidence = dict(
+                repo='demo/test',
+                node='gpuc',
+                installed='v1.0',
+                tag='v1.1',
+                commit='b' * 40,
+                revision='c' * 40,
+                fixed={},
+                manual={'src/guards/lab-storage-guard/guard.py.in': '2' * 64},
+                targets={
+                    str(target): dict(
+                        source='src/policy/lab_profile.py.in',
+                        mode=0o644,
+                        sha256=sha,
+                        previous_render=sha,
+                    )
+                },
+            )
+            api = dict(vars(agent), check_installed=lambda *a, **k: None)
+            updated, changes = maintain.inspect(policy, evidence, api)
+            self.assertEqual(updated['targets'][str(target)]['source'], 'src/policy/lab_profile.py.in')
+            self.assertEqual(changes, {})
+            bad_evidence = dict(
+                evidence,
+                targets={
+                    str(target): dict(
+                        source='src/policy/unrelated.py.in',
+                        mode=0o644,
+                        sha256=sha,
+                        previous_render=sha,
+                    )
+                },
+            )
+            with self.assertRaisesRegex(ValueError, 'changed target identity'):
+                maintain.inspect(policy, bad_evidence, api)
+
     def test_prepublished_template_only_accepts_exact_previous_render(self):
         source = b'@@RELEASE_VERSION@@ @@LOCAL_NODE@@'
         values = dict(RELEASE_VERSION='V1.0.0', LOCAL_NODE='test')

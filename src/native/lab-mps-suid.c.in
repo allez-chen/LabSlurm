@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #define _XOPEN_SOURCE 700
 #include <ctype.h>
+#include <dirent.h>
 #include <stdbool.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -131,7 +132,10 @@ static int resolve_existing_prefix(const char *raw_path, char *out, size_t out_s
     }
 }
 
-static char g_visited[64][PATH_MAX];
+#define MAX_VISITED_DIRS 512
+#define MAX_ANCESTOR_DIRS 128
+
+static char g_visited[MAX_VISITED_DIRS][PATH_MAX];
 static int g_nvisited = 0;
 
 static int is_visited(const char *canonical_dir) {
@@ -147,7 +151,7 @@ static int mark_visited(const char *canonical_dir) {
     if (is_visited(canonical_dir)) {
         return 1;
     }
-    if (g_nvisited < 64) {
+    if (g_nvisited < MAX_VISITED_DIRS) {
         snprintf(g_visited[g_nvisited++], PATH_MAX, "%s", canonical_dir);
     }
     return 0;
@@ -165,7 +169,7 @@ static void grant_ancestors(const char *raw_path, const char *caller_name, uid_t
         *slash = '\0';
     }
 
-    char *dirs[64];
+    char *dirs[MAX_ANCESTOR_DIRS];
     int ndirs = 0;
     char prefix[PATH_MAX];
     size_t len = strlen(resolved);
@@ -175,7 +179,7 @@ static void grant_ancestors(const char *raw_path, const char *caller_name, uid_t
             memcpy(prefix, resolved, i);
             prefix[i] = '\0';
             if (lstat(prefix, &st) == 0 && S_ISDIR(st.st_mode) && st.st_uid == caller_uid && !is_visited(prefix)) {
-                if (ndirs < 64) {
+                if (ndirs < MAX_ANCESTOR_DIRS) {
                     dirs[ndirs++] = strdup(prefix);
                 }
             }
@@ -185,7 +189,7 @@ static void grant_ancestors(const char *raw_path, const char *caller_name, uid_t
 
     char spec[256];
     snprintf(spec, sizeof(spec), "u:%s:rwx,u:_labmps:rx", caller_name);
-    char *cmd[70];
+    char *cmd[MAX_ANCESTOR_DIRS + 8];
     int idx = 0;
     cmd[idx++] = "setfacl";
     cmd[idx++] = "-P";
@@ -239,6 +243,69 @@ static int inside_path(const char *parent, const char *path) {
     return size && !strncmp(parent, path, size) && (!path[size] || path[size]=='/');
 }
 
+static void flush_file_batch(char **batch, int *nbatch, char *spec_rwX) {
+    if (*nbatch <= 0) return;
+    char *cmd[72];
+    int idx = 0;
+    cmd[idx++] = "setfacl";
+    cmd[idx++] = "-P";
+    cmd[idx++] = "-m";
+    cmd[idx++] = spec_rwX;
+    for (int i = 0; i < *nbatch; i++) {
+        cmd[idx++] = batch[i];
+    }
+    cmd[idx] = NULL;
+    run_setfacl_quiet(cmd);
+    for (int i = 0; i < *nbatch; i++) {
+        free(batch[i]);
+    }
+    *nbatch = 0;
+}
+
+static void grant_large_dir_children(const char *resolved, uid_t caller_uid,
+                                     char *spec_rwx, char *spec_rwX) {
+    DIR *dp = opendir(resolved);
+    if (!dp) return;
+    char *file_batch[64];
+    int nbatch = 0;
+    int scanned = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL && scanned < 4096) {
+        if (ent->d_name[0] == '.' || strcmp(ent->d_name, "__pycache__") == 0) {
+            continue;
+        }
+        scanned++;
+        char sub[PATH_MAX];
+        int n = snprintf(sub, sizeof(sub), "%s/%s", resolved, ent->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(sub)) continue;
+        struct stat sst;
+        if (lstat(sub, &sst) != 0 || sst.st_uid != caller_uid) continue;
+        if (inside_path(env_roots[0], sub) || inside_path(env_roots[1], sub)) continue;
+        if (S_ISREG(sst.st_mode)) {
+            char *dup = strdup(sub);
+            if (dup) {
+                file_batch[nbatch++] = dup;
+                if (nbatch >= 64) {
+                    flush_file_batch(file_batch, &nbatch, spec_rwX);
+                }
+            }
+        } else if (S_ISDIR(sst.st_mode) && !ends_with(sub, "/bin") && !remote_tree(sub)) {
+            char *acl_top[] = {"setfacl", "-P", "-m", spec_rwx, sub, NULL};
+            char *acl_top_d[] = {"setfacl", "-P", "-d", "-m", spec_rwx, sub, NULL};
+            run_setfacl_quiet(acl_top);
+            run_setfacl_quiet(acl_top_d);
+            if (count_entries_bounded(sub, 20000) == 0) {
+                char *acl_sub[] = {"setfacl", "-P", "-R", "-m", spec_rwX, sub, NULL};
+                char *acl_sub_d[] = {"setfacl", "-P", "-R", "-d", "-m", spec_rwx, sub, NULL};
+                run_setfacl_quiet(acl_sub);
+                run_setfacl_quiet(acl_sub_d);
+            }
+        }
+    }
+    flush_file_batch(file_batch, &nbatch, spec_rwX);
+    closedir(dp);
+}
+
 static void grant_dir_tree(const char *raw_dir, const char *caller_name, const char *caller_home,
                            uid_t caller_uid, int min_depth) {
     if (!raw_dir || !raw_dir[0]) return;
@@ -276,28 +343,19 @@ static void grant_dir_tree(const char *raw_dir, const char *caller_name, const c
         run_setfacl_quiet(acl_rec);
         run_setfacl_quiet(acl_rec_d);
     } else {
-        static const char *code_subs[] = {"source", "src", "scripts", "configs", "code", "cfg", "exts", NULL};
-        for (int i = 0; code_subs[i] != NULL; i++) {
-            char sub[PATH_MAX];
-            int n = snprintf(sub, sizeof(sub), "%s/%s", resolved, code_subs[i]);
-            if (n <= 0 || (size_t)n >= sizeof(sub)) continue;
-            struct stat sst;
-            if (lstat(sub, &sst) == 0 && S_ISDIR(sst.st_mode) && sst.st_uid == caller_uid) {
-                if (count_entries_bounded(sub, 20000) == 0) {
-                    char *acl_sub[] = {"setfacl", "-P", "-R", "-m", spec_rwX, sub, NULL};
-                    char *acl_sub_d[] = {"setfacl", "-P", "-R", "-d", "-m", spec_rwx, sub, NULL};
-                    run_setfacl_quiet(acl_sub);
-                    run_setfacl_quiet(acl_sub_d);
-                }
-            }
-        }
+        grant_large_dir_children(resolved, caller_uid, spec_rwx, spec_rwX);
     }
 }
 
 static int looks_like_path_arg(const char *s) {
     if (!s || !s[0]) return 0;
     if (strchr(s, '/') != NULL) return 1;
-    static const char *exts[] = {".sh", ".py", ".yaml", ".yml", ".json", ".toml", ".pt", ".pth", ".ckpt", NULL};
+    static const char *exts[] = {
+        ".sh", ".py", ".yaml", ".yml", ".json", ".toml", ".cfg", ".ini",
+        ".pt", ".pth", ".ckpt", ".safetensors", ".onnx", ".bin",
+        ".h5", ".hdf5", ".npz", ".npy", ".parquet", ".arrow", ".jsonl", ".tar.zst", ".csv", ".tsv", ".txt", ".pkl",
+        NULL
+    };
     for (int i = 0; exts[i] != NULL; i++) {
         if (ends_with(s, exts[i])) return 1;
     }

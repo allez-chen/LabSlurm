@@ -1,5 +1,6 @@
 """Linux, unprivileged. Prepare only the selected Python runtime for shared MPS."""
 
+import collections
 import errno
 import os
 import re
@@ -13,12 +14,13 @@ ACL = 'system.posix_acl_access'
 U, NAMED, G, GROUP, MASK, OTHER = 1, 2, 4, 8, 16, 32
 NOID = 0xFFFFFFFF
 X, R = os.X_OK, os.R_OK
+_ACL_HEADER = struct.pack('<I', 2)
 
 
 def add_access(blob, mode, need):
     """Add a named POSIX ACL without increasing any other principal's effective access."""
     if blob:
-        if blob[:4] != struct.pack('<I', 2):
+        if blob[:4] != _ACL_HEADER:
             raise ValueError('unknown ACL version')
         rows = {(tag, ident): perm for tag, perm, ident in struct.iter_unpack('<HHI', blob[4:])}
     else:
@@ -40,14 +42,15 @@ def add_access(blob, mode, need):
             rows[k] &= ~(newmask & ~mask)
     rows[key] = (rows.get(key, 0) & mask) | need
     rows[MASK, NOID] = newmask
-    return struct.pack('<I', 2) + b''.join(
+    return _ACL_HEADER + b''.join(
         struct.pack('<HHI', tag, perm, ident) for (tag, ident), perm in sorted(rows.items())
     )
 
 
-def allow(p, need, st=None):
+def allow(p, need, st=None, uid=None):
     st = st or p.lstat()
-    if st.st_uid != os.getuid() or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+    caller_uid = os.getuid() if uid is None else uid
+    if st.st_uid != caller_uid or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
         return
     if st.st_mode & 0o6000 and stat.S_ISREG(st.st_mode):
         return
@@ -80,6 +83,13 @@ def allow(p, need, st=None):
         os.close(fd)
 
 
+_RE_PYTHON_BIN = re.compile(r'python(?:[23](?:\.\d+)?[mt]?)?')
+_RE_EDITABLE_IMPORT = re.compile(r'(?m)^import[ \t]+(__editable___[A-Za-z0-9_]+_finder)\b')
+_RE_EDITABLE_MAPPING = re.compile(r'^MAPPING(?:\s*:[^=]+)?\s*=')
+_SYSTEM_BASES = (Path('/'), Path('/usr'), Path('/usr/local'))
+_DEFAULT_USER_ROOT = Path('@@LOCAL_USER_ROOT@@')
+
+
 def require(p, perm):
     if not os.access(p, perm):
         raise PermissionError(
@@ -93,10 +103,10 @@ def require(p, perm):
 def follow(path, access):
     """Visit each lexical directory, including intermediate symlink destinations."""
     cursor = Path('/')
-    todo = list(path.parts[1:])
+    todo = collections.deque(path.parts[1:])
     hops = 0
     while todo:
-        name = todo.pop(0)
+        name = todo.popleft()
         if name == '..':
             cursor = cursor.parent
             continue
@@ -108,10 +118,12 @@ def follow(path, access):
             target = Path(os.readlink(cursor))
             if target.is_absolute():
                 cursor = Path('/')
-                todo[:0] = target.parts[1:]
+                new_parts = target.parts[1:]
             else:
                 cursor = cursor.parent
-                todo[:0] = target.parts
+                new_parts = target.parts
+            for part in reversed(new_parts):
+                todo.appendleft(part)
         elif todo:
             access(cursor, X)
     return cursor
@@ -173,14 +185,14 @@ def libraries(directory, package=False):
                         try:
                             if not os.path.samestat(st, os.fstat(child)):
                                 raise RuntimeError('directory changed')
-                            allow(path, R | X, st)
+                            allow(path, R | X, st, uid=uid)
                             walk(path, child)
                         finally:
                             os.close(child)
                     elif stat.S_ISREG(st.st_mode):
                         if package and path.suffix.lower() not in SOURCE_TYPES:
                             continue
-                        allow(path, R, st)
+                        allow(path, R, st, uid=uid)
                 except FileNotFoundError:
                     continue
                 except PermissionError as exc:
@@ -202,30 +214,32 @@ def libraries(directory, package=False):
         os.close(root)
 
 
-SOURCE_TYPES = {
-    '.py',
-    '.pyi',
-    '.so',
-    '.yaml',
-    '.yml',
-    '.toml',
-    '.json',
-    '.xml',
-    '.usd',
-    '.usda',
-    '.usdc',
-    '.urdf',
-    '.obj',
-    '.stl',
-    '.mtl',
-    '.png',
-    '.jpg',
-    '.cu',
-    '.cpp',
-    '.h',
-    '.hpp',
-    '.txt',
-}
+SOURCE_TYPES = frozenset(
+    {
+        '.py',
+        '.pyi',
+        '.so',
+        '.yaml',
+        '.yml',
+        '.toml',
+        '.json',
+        '.xml',
+        '.usd',
+        '.usda',
+        '.usdc',
+        '.urdf',
+        '.obj',
+        '.stl',
+        '.mtl',
+        '.png',
+        '.jpg',
+        '.cu',
+        '.cpp',
+        '.h',
+        '.hpp',
+        '.txt',
+    }
+)
 
 
 def metadata(path, uid):
@@ -238,12 +252,13 @@ def metadata(path, uid):
         return stream.read(131072).decode('utf-8', errors='replace')
 
 
-def source_packages(lib, uid):
+def source_packages(lib, uid, user_root=None):
     import ast
     import pwd
 
     user = pwd.getpwuid(uid)
-    roots = [Path('@@LOCAL_USER_ROOT@@') / user.pw_name, Path(user.pw_dir)]
+    base_root = _DEFAULT_USER_ROOT if user_root is None else Path(user_root)
+    deps_roots = tuple(root / 'deps' for root in (base_root / user.pw_name, Path(user.pw_dir)))
     for site in lib.glob('python[23].*/site-packages'):
         if site.is_symlink() or site.parent.is_symlink():
             continue
@@ -254,14 +269,14 @@ def source_packages(lib, uid):
                 body = metadata(pth, uid)
             except (FileNotFoundError, PermissionError):
                 continue
-            for finder in re.findall(r'(?m)^import[ \t]+(__editable___[A-Za-z0-9_]+_finder)\b', body):
+            for finder in _RE_EDITABLE_IMPORT.findall(body):
                 file = site / (finder + '.py')
                 if file.is_symlink():
                     continue
                 try:
                     text = metadata(file, uid)
                     line = next(
-                        (x for x in text.splitlines() if re.match(r'^MAPPING(?:\s*:[^=]+)?\s*=', x)), ''
+                        (x for x in text.splitlines() if _RE_EDITABLE_MAPPING.match(x)), ''
                     )
                     if not line or len(line) > 16384:
                         continue
@@ -285,18 +300,18 @@ def source_packages(lib, uid):
                         or p.parent.parent.name != 'source'
                     ):
                         continue
-                    if not any(root / 'deps' in p.parents for root in roots):
+                    if not any(dr in p.parents for dr in deps_roots):
                         continue
                     if any(part.startswith('.') for part in p.parts):
                         continue
                     yield p
 
 
-def editable_access(lib, check):
+def editable_access(lib, check, user_root=None):
     uid = int(os.environ.get('LAB_REAL_UID', '-1')) if check else os.getuid()
     if uid < 1:
         return
-    for pkg in set(source_packages(lib, uid)):
+    for pkg in set(source_packages(lib, uid, user_root=user_root)):
         if not check:
             if not pkg.exists():
                 continue  # stale optional installation
@@ -308,8 +323,8 @@ def editable_access(lib, check):
             if pkg.stat().st_uid != uid or init.stat().st_uid != uid:
                 continue
             follow(pkg, allow)
-            allow(pkg.parent, R | X)
-            allow(pkg, R | X)
+            allow(pkg.parent, R | X, uid=uid)
+            allow(pkg, R | X, uid=uid)
             libraries(pkg, package=True)
             cfg = pkg.parent / 'config' / 'extension.toml'
             if (
@@ -318,8 +333,8 @@ def editable_access(lib, check):
                 and cfg.stat().st_uid == uid
                 and cfg.parent.stat().st_uid == uid
             ):
-                allow(cfg.parent, X)
-                allow(cfg, R)
+                allow(cfg.parent, X, uid=uid)
+                allow(cfg, R, uid=uid)
         else:
             try:
                 init = pkg / '__init__.py'
@@ -360,14 +375,24 @@ def inherited_log(directory):
     return True
 
 
-def prepare(arg, check):
-    if not re.fullmatch(r'python(?:[23](?:\.\d+)?[mt]?)?', Path(arg).name):
+def prepare(arg, check, skip_shared=None, user_root=None):
+    if not _RE_PYTHON_BIN.fullmatch(Path(arg).name):
         return
-    if os.getuid() != os.geteuid() or os.getuid() == 0:
+    caller_uid = os.getuid()
+    if caller_uid != os.geteuid() or caller_uid == 0:
         raise PermissionError('use an unprivileged identity')
-    if (os.getuid() == SERVICE) != check:
+    if (caller_uid == SERVICE) != check:
         raise PermissionError('unexpected MPS identity')
-    access = require if check else allow
+    if skip_shared is None:
+        access = require if check else allow
+    else:
+
+        def access(p, mode):
+            if check:
+                require(p, mode)
+            elif not skip_shared(p):
+                allow(p, mode, uid=caller_uid)
+
     path = command(arg)
     actual = follow(path, access)
     access(actual, R | X)
@@ -378,9 +403,14 @@ def prepare(arg, check):
         if exe.parent.name != 'bin':
             continue
         base = exe.parent.parent.resolve(strict=True)
-        if base in visited or base in (Path('/'), Path('/usr'), Path('/usr/local')):
+        if base in visited or base in _SYSTEM_BASES:
             continue
         visited.add(base)
+        if skip_shared is not None and skip_shared(base):
+            if check:
+                require(base, X)
+                require(exe.parent, X)
+            continue
         cfg = base / 'pyvenv.cfg'
         lib = base / 'lib'
         if not (
@@ -395,9 +425,9 @@ def prepare(arg, check):
             access(cfg, R)
         if lib.is_dir() and not lib.is_symlink():
             access(lib, R | X)
-            if not check and lib.stat().st_uid == os.getuid():
+            if not check and lib.stat().st_uid == caller_uid:
                 libraries(lib)
-            editable_access(lib, check)
+            editable_access(lib, check, user_root=user_root)
             if check:
                 for d in lib.glob('python[23].*'):
                     if d.is_dir():

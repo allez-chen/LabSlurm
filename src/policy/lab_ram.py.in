@@ -1,10 +1,34 @@
 """Job cgroup RAM telemetry. Only the authenticated owner's view renders per-job values."""
 
-import base64, datetime, hmac, html, json, math, os, re, time
+import base64, datetime, hmac, html, json, math, os, re, tempfile, time
 from pathlib import Path
 
 G = 1024**3
 PRIVATE = Path('/run/lab-private-ram')
+
+_RE_JOB_DIR = re.compile(r'job_[0-9]+')
+_RE_DISPATCH_COMMENT = re.compile(r'^LAB_OWNER=([a-zA-Z0-9._-]+);LAB_TARGET=([a-zA-Z0-9._-]+);')
+_RE_MEM_SPEC = re.compile(r'(\d+(?:\.\d+)?)([KMGTP]?)([cn]?)')
+_RE_LAB_KEY = re.compile(r'(?:^|;)LAB_KEY=([a-f0-9]{32});')
+_RE_LAB_MPS = re.compile(r'(?:^|;)LAB_MPS=([01]);')
+_CPU_REPORT_KEYS = frozenset(
+    (
+        'base',
+        'cap',
+        'peer',
+        'peak_cap',
+        'samples',
+        'first',
+        'p95',
+        'peak',
+        'mean',
+        'key',
+        'mode',
+        'account',
+        'start',
+        'shared',
+    )
+)
 
 
 def stats(path, legacy=False):
@@ -26,21 +50,24 @@ def stats(path, legacy=False):
 def sample(node=None):
     out = {}
     groups = {}
-    for old, pat in [
+    cg_root = Path('/sys/fs/cgroup')
+    for old, pat in (
         (False, 'system.slice/slurmstepd.scope/job_*'),
         (True, 'memory/slurm/uid_*/job_*'),
-    ]:
-        for d in Path('/sys/fs/cgroup').glob(pat):
-            if not re.fullmatch('job_[0-9]+', d.name):
+    ):
+        for d in cg_root.glob(pat):
+            if not _RE_JOB_DIR.fullmatch(d.name):
                 continue
-            groups[d.name[4:]] = d
+            jid = d.name[4:]
+            groups[jid] = d
             try:
-                out[d.name[4:]] = stats(d, old)
+                out[jid] = stats(d, old)
             except (OSError, ValueError):
                 continue
+    now = time.time()
     try:
         snap = json.loads(Path('/run/lab-reserve/pressure.json').read_text())
-        if -2 <= time.time() - snap['ts'] <= 8:
+        if -2 <= now - snap['ts'] <= 8:
             out['_elastic'] = snap
     except (OSError, KeyError, TypeError, ValueError):
         pass
@@ -58,8 +85,9 @@ def sample(node=None):
         print('storage sample unavailable', type(exc).__name__, flush=True)
     try:
         out['_policy_oom'] = []
+        cutoff = now - 8 * 86400
         for f in Path('/var/lib/lab-ram-guard').glob('*.json'):
-            if f.stat().st_mtime < time.time() - 8 * 86400:
+            if f.stat().st_mtime < cutoff:
                 continue
             evt = json.loads(f.read_text())
             if evt.get('cause') == 'host_oom':
@@ -82,27 +110,7 @@ def sample(node=None):
                 out['_cpu'] = {
                     **c,
                     'jobs': {
-                        j: {
-                            k: v
-                            for k, v in r.items()
-                            if k
-                            in (
-                                'base',
-                                'cap',
-                                'peer',
-                                'peak_cap',
-                                'samples',
-                                'first',
-                                'p95',
-                                'peak',
-                                'mean',
-                                'key',
-                                'mode',
-                                'account',
-                                'start',
-                                'shared',
-                            )
-                        }
+                        j: {k: v for k, v in r.items() if k in _CPU_REPORT_KEYS}
                         for j, r in c['jobs'].items()
                         if 'start' in r
                     },
@@ -117,8 +125,10 @@ def sample(node=None):
             print('failure diagnostics unavailable', type(exc).__name__, flush=True)
         try:
             import lab_vram_probe
+
             out['_vram'] = lab_vram_probe.recent()
             from lab_vram_loan import remember
+
             out['_vram_peaks'] = remember(out['_vram'])
         except Exception as exc:
             print('VRAM sample unavailable', type(exc).__name__, flush=True)
@@ -177,8 +187,6 @@ def receive(key, node, token, writer):
     # Expose only aggregate headroom for in-controller E2 admission.
     a = items.get('_elastic', {}).get('admission', {})
     if node in @@NODE_NAMES@@ and -3 <= time.time() - a.get('ts', 0) <= 45:
-        import tempfile
-
         dest = Path('/run/lab-admission')
         dest.mkdir(exist_ok=True, mode=0o755)
         with tempfile.NamedTemporaryFile(dir=dest, mode='w', delete=False) as f:
@@ -229,7 +237,7 @@ def owner(sess, node, uid, account, comment, bindings, states):
     if not bound and primary != login:
         return False
     if uid == '@@DISPATCH_UID@@':
-        m = re.match(r'^LAB_OWNER=([a-zA-Z0-9._-]+);LAB_TARGET=([a-zA-Z0-9._-]+);', comment)
+        m = _RE_DISPATCH_COMMENT.match(comment)
         if not m or m[1] != primary:
             return False
         return bound or home == '@@HEAD@@' or (home == node and login == m[2])
@@ -245,7 +253,7 @@ def owner(sess, node, uid, account, comment, bindings, states):
 
 
 def memory(v, cpus):
-    m = re.fullmatch(r'(\d+(?:\.\d+)?)([KMGTP]?)([cn]?)', v)
+    m = _RE_MEM_SPEC.fullmatch(v)
     if not m:
         return 0
     return float(m[1]) * 1024 ** ('KMGTP'.index(m[2] or 'M') - 2) * (cpus if m[3] == 'c' else 1)
@@ -254,8 +262,8 @@ def memory(v, cpus):
 def auto_note(comment, node, peak, hits, limit, index):
     import lab_auto
 
-    key = re.search(r'(?:^|;)LAB_KEY=([a-f0-9]{32});', comment)
-    mps = re.search(r'(?:^|;)LAB_MPS=([01]);', comment)
+    key = _RE_LAB_KEY.search(comment)
+    mps = _RE_LAB_MPS.search(comment)
     history = index.get(lab_auto.record_key(key[1], node, int(mps[1])), {}) if key and mps else {}
     if not peak and not history:
         return 'neutral', 'Auto 自动管理 · 等待有效峰值'

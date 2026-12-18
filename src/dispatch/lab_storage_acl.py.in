@@ -5,9 +5,11 @@ from pathlib import Path
 
 sys.path.insert(0, '/usr/libexec')
 import lab_route as route
-from importlib.machinery import SourceFileLoader
+import importlib.util
 
-acl = SourceFileLoader('lab_mps_acl', '/usr/libexec/lab-mps-python.py').load_module()
+_acl_spec = importlib.util.spec_from_file_location('lab_mps_acl', '/usr/libexec/lab-mps-python.py')
+acl = importlib.util.module_from_spec(_acl_spec)
+_acl_spec.loader.exec_module(acl)
 POOLS = {
     '@@HEAD@@': 'p_5090',
     '@@STANDBY_HOST@@': 'p_pro6000',

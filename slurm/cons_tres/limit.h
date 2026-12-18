@@ -31,30 +31,35 @@ static unsigned lab_idle_mask(const char *node)
     return idle & ~lab_reserved_mask(node);
 }
 
-/* Cluster nodes are homogeneous. Identical Slurm types on different
- * hosts share a single model floor. Untyped nodes use their own name. */
-static const char *lab_card_model(node_record_t *nr)
+/* During accounting outages the broker uses the lab account. Never
+ * aggregate every dispatcher job under the shared fallback identity. */
+static bool lab_owner_key(job_record_t *job, char *key, size_t size)
 {
-    const char *model=nr->name;
-    if(!nr->gres_list)return model;
-    list_itr_t *it=list_iterator_create(nr->gres_list);
-    gres_state_t *gs;
-    while((gs=list_next(it))){
-        if(!gs->gres_name || strcmp(gs->gres_name,"gpu"))continue;
-        gres_node_state_t *g=gs->gres_data;
-        if(g && g->type_cnt==1 && g->type_name && g->type_name[0] && g->type_name[0][0])
-            model=g->type_name[0];
-        break;
+    if (!job->account) return false;
+    if (!strncmp(job->account, "u_", 2)) {
+        if (strlen(job->account) >= size) return false;
+        strcpy(key, job->account);
+        return true;
     }
-    list_iterator_destroy(it);
-    return model;
+    if (strcmp(job->account, "lab") || !job->comment ||
+        strncmp(job->comment, "LAB_OWNER=", 10)) return false;
+    const char *name = job->comment + 10;
+    size_t len = strcspn(name, ";");
+    if (!len || name[len] != ';' || len + 3 > size) return false;
+    memcpy(key, "u_", 2);
+    for (size_t i = 0; i < len; i++)
+        key[i+2] = (name[i] >= 'A' && name[i] <= 'Z') ? name[i] + 32 : name[i];
+    key[len+2] = 0;
+    return true;
 }
 
 /* Use the same bound primary account as lab-submit. Never count dispatcher UID
  * as a person. An existing allocation contributes once per (node, GRES index). */
 static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_t demand)
 {
-    if(!job->account || strncmp(job->account,"u_",2)) return ~0U;
+    char owner[256], other[256];
+    if (!lab_owner_key(job,owner,sizeof(owner)))
+        return job->account && !strcmp(job->account,"lab") ? 0 : ~0U;
     unsigned masks[LAB_MAX_CARDS]={0}, used=0, loans=0;
     struct lab_card cards[LAB_MAX_CARDS];
     bool incomplete=false;
@@ -74,11 +79,10 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
            !(IS_JOB_RUNNING(j)||IS_JOB_SUSPENDED(j)||IS_JOB_COMPLETING(j)||
              IS_JOB_CONFIGURING(j))) continue;
         bool loan=lab_loan_width(j->admin_comment)!=0;
-        bool mine=j->account && !strcmp(j->account,job->account);
+        bool mine=lab_owner_key(j,other,sizeof(other)) && !strcmp(other,owner);
         int k=0;
         for(idx=0;(nr=next_node_bitmap(j->node_bitmap,&idx));idx++,k++){
             if(!mine && !loan && (idx>=LAB_MAX_CARDS || !masks[idx]))continue;
-            const char *model=mine ? lab_card_model(nr) : NULL;
             list_itr_t *gi=list_iterator_create(j->gres_list_alloc);
             gres_state_t *gs;
             while((gs=list_next(gi))){
@@ -98,7 +102,7 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
                     if(loan && !strcmp(nr->name,node))loans|=1U<<t;
                     if(!mine)continue;
                     struct lab_card item={idx,t,j->start_time,j->job_id,
-                                          !strcmp(nr->name,node),model};
+                                          !strcmp(nr->name,node),NULL};
                     if(!lab_record(cards,&used,item))incomplete=true;
                 }
             }

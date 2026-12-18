@@ -16,6 +16,12 @@ LABELS = {
 ACTIVE = {'R', 'ST', 'S', 'CG', 'CF'}
 PRIVATE = Path('/run/lab-private-ram')
 
+_SUPPORTED_FS = frozenset(('nfs', 'nfs4', 'ext4', 'xfs', 'btrfs', 'tmpfs', 'overlay'))
+_RE_FD_FLAGS = re.compile(r'flags:\s+([0-7]+)')
+_RE_MAPS_PATH = re.compile(rb' +(/[^\n]+)')
+_RE_DISPATCH_EXEC = re.compile(rb'exec /usr/libexec/lab-dispatch-suid (gAAAA[\w=-]+) ([0-9a-f]{64})')
+_RE_JOB_ID = re.compile(r'[0-9]{1,10}')
+
 
 def mounts():
     rows = []
@@ -23,9 +29,9 @@ def mounts():
         a = line.split()
         k = a.index('-')
         fs = a[k + 1]
-        target = a[4].replace(r'\040', ' ')
-        if fs not in ('nfs', 'nfs4', 'ext4', 'xfs', 'btrfs', 'tmpfs', 'overlay'):
+        if fs not in _SUPPORTED_FS:
             continue
+        target = a[4].replace(r'\040', ' ')
         host = NODES.get(a[k + 2].split(':')[0], '?') if fs.startswith('nfs') else ''
         rows.append((target.rstrip('/') + '/', host))
     return sorted(rows, key=lambda x: -len(x[0]))
@@ -36,12 +42,14 @@ def sample(groups):
     # metadata. Limit total probe work so admission telemetry stays fresh.
     until = time.monotonic() + 0.7
     table = mounts()
+    nfs_prefixes = tuple(m for m, h in table if h)
     result = {}
     for jid, group in groups.items():
         if time.monotonic() >= until:
             break
         roles = {}
         partial = False
+        job_marker = '/job_' + jid + '/'
 
         def mark(name, role):
             if not name.startswith('/'):
@@ -66,7 +74,7 @@ def sample(groups):
                     break
                 proc = Path('/proc') / pid
                 try:
-                    if '/job_' + jid + '/' not in (proc / 'cgroup').read_text():
+                    if job_marker not in (proc / 'cgroup').read_text():
                         continue
                     if (proc / 'comm').read_text().strip() in ('slurmstepd', 'slurmd'):
                         continue
@@ -74,26 +82,30 @@ def sample(groups):
                     for key in ('cwd', 'exe'):
                         with suppress(FileNotFoundError):
                             mark(os.readlink(proc / key), key)
-                    with os.scandir(proc / 'fd') as fds:
-                        for i, fd in enumerate(fds):
-                            if i >= 256 or (not i % 32 and time.monotonic() >= until):
-                                partial = True
-                                break
-                            try:
-                                target = os.readlink(fd.path)
-                                if not target.startswith('/'):
+                    if nfs_prefixes:
+                        with os.scandir(proc / 'fd') as fds:
+                            for i, fd in enumerate(fds):
+                                if i >= 256 or (not i % 32 and time.monotonic() >= until):
+                                    partial = True
+                                    break
+                                try:
+                                    target = os.readlink(fd.path)
+                                    if not target.startswith('/'):
+                                        continue
+                                    if fd.name in ('1', '2'):
+                                        mark(target, 'log')
+                                        continue
+                                    if not target.startswith(nfs_prefixes):
+                                        continue
+                                    flags = _RE_FD_FLAGS.search(
+                                        (proc / 'fdinfo' / fd.name).read_text()
+                                    )
+                                    mark(
+                                        target,
+                                        'write' if flags and int(flags[1], 8) & 3 else 'read',
+                                    )
+                                except FileNotFoundError:
                                     continue
-                                if fd.name in ('1', '2'):
-                                    mark(target, 'log')
-                                    continue
-                                if not any(h and target.startswith(m) for m, h in table):
-                                    continue
-                                flags = re.search(
-                                    r'flags:\s+([0-7]+)', (proc / 'fdinfo' / fd.name).read_text()
-                                )
-                                mark(target, 'write' if flags and int(flags[1], 8) & 3 else 'read')
-                            except FileNotFoundError:
-                                continue
                     if time.monotonic() >= until:
                         partial = True
                         break
@@ -101,7 +113,7 @@ def sample(groups):
                         chunk = f.read(2**20)
                         if len(chunk) == 2**20:
                             partial = True
-                        for name in set(re.findall(rb' +(/[^\n]+)', chunk)):
+                        for name in set(_RE_MAPS_PATH.findall(chunk)):
                             mark(os.fsdecode(name), 'map')
                 except FileNotFoundError:
                     continue
@@ -119,8 +131,9 @@ def sample(groups):
 
 def reports(jobs, now=None):
     now = time.time() if now is None else now
+    valid_nodes = set(NODES.values())
     cache = {}
-    for node in NODES.values():
+    for node in valid_nodes:
         try:
             msg = json.loads((PRIVATE / (node + '.json')).read_text())
             if -3 <= now - msg['ts'] <= 45:
@@ -128,6 +141,7 @@ def reports(jobs, now=None):
         except (OSError, ValueError, KeyError, TypeError):
             pass
     out = {}
+    label_keys = LABELS.keys()
     for j in jobs:
         jid = str(j['id'])
         node = j.get('node')
@@ -145,9 +159,9 @@ def reports(jobs, now=None):
                 continue
             r = rows[jid]
             refs = {
-                n: sorted(set(v) & LABELS.keys())
+                n: sorted(set(v) & label_keys)
                 for n, v in r['refs'].items()
-                if n != node and n in NODES.values() and isinstance(v, list)
+                if n != node and n in valid_nodes and isinstance(v, list)
             }
             out[jid] = (t, {n: v for n, v in refs.items() if v}, bool(r['partial']))
         except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
@@ -163,7 +177,7 @@ def _origin(jid, mtime, ino):
     p = Path('/var/lib/slurm/ctld') / ('hash.' + jid[-1]) / ('job.' + jid) / 'script'
     with p.open('rb') as f:
         data = f.read(126000)
-    m = re.search(rb'exec /usr/libexec/lab-dispatch-suid (gAAAA[\w=-]+) ([0-9a-f]{64})', data)
+    m = _RE_DISPATCH_EXEC.search(data)
     if not m:
         return ''
     key = Path('/etc/slurm/dispatch_hmac.key').read_bytes().strip()
@@ -178,7 +192,7 @@ def _origin(jid, mtime, ino):
 
 def origin(jid):
     try:
-        if not re.fullmatch('[0-9]{1,10}', jid):
+        if not _RE_JOB_ID.fullmatch(jid):
             return ''
         p = Path('/var/lib/slurm/ctld') / ('hash.' + jid[-1]) / ('job.' + jid) / 'script'
         st = p.stat()
@@ -233,8 +247,8 @@ def node_note(node, jobs, report, failed=False):
         if j['name'].startswith('legacy-gpu-hold-') or j['state'] not in ACTIVE or j['node'] == node:
             continue
         jid = str(j['id'])
-        sample = report.get(jid)
-        if sample and node in sample[1]:
+        sample_rec = report.get(jid)
+        if sample_rec and node in sample_rec[1]:
             rows.append('#' + jid + ' · ' + j['node'])
     title = '本机存储被引用 · ' + str(len(rows)) + ' 个外机作业'
     if failed:

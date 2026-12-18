@@ -10,12 +10,14 @@ import re
 
 # GiB per GPU, effective compute units, partition, CPU capacity, allocatable GiB.
 HARDWARE = @@HARDWARE@@
+NODE_GPUS = @@NODE_GPU_COUNT@@
 PART = {n: meta[2] for n, meta in HARDWARE.items()}
 NODE = {v: k for k, v in PART.items()}
 STATE = Path('/run/lab-dispatch')
 HOME = Path('/var/lib/lab-auto')
 PREFIX = b'# lab-placement-v1 '
 MAX_WAIT = 7 * 86400
+MAX_GPUS = 16
 MIXED_FIT = 0.25  # Behind every homogeneous fit (1, 2) and idle card (3).
 
 
@@ -68,8 +70,11 @@ def validate(req, nodes, unit, shared, tier):
         or (prefer and (prefer not in nodes or req['sched_mode'] == 'pin'))
     ):
         raise ValueError('invalid preference')
+    gpus = cfg.get('gpus', 1)
     if (
         type(cfg.get('exclusive')) != bool
+        or type(gpus) != int
+        or not 1 <= gpus <= MAX_GPUS
         or not isinstance(cfg.get('widths'), dict)
         or any(type(v) != int for v in cfg['widths'].values())
     ):
@@ -77,22 +82,26 @@ def validate(req, nodes, unit, shared, tier):
     if req['sched_mode'] == 'pin' and len(nodes) != 1:
         raise ValueError('strict placement is single-node')
     exclusive = cfg.get('exclusive') is True
+    if gpus > 1 and (not exclusive or shared):
+        raise ValueError('multi-GPU jobs require exclusive whole-card mode')
     vram = req['vram_gib']
     widths = {}
     for n in nodes:
         size, _, _, cpus, ram = HARDWARE[n]
         if not 0 < vram <= size or not 0 < int(req['cpus']) <= cpus:
             raise ValueError('incompatible resource shape')
+        if gpus > 1 and n in NODE_GPUS and NODE_GPUS[n] < gpus:
+            raise ValueError('insufficient GPUs on target node')
         width = expected(n, unit, vram, tier == 2)
         widths[n] = size // unit if exclusive else width
     if widths != cfg.get('widths') or len(nodes) != len(widths):
         raise ValueError('node widths disagree')
     whole = all(widths[n] * unit == HARDWARE[n][0] for n in nodes)
     if whole:
-        if shared or req['gres'] != 'gpu:1':
+        if shared or req['gres'] != f'gpu:{gpus}':
             raise ValueError('whole card mismatch')
     else:
-        if req['gres'] not in ['shard:' + str(w) for w in widths.values()]:
+        if gpus != 1 or req['gres'] not in ['shard:' + str(w) for w in widths.values()]:
             raise ValueError('unexpected GRES')
     if (
         shared
@@ -107,7 +116,7 @@ def validate(req, nodes, unit, shared, tier):
         env = req['cmd'][: req['cmd'].index('/opt/lab-slurm/bin/lab-shared-mps')]
         if [v for v in env if v.startswith('LAB_MPS_PLAN=')] != [marker(widths)]:
             raise ValueError('missing per-node MPS map')
-    return dict(
+    out = dict(
         prefer=prefer,
         wait=wait,
         unit=unit,
@@ -117,6 +126,9 @@ def validate(req, nodes, unit, shared, tier):
         profile=req['profile_key'],
         cpus=int(req['cpus']),
     )
+    if gpus > 1:
+        out['gpus'] = gpus
+    return out
 
 
 def read_json(path):
@@ -160,7 +172,12 @@ def read_fit(n, width, unit, mps, now, *, index=None):
             i, used, num, mode, free, watts, cap, util, sig, _, _, low, *rest = map(int, line.split())
             if index is not None and index != i:
                 continue
-            if i == protected or mode < 0 or (used + reserved[i] + width) * unit > HARDWARE[n][0] or cap < 1:
+            if (
+                i == protected
+                or mode < 0
+                or (used + reserved[i] + width) * unit > HARDWARE[n][0]
+                or cap < 1
+            ):
                 continue
             external = rest[12] if len(rest) >= 13 else -1
             if external not in (0, 1, 2):
@@ -186,8 +203,12 @@ def read_fit(n, width, unit, mps, now, *, index=None):
             ):
                 if mode == (1 if mps else 2):
                     fit = max(fit, 2 if low else 1)
-                elif (len(rest) >= 12 and rest[10] == 1 and 0 <= rest[11] <= 50
-                      and (mode != 3 or num >= 2)):
+                elif (
+                    len(rest) >= 12
+                    and rest[10] == 1
+                    and 0 <= rest[11] <= 50
+                    and (mode != 3 or num >= 2)
+                ):
                     fit = max(fit, MIXED_FIT)
         return fit
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
@@ -291,8 +312,6 @@ def initial_hint(plan, now, limit, press, estimates, fit=read_fit):
     hard = hard_seconds(limit)
     if not 0 < hard <= 1800 or not press:
         return []
-    # Require a genuinely idle, compatible device for a short backfill hint.
-    # Missing data must never be interpreted as an available gap.
     choices = []
     for n, r in press.items():
         if n not in plan['widths'] or plan['widths'][n] >= r['width']:
@@ -368,7 +387,9 @@ def initial(req, sb, script, secret, plan, now):
         nodes = groups(plan['widths'])[width]
     sb[sb.index('-p') + 1] = ','.join(PART[n] for n in nodes)
     old = '--gres=' + req['gres']
-    sb[sb.index(old)] = '--gres=' + ('gpu:1' if plan['whole'] else 'shard:' + str(width))
+    sb[sb.index(old)] = '--gres=' + (
+        f"gpu:{plan.get('gpus', 1)}" if plan['whole'] else 'shard:' + str(width)
+    )
     first, rest = script.split('\n', 1)
     print(
         '[lab-submit] First placement:',

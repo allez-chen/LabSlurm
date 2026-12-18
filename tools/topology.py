@@ -16,6 +16,9 @@ POOLS = {'head': 'p_5090', 'standby': 'p_pro6000', 'worker': 'p_ada'}
 NODE_FIELDS = {'slot', 'name', 'hostname', 'ip', 'profile', 'partition', 'data_mount', 'operator'}
 SERVICES = ('DISPATCH_UID', 'MPS_UID', 'SLURM_UID')
 NAME = r'[A-Za-z_][a-zA-Z0-9_-]{0,31}'
+MAX_NODE_GPUS = 16
+MAX_CARD_VRAM_GIB = 192
+MAX_NODE_CPUS = 256
 
 
 def require(condition, message):
@@ -112,9 +115,15 @@ def verify_profile(h):
     )
     for k in keys - {'billing', 'gpu_model', 'gres_type', 'arch'}:
         require(type(h[k]) == int and 0 < h[k] <= 16777216, 'Invalid hardware number: ' + k)
-    require(1 <= h['gpus'] <= 4 and h['vram_gib'] in (32, 48, 96), 'Unsupported card layout')
     require(
-        h['sockets'] * h['cores_per_socket'] * h['threads_per_core'] <= 64, 'Maximum 64 CPUs per node'
+        1 <= h['gpus'] <= MAX_NODE_GPUS
+        and 8 <= h['vram_gib'] <= MAX_CARD_VRAM_GIB
+        and h['vram_gib'] % 4 == 0,
+        'Unsupported card layout',
+    )
+    require(
+        h['sockets'] * h['cores_per_socket'] * h['threads_per_core'] <= MAX_NODE_CPUS,
+        f'Maximum {MAX_NODE_CPUS} CPUs per node',
     )
     require(h['request_limit_gib'] * 1000 <= h['memory_mib'], 'RAM limit exceeds inventory')
     prices = h['billing']
@@ -159,6 +168,7 @@ class Node:
         h = self.hw
         return dict(
             partition=self.partition,
+            gpus=h['gpus'],
             card_vram_gb=h['vram_gib'],
             shards_per_gpu=self.shards,
             max_cpus=self.cpus,

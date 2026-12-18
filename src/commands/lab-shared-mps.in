@@ -2,6 +2,8 @@
 # Run a pure-CUDA command inside the cross-user _labmps shared MPS sandbox.
 # Keeps caller's group + ACL file ownership while enabling cross-user MPS spatial parallelism + hard VRAM cap.
 set -euo pipefail
+# Shared Unix identities must never inherit personal service credentials.
+unset HF_TOKEN WANDB_API_KEY HUGGING_FACE_HUB_TOKEN
 _lab_trace() {
   if [[ "${SLURM_JOB_ID:-}" =~ ^[1-9][0-9]{0,8}$ ]]; then
     /usr/bin/python3 -ISB /usr/libexec/lab_launch_trace.py "$@" 2>/dev/null || :

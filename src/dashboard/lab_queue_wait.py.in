@@ -37,7 +37,7 @@ LABEL = {
     "fourth_unproven": "已有 3 项，暂无支持第 4 项的性能记录，等待满 5 分钟低负载记录",
     "poor_trio": "历史预测不支持当前三项组合提前并行",
     "poor_pair": "历史记录显示同卡降速过大",
-    "card_limit": "账号用卡上限限制新增显卡",
+    "card_limit": "账号已达用卡门槛，等待资源释放",
     "shards_or_allocation_mismatch": "暂时无法分配所需分片",
     "incompatible_mode": "无法确认新作业的 MPS 模式",
     "mixed_gpu_busy": "近期 GPU 平均利用率超过 50%，暂不新增异模式混跑",

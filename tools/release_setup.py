@@ -1,6 +1,5 @@
 """Create per-node private rollout plans from a trusted local checkout."""
 import argparse
-import json
 from pathlib import Path
 import re
 import tempfile

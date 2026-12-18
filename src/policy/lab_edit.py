@@ -29,6 +29,7 @@ def parse(args):
     )
     parser.add_argument('job')
     parser.add_argument('--vram', type=int, help='GPU budget in GiB')
+    parser.add_argument('--gpus', type=int, help='Whole GPU count (1..16) for exclusive/multi-GPU jobs')
     parser.add_argument('--cpus', help='CPU count or auto')
     parser.add_argument('--mem', help='RAM, e.g. 12G, 4096M or auto')
     parser.add_argument('--time', help='Time limit, minutes or [days-]hh:mm:ss')
@@ -173,9 +174,11 @@ def age_credit(anchor, current, now):
     # age points. Never count time spent behind another job of this owner.
     if not 0 < anchor < current <= now:
         return 0
+
     def points(start):
-        return min(2000, (now-start)*2000//604800)
-    return points(anchor)-points(current)
+        return min(2000, (now - start) * 2000 // 604800)
+
+    return points(anchor) - points(current)
 
 
 def reconcile_age(markers, jobs, secret, now, epoch):
@@ -185,41 +188,52 @@ def reconcile_age(markers, jobs, secret, now, epoch):
         if not job['priority'] or j not in markers:
             continue
         try:
-            rec = decode(secret,markers[j],j)
+            rec = decode(secret, markers[j], j)
             anchor = rec['plan'].get('age_anchor')
-            if (anchor and job['start'] <= anchor and epoch(rec['submitted']) == job['start']
-                    and rec['tag'] == job['tag']):
+            if (
+                anchor
+                and job['start'] <= anchor
+                and epoch(rec['submitted']) == job['start']
+                and rec['tag'] == job['tag']
+            ):
                 tracked[j] = (anchor, job)
-        except (ValueError,KeyError,TypeError):
+        except (ValueError, KeyError, TypeError):
             continue
     if not tracked:
         return
+
     def read(*args):
-        return subprocess.check_output([BIN+args[0],*args[1:]],timeout=3,text=True,
-                                       stderr=subprocess.DEVNULL).splitlines()
+        return subprocess.check_output(
+            [BIN + args[0], *args[1:]], timeout=3, text=True, stderr=subprocess.DEVNULL
+        ).splitlines()
+
     actual = {}
-    for line in read('sprio','-h','-o','%i %S'):
-        cols=line.split()
-        if len(cols)==2 and cols[0] in tracked and cols[1].isdigit():
-            actual[cols[0]]=int(cols[1])
-    for line in read('squeue','-ha','-t','PD','-O','JobID:12,SubmitTime:22,AccrueTime:22'):
-        parts=line.split()
-        if len(parts)!=3 or parts[0] not in actual:
+    for line in read('sprio', '-h', '-o', '%i %S'):
+        cols = line.split()
+        if len(cols) == 2 and cols[0] in tracked and cols[1].isdigit():
+            actual[cols[0]] = int(cols[1])
+    for line in read('squeue', '-ha', '-t', 'PD', '-O', 'JobID:12,SubmitTime:22,AccrueTime:22'):
+        parts = line.split()
+        if len(parts) != 3 or parts[0] not in actual:
             continue
-        j,sub,age=parts
-        anchor,job=tracked[j]
-        if epoch(sub)!=job['start'] or not epoch(age):
+        j, sub, age = parts
+        anchor, job = tracked[j]
+        if epoch(sub) != job['start'] or not epoch(age):
             continue
-        wanted=age_credit(anchor,epoch(age),now)
-        if wanted==actual[j]:
+        wanted = age_credit(anchor, epoch(age), now)
+        if wanted == actual[j]:
             continue
         try:
             with lock(j):
-                if admin(j)!=markers[j]:
+                if admin(j) != markers[j]:
                     continue
-                gres='shard:'+str(job['width']) if job['width'] else 'gpu:1'
-                if read('squeue','-h','-j',j,'-t','PD','-o','%b') != ['gres/'+gres]:
+                gres = (
+                    'shard:' + str(job['width'])
+                    if job['width']
+                    else 'gpu:' + str(job.get('gpus', 1))
+                )
+                if read('squeue', '-h', '-j', j, '-t', 'PD', '-o', '%b') != ['gres/' + gres]:
                     continue
-                read('scontrol','update','JobId='+j,'Gres='+gres,'SiteFactor='+str(wanted))
-        except (OSError,subprocess.SubprocessError,Refused):
+                read('scontrol', 'update', 'JobId=' + j, 'Gres=' + gres, 'SiteFactor=' + str(wanted))
+        except (OSError, subprocess.SubprocessError, Refused):
             continue

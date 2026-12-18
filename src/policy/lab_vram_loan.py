@@ -1,30 +1,47 @@
 """One- or two-shard loans. Only Slurm's privileged AdminComment authorizes a loan."""
+import json
 import logging
+import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import time
 
 BIN = '/opt/lab-slurm/25.11.9/bin/'
 ENABLE = Path('/etc/slurm/lab-vram-loans.since')
 MAX_SHARDS = Path('/etc/slurm/lab-vram-loans.max-shards')
-TAG = re.compile(r'lv[12]:([1-9]\d{0,8}):(\d{10}):([A-Za-z0-9_.-]{1,71}):(\d{1,2}):(\d{1,2}):(\d{1,10}):(\d{10})')
+TAG = re.compile(
+    r'lv[12]:([1-9]\d{0,8}):(\d{10}):([A-Za-z0-9_.-]{1,71}):(\d{1,2}):(\d{1,2}):(\d{1,10}):(\d{10})'
+)
 BOOST = -20000
 HARD_FREE = 100 * 1024**2
 
 
 def run(*args):
-    return subprocess.check_output([BIN + args[0], *args[1:]], text=True, timeout=3,
-                                   stderr=subprocess.PIPE)
+    return subprocess.check_output(
+        [BIN + args[0], *args[1:]], text=True, timeout=3, stderr=subprocess.PIPE
+    )
 
 
 def tokens():
     # Fixed offsets; never search a user-controlled job name or command line.
-    text = run('squeue', '-ha', '-t', 'all', '-O', 'JobID:14,StateCompact:8,RestartCnt:8,tres-per-node:36,admin_comment:165')
+    text = run(
+        'squeue',
+        '-ha',
+        '-t',
+        'all',
+        '-O',
+        'JobID:14,StateCompact:8,RestartCnt:8,tres-per-node:36,admin_comment:165',
+    )
     result = {}
     for line in text.splitlines():
-        j, st, restart, tag = (line[:14].strip(), line[14:22].strip(),
-                                line[22:30].strip(), line[66:].strip())
+        j, st, restart, tag = (
+            line[:14].strip(),
+            line[14:22].strip(),
+            line[22:30].strip(),
+            line[66:].strip(),
+        )
         if j.isdigit() and restart.isdigit():
             loan = parse(j, tag)
             if loan and line[30:66].strip() != 'gres/shard:' + str(loan['physical']):
@@ -38,9 +55,16 @@ def parse(j, tag):
     if not m or m[1] != j or int(m[4]) >= 32:
         return None
     borrowed, width = int(tag[2]), int(m[5])
-    if borrowed < width <= 24:
-        return dict(submit=int(m[2]), node=m[3], slot=int(m[4]), width=width,
-                    borrowed=borrowed, physical=width-borrowed, until=int(m[7]))
+    if borrowed < width <= 48:
+        return dict(
+            submit=int(m[2]),
+            node=m[3],
+            slot=int(m[4]),
+            width=width,
+            borrowed=borrowed,
+            physical=width - borrowed,
+            until=int(m[7]),
+        )
 
 
 def live_limit():
@@ -74,14 +98,13 @@ def peak_book(frames, now, prior):
 
 def remember(frames):
     import fcntl
-    import json
-    import os
     import tempfile
+
     directory = Path('/run/lab-vram-peaks')
     directory.mkdir(mode=0o700, exist_ok=True)
-    with (directory/'lock').open('a') as lock:
+    with (directory / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        dest = directory/'peak.json'
+        dest = directory / 'peak.json'
         prior = json.loads(dest.read_text()) if dest.exists() else {}
         book = peak_book(frames, int(time.time()), prior)
         with tempfile.NamedTemporaryFile(mode='w', dir=directory, delete=False) as out:
@@ -108,8 +131,7 @@ def recover(j, st, restarts, tag, loan, now, events, packet=None):
     if st == 'PD' and restarts == 1:
         if tokens().get(j) != (st, restarts, tag):
             return
-        update(j, 'Gres=shard:' + str(width), 'Nice=' + str(BOOST),
-               'AdminComment=lv-retry:' + j)
+        update(j, 'Gres=shard:' + str(width), 'Nice=' + str(BOOST), 'AdminComment=lv-retry:' + j)
         run('scontrol', 'release', j)
         logging.warning('VRAM loan retry restored JobId=%s shards=%d', j, width)
         return
@@ -118,8 +140,12 @@ def recover(j, st, restarts, tag, loan, now, events, packet=None):
     # A host OOM, nonzero exit, Xid, cancellation or stale notice is insufficient.
     for jid, end, code in events:
         match = re.fullmatch(r'diag:(\d+):gpu_oom', code)
-        if (str(jid) != j or not match or not 0 <= now - end < 240
-                or not loan['submit'] <= int(match[1]) <= loan['until'] + 120):
+        if (
+            str(jid) != j
+            or not match
+            or not 0 <= now - end < 240
+            or not loan['submit'] <= int(match[1]) <= loan['until'] + 120
+        ):
             continue
         if not packet or packet.get('ts', 0) < end:
             return
@@ -138,9 +164,11 @@ def warmup(row):
 
 def stable(row, now):
     # Do not count pre-observation runtime, stale samples or long gaps.
-    return (0 <= now - row.get('last', 0) <= 45
-            and row['last'] - max(row.get('start', now), row.get('observed_since', now)) >= warmup(row)
-            and '300' in row.get('growth_mib_h', {}))
+    return (
+        0 <= now - row.get('last', 0) <= 45
+        and row['last'] - max(row.get('start', now), row.get('observed_since', now)) >= warmup(row)
+        and '300' in row.get('growth_mib_h', {})
+    )
 
 
 def required_shards(row):
@@ -155,26 +183,43 @@ def required_shards(row):
 
 def eligible(row, req, live, report, status, since, now, *, limit=1):
     j = req['id']
-    if (row['reasons'] or not req.get('mps') or req['width'] < 2
-            or not 0 < since <= now or not 0 < req['start'] <= now - 60 or not req['priority']
-            or row['request'] != req['width'] * 4096
-            or not 1 <= required_shards(row) <= limit <= 2
-            or row['worst_free'] < 4096 or row['samples'] < 300):
+    if (
+        row['reasons']
+        or not req.get('mps')
+        or req['width'] < 2
+        or not 0 < since <= now
+        or not 0 < req['start'] <= now - 60
+        or not req['priority']
+        or row['request'] != req['width'] * 4096
+        or not 1 <= required_shards(row) <= limit <= 2
+        or row['worst_free'] < 4096
+        or row['samples'] < 300
+    ):
         return False
     v = live.get(j, {})
-    if (not v.get('auto') or (v.get('vram', 0) + 3) // 4 != req['width']
-            or status.get(j) not in [('PD', 0, '(null)'), ('PD', 0, '')]):
+    if (
+        not v.get('auto')
+        or (v.get('vram', 0) + 3) // 4 != req['width']
+        or status.get(j) not in [('PD', 0, '(null)'), ('PD', 0, '')]
+    ):
         return False
     for peer in row['members']:
         resident = report['active'].get(peer, {})
         p = live.get(peer, {})
-        if (status.get(peer) not in [('R', 0, '(null)'), ('R', 0, '')]
-                or not 0 < p.get('submitted', 0) <= p.get('start', 0) or p.get('st') != 'R'
-                or p.get('start') != resident.get('start') or not stable(resident, now)
-                or p.get('node') != row['node'] or not p.get('mps')
-                or resident.get('oom') or resident.get('rising')
-                or resident.get('evidence') not in ('historical', 'limited') or resident.get('clients') != 1
-                or '300' not in resident.get('growth_mib_h', {})):
+        if (
+            status.get(peer) not in [('R', 0, '(null)'), ('R', 0, '')]
+            or not 0 < p.get('submitted', 0) <= p.get('start', 0)
+            or p.get('st') != 'R'
+            or p.get('start') != resident.get('start')
+            or not stable(resident, now)
+            or p.get('node') != row['node']
+            or not p.get('mps')
+            or resident.get('oom')
+            or resident.get('rising')
+            or resident.get('evidence') not in ('historical', 'limited')
+            or resident.get('clients') != 1
+            or '300' not in resident.get('growth_mib_h', {})
+        ):
             return False
     return bool(row['members'])
 
@@ -182,17 +227,25 @@ def eligible(row, req, live, report, status, since, now, *, limit=1):
 def dispatch(now, pending, live, report, ram, queue, replay):
     import lab_auto
     import socket
+
     host = pending.ENDPOINTS.get(socket.gethostname().split('.')[0])
-    if not host or not pending.lab_drain._leader(host) or any(
-        Path(p).exists() for p in ('/etc/slurm/uid-window.json', '/run/lab-upgrade-freeze')):
+    if (
+        not host
+        or not pending.lab_drain._leader(host)
+        or any(Path(p).exists() for p in ('/etc/slurm/uid-window.json', '/run/lab-upgrade-freeze'))
+    ):
         return
     status = tokens()
     for j, (st, restarts, tag) in status.items():
         # A controller may have stopped between restoring the GRES and release.
         if st == 'PD' and restarts == 1 and tag == 'lv-retry:' + j:
             fresh = pending.query(j)
-            if (fresh and not fresh[0]['priority'] and
-                    'job_requeued_in_held_state' in run('scontrol', 'show', 'job', j).replace(' ', '_')):
+            if (
+                fresh
+                and not fresh[0]['priority']
+                and 'job_requeued_in_held_state'
+                in run('scontrol', 'show', 'job', j).replace(' ', '_')
+            ):
                 run('scontrol', 'release', j)
             continue
         loan = parse(j, tag)
@@ -210,8 +263,9 @@ def dispatch(now, pending, live, report, ram, queue, replay):
     key = pending.KEY.read_bytes().strip()
     # At most one modification per poll. Slurm rechecks the live device,
     # membership, retry reservations, other waiters and all ordinary limits.
-    for row in sorted(replay['rows'], key=lambda r: (pending.queue_order(jobs[r['pending']]),
-                                                      -r['worst_free'])):
+    for row in sorted(
+        replay['rows'], key=lambda r: (pending.queue_order(jobs[r['pending']]), -r['worst_free'])
+    ):
         req = jobs[row['pending']]
         if not eligible(row, req, live, report, status, since, now, limit=limit):
             continue
@@ -219,16 +273,25 @@ def dispatch(now, pending, live, report, ram, queue, replay):
         if req['reason'] not in pending.RESOURCE_REASONS:
             continue
         item = pending.loan_plan(req, key)
-        if (not item or item['whole'] or not item['mps'] or item['unit'] != 4
-                or set(item['widths'].values()) != {req['width']}
-                or any(req['width']*4 >= pending.plan.HARDWARE[h][0] for h in item['widths'])
-                or (item['prefer'] and now < req['start'] + item['wait'])
-                or any(pending.plan.read_fit(h, req['width'], 4, True, now) > 0 for h in req['nodes'])):
+        if (
+            not item
+            or item['whole']
+            or not item['mps']
+            or item['unit'] != 4
+            or set(item['widths'].values()) != {req['width']}
+            or any(req['width'] * 4 >= pending.plan.HARDWARE[h][0] for h in item['widths'])
+            or (item['prefer'] and now < req['start'] + item['wait'])
+            or any(pending.plan.read_fit(h, req['width'], 4, True, now) > 0 for h in req['nodes'])
+        ):
             continue
         # Only signed, unmodified batch jobs with no existing recovery credit.
         detail = run('scontrol', 'show', 'job', j)
-        if ('Extra=lab-recovery-' in detail or 'Requeue=1 Restarts=0' not in detail
-                or 'Nice=0 ' not in detail or tokens().get(j) != status[j]):
+        if (
+            'Extra=lab-recovery-' in detail
+            or 'Requeue=1 Restarts=0' not in detail
+            or 'Nice=0 ' not in detail
+            or tokens().get(j) != status[j]
+        ):
             continue
         borrowed = required_shards(row)
         physical = req['width'] - borrowed
@@ -236,11 +299,27 @@ def dispatch(now, pending, live, report, ram, queue, replay):
             continue
         if not 0 <= time.time() - now <= 10:
             break
-        tag = 'lv{}:{}:{}:{}:{}:{}:{}:{}'.format(borrowed, j, req['start'], n, row['slot'], req['width'],
-                                                lab_auto.signature(row['members']), now + 20)
-        result = pending.amend(req, ['Partition=' + pending.plan.PART[n],
-                                     'Gres=shard:' + str(physical),
-                                     'AdminComment=' + tag], key, item, retries=0)
+        tag = 'lv{}:{}:{}:{}:{}:{}:{}:{}'.format(
+            borrowed,
+            j,
+            req['start'],
+            n,
+            row['slot'],
+            req['width'],
+            lab_auto.signature(row['members']),
+            now + 20,
+        )
+        result = pending.amend(
+            req,
+            [
+                'Partition=' + pending.plan.PART[n],
+                'Gres=shard:' + str(physical),
+                'AdminComment=' + tag,
+            ],
+            key,
+            item,
+            retries=0,
+        )
         logging.warning('VRAM loan offer %s %s', tag, result)
         break
 
@@ -250,23 +329,60 @@ def control(uuid, command):
     if not re.fullmatch(r'GPU-[0-9a-fA-F-]{36}', uuid):
         raise ValueError('invalid device')
     return subprocess.check_output(
-        ['/usr/bin/setpriv', '--reuid=_labmps', '--regid=_labmps', '--clear-groups',
-         '/usr/bin/nvidia-cuda-mps-control'], timeout=1, text=True, input=command+'\n',
-        stderr=subprocess.PIPE, env={'CUDA_MPS_PIPE_DIRECTORY': '/tmp/mps-shared-'+uuid[4:16],
-                                    'PATH': '/usr/bin:/bin'}).split()
+        [
+            '/usr/bin/setpriv',
+            '--reuid=_labmps',
+            '--regid=_labmps',
+            '--clear-groups',
+            '/usr/bin/nvidia-cuda-mps-control',
+        ],
+        timeout=1,
+        text=True,
+        input=command + '\n',
+        stderr=subprocess.PIPE,
+        env={'CUDA_MPS_PIPE_DIRECTORY': '/tmp/mps-shared-' + uuid[4:16], 'PATH': '/usr/bin:/bin'},
+    ).split()
 
 
-def protect(node, uuid, free_bytes, client_job, snapshot=tokens, ctl=control, rpc=run, measure=None):
+def _borrower_rank(item, peaks):
+    _, _, j, loan = item
+    over = over_budget(j, loan, peaks)
+    peak_mib = (peaks.get(j) or [0, 0, 0])[2] if isinstance(peaks, dict) else 0
+    return (over, loan['borrowed'], peak_mib, loan['submit'], int(j))
+
+
+def protect(
+    node,
+    uuid,
+    free_bytes,
+    client_job,
+    snapshot=tokens,
+    ctl=control,
+    rpc=run,
+    measure=None,
+    *,
+    slot=None,
+    graceful_signal=None,
+):
     if free_bytes() > HARD_FREE:
         return
     candidates = {}
+    loans = {}
     for j, record in snapshot().items():
         st, restarts, tag = record
         loan = parse(j, tag)
-        if loan and st == 'R' and restarts == 0 and loan['node'] == node:
+        if (
+            loan
+            and st == 'R'
+            and restarts == 0
+            and loan['node'] == node
+            and (slot is None or loan['slot'] == slot)
+        ):
             candidates[j] = record
+            loans[j] = loan
     if not candidates:
         return
+    matched = []
     for server in ctl(uuid, 'get_server_list'):
         if not server.isdigit():
             continue
@@ -274,59 +390,114 @@ def protect(node, uuid, free_bytes, client_job, snapshot=tokens, ctl=control, rp
             if not pid.isdigit():
                 continue
             j = client_job(int(pid))
-            if j not in candidates:
-                continue
-            # No ranking by age, process name or account. Require a running
-            # first attempt in the actual per-device MPS client list twice.
-            if (snapshot().get(j) != candidates[j] or free_bytes() > HARD_FREE
-                    or pid not in ctl(uuid, 'get_client_list ' + server)
-                    or client_job(int(pid)) != j):
-                return
-            try:
-                retry = not over_budget(j, parse(j, candidates[j][2]), measure() if measure else {})
-            except (OSError, TypeError, ValueError, KeyError):
-                logging.exception("Missing peak evidence for loan JobId=%s", j)
-                retry = True
-            if snapshot().get(j) != candidates[j] or free_bytes() > HARD_FREE or client_job(int(pid)) != j:
-                return
-            logging.warning('VRAM pressure <=100 MiB: reclaim loan JobId=%s retry=%s', j, retry)
-            try:
-                ctl(uuid, 'terminate_client ' + server + ' ' + pid)
-            finally:
+            if j in candidates:
+                matched.append((server, pid, j, loans[j]))
+    if not matched:
+        return
+
+    peaks = None
+    if len(matched) > 1:
+        try:
+            peaks = measure() if measure else {}
+        except (OSError, TypeError, ValueError, KeyError):
+            peaks = {}
+        matched.sort(key=lambda item: _borrower_rank(item, peaks), reverse=True)
+
+    server, pid, j, loan = matched[0]
+    # Require a running first attempt in the actual per-device MPS client list twice.
+    if (
+        snapshot().get(j) != candidates[j]
+        or free_bytes() > HARD_FREE
+        or pid not in ctl(uuid, 'get_client_list ' + server)
+        or client_job(int(pid)) != j
+    ):
+        return
+    try:
+        if peaks is None:
+            peaks = measure() if measure else {}
+        retry = not over_budget(j, loan, peaks)
+    except (OSError, TypeError, ValueError, KeyError):
+        logging.exception('Missing peak evidence for loan JobId=%s', j)
+        retry = True
+    if snapshot().get(j) != candidates[j] or free_bytes() > HARD_FREE or client_job(int(pid)) != j:
+        return
+    logging.warning('VRAM pressure <=100 MiB: reclaim loan JobId=%s retry=%s', j, retry)
+    client_exited = False
+    if graceful_signal is not None:
+        try:
+            graceful_signal(int(pid), j)
+            for _ in range(4):
+                time.sleep(0.25)
+                if free_bytes() > HARD_FREE or pid not in ctl(uuid, 'get_client_list ' + server):
+                    client_exited = True
+                    break
+        except Exception:
+            client_exited = False
+    try:
+        if not client_exited:
+            ctl(uuid, 'terminate_client ' + server + ' ' + pid)
+    finally:
+        latest = snapshot().get(j)
+        if latest == candidates[j]:
+            if retry:
+                rpc('scontrol', 'requeuehold', 'incomplete', j)
+            else:
+                rpc('scancel', '--state=RUNNING', j)
+        # If the terminated client exited before requeue, wait only for
+        # that same attempt to finish. Never act on a different job.
+        if latest and latest[0] == 'CG':
+            for _ in range(8):
+                time.sleep(0.25)
                 latest = snapshot().get(j)
-                if latest == candidates[j]:
-                    if retry:
-                        rpc('scontrol', 'requeuehold', 'incomplete', j)
-                    else:
-                        rpc('scancel', '--state=RUNNING', j)
-                # If the terminated client exited before requeue, wait only for
-                # that same attempt to finish. Never act on a different job.
-                if latest and latest[0] == 'CG':
-                    for _ in range(8):
-                        time.sleep(.25)
-                        latest = snapshot().get(j)
-                        if not latest or latest[0] != 'CG':
-                            break
-                if retry and latest == ('F', 0, candidates[j][2]):
-                    rpc('scontrol', 'requeuehold', j)
-            return j
+                if not latest or latest[0] != 'CG':
+                    break
+        if retry and latest == ('F', 0, candidates[j][2]):
+            rpc('scontrol', 'requeuehold', j)
+    return j
+
+
+def _uuid_slots(node):
+    try:
+        state_p = Path('/run/lab-gpu-state') / (node + '.json')
+        data = json.loads(state_p.read_text())
+        if time.time() - float(data.get('timestamp', 0)) <= 120:
+            return {
+                g['uuid']: int(g.get('slurm_idx', g['index']))
+                for g in data.get('gpus', [])
+                if isinstance(g.get('uuid'), str)
+            }
+    except Exception:
+        pass
+    return {}
 
 
 def watch(node):
     import ctypes
     import sys
+
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from lab_gpu_activity import devices
     from lab_vram_probe import job, Memory, Process, recent, sample
 
     lib, handles = devices()
+
     def read_free(h):
         mem = Memory()
-        if lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(mem)) or not 0 < mem.total or mem.used > mem.total:
+        if (
+            lib.nvmlDeviceGetMemoryInfo(h, ctypes.byref(mem))
+            or not 0 < mem.total
+            or mem.used > mem.total
+        ):
             raise ValueError('missing NVML memory sample')
         return mem.free
+
+    def _send_sigterm(pid_num, jid):
+        if pid_num > 1 and job(pid_num) == jid:
+            os.kill(pid_num, signal.SIGTERM)
+
     cooldown = {}
     while True:
+        slots = _uuid_slots(node)
         for uuid, handle in handles.items():
             if time.monotonic() < cooldown.get(uuid, 0):
                 continue
@@ -334,13 +505,23 @@ def watch(node):
                 free = lambda: read_free(handle)
                 if free() <= HARD_FREE:
                     cooldown[uuid] = time.monotonic() + 2
+
                     def measure():
                         frames = recent()
                         current = sample(lib, handle, (Process * 1024)())
                         if current:
                             frames.append([int(time.time()), {uuid: current}])
                         return remember(frames)
-                    protect(node, uuid, free, job, measure=measure)
+
+                    protect(
+                        node,
+                        uuid,
+                        free,
+                        job,
+                        measure=measure,
+                        slot=slots.get(uuid),
+                        graceful_signal=_send_sigterm,
+                    )
             except (ValueError, OSError, subprocess.SubprocessError):
                 logging.exception('VRAM pressure check unavailable')
         time.sleep(0.5)
@@ -348,4 +529,5 @@ def watch(node):
 
 if __name__ == '__main__':
     import sys
+
     watch(sys.argv[1])

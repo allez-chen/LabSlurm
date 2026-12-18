@@ -16,6 +16,10 @@ BROKER_BIN = "/usr/libexec/lab-submit-broker"
 SLURM_BIN = "/opt/lab-slurm/25.11.9/bin"
 HOST_TO_NODE = @@HOST_ALIASES@@
 NODE_META = @@NODE_META@@
+NODE_GPUS = @@NODE_GPU_COUNT@@
+MAX_VRAM_GIB = 192
+MAX_GPUS = 16
+MAX_CPUS = 256
 COMPUTE_REQ_UNITS = {
     "light": 5.5,  # ~40-55W class: eval, small-batch sweep, CPU-bound rollout
     "normal": 11.5,  # ~75-115W class (default): standard single-GPU RL / medium training
@@ -36,12 +40,14 @@ def sync_live_shards_from_slurm_conf():
                 n = m_n.group(1)
                 m_g = re.search(r"Gres=[^\s]*gpu:[^:,\s]+:(\d+)", line)
                 m_s = re.search(r"shard(?::[^:,\s]+)?:(\d+)", line)
-                if m_g and m_s:
+                if m_g:
                     g_cnt = max(1, int(m_g.group(1)))
-                    s_cnt = int(m_s.group(1))
-                    spg = max(1, s_cnt // g_cnt)
-                    NODE_META[n]["shards_per_gpu"] = spg
-                    NODE_META[n]["shard_bill"] = round(NODE_META[n]["gpu_bill"] / spg, 4)
+                    NODE_META[n]["gpus"] = g_cnt
+                    if m_s:
+                        s_cnt = int(m_s.group(1))
+                        spg = max(1, s_cnt // g_cnt)
+                        NODE_META[n]["shards_per_gpu"] = spg
+                        NODE_META[n]["shard_bill"] = round(NODE_META[n]["gpu_bill"] / spg, 4)
             elif line.startswith("PartitionName="):
                 m_p = re.match(r"PartitionName=(\S+)", line)
                 m_nodes = re.search(r"\bNodes=(\S+)", line)
@@ -106,16 +112,18 @@ def load_states():
     return out
 
 
-def compute_allocation_for_node(meta, vram_gb, exclusive_gpu, req_compute, compute_tier="normal"):
+def compute_allocation_for_node(
+    meta, vram_gb, exclusive_gpu, req_compute, compute_tier="normal", gpus=1
+):
     per_shard_gb = meta["card_vram_gb"] / meta["shards_per_gpu"]
-    if exclusive_gpu:
+    if exclusive_gpu or gpus > 1:
         return (
-            "gpu:1",
+            f"gpu:{gpus}",
             False,
-            meta["gpu_bill"],
+            gpus * meta["gpu_bill"],
             float(vram_gb),
             meta["shards_per_gpu"],
-            "exclusive",
+            "multi-gpu" if gpus > 1 else "exclusive",
         )
     vram_shards = max(1, math.ceil(vram_gb / per_shard_gb))
     if compute_tier == "heavy":
@@ -200,13 +208,19 @@ def prepare_access(cmd, mps_env, out_dirs_abs):
 
 def main():
     p = argparse.ArgumentParser(
-        description="Queue-first Slurm GPU submitter with cross-user shared MPS"
+        description="Queue-first Slurm GPU submitter with cross-user shared MPS and single-node multi-GPU support"
     )
     p.add_argument(
         "--vram",
         type=int,
         default=12,
-        help="VRAM budget in GiB including user margin (default 12). 4 GiB slices, nominal 32/48/96 GiB cards.",
+        help="Per-GPU VRAM budget in GiB including user margin (default 12, max 192). 4 GiB slices on shared single-GPU runs.",
+    )
+    p.add_argument(
+        "--gpus",
+        type=int,
+        default=1,
+        help="Number of GPUs on one node (default 1; >=2 allocates whole GPUs with MPS off for DDP/FSDP).",
     )
     p.add_argument(
         "--compute",
@@ -236,8 +250,11 @@ def main():
     p.add_argument("-o", "--output", default="", help="Log file path")
     p.add_argument("-w", "--nodelist", default="", help="Optional: force specific node")
     p.add_argument(
-        "--exclusive-gpu", action="store_true", help="Reserve a whole GPU independently of the --vram budget; MPS off"
+        "--exclusive-gpu",
+        action="store_true",
+        help="Reserve whole GPU(s) independently of the --vram budget; MPS off",
     )
+    p.add_argument("--forward-ml-auth", action="store_true", help="Forward scoped HF/W&B environment tokens only to a non-MPS job")
     p.add_argument("--no-mps", action="store_true", help="Disable shared MPS wrapper even for type C")
     p.add_argument(
         "--input-file",
@@ -300,14 +317,22 @@ def main():
         print('[lab-submit] Estimate only; the hard limit stays at 7 days.')
         args.time = '7-00:00:00'
 
-    if args.vram > 96:
-        p.error("Maximum nominal VRAM budget is 96 GiB")
+    if not 1 <= args.gpus <= MAX_GPUS:
+        p.error(f"--gpus must be between 1 and {MAX_GPUS}")
+    if args.gpus > 1 and not args.exclusive_gpu:
+        args.exclusive_gpu = True
+        print(
+            f"[lab-submit] Multi-GPU ({args.gpus} GPUs): automatically enabling whole-card exclusive mode (MPS OFF).",
+            flush=True,
+        )
+    if args.vram > MAX_VRAM_GIB:
+        p.error(f"Maximum nominal VRAM budget is {MAX_VRAM_GIB} GiB")
     cpu_auto = args.cpus.lower() == "auto"
-    if not cpu_auto and not re.fullmatch('[1-9][0-9]?', args.cpus):
+    if not cpu_auto and not re.fullmatch('[1-9][0-9]{0,2}', args.cpus):
         p.error("--cpus expects auto or a positive integer")
-    args.cpus = 2 if cpu_auto else int(args.cpus)
-    if args.vram < 1 or args.cpus < 1:
-        p.error("VRAM and CPUs must be positive")
+    args.cpus = max(2, 2 * args.gpus) if cpu_auto else int(args.cpus)
+    if args.vram < 1 or not 1 <= args.cpus <= MAX_CPUS:
+        p.error(f"VRAM must be >= 1 GiB and CPUs must be in 1..{MAX_CPUS}")
     cmd = args.cmd
     if cmd and cmd[0] == "--":
         cmd = cmd[1:]
@@ -346,7 +371,8 @@ def main():
     auto_compute = args.compute == "auto"
     auto_ram = args.mem.lower() == "auto"
     if auto_ram:
-        args.mem = "12G" if args.strict_mem else f"{lab_auto.COLD_GIB}G"
+        cold_ram = max(lab_auto.COLD_GIB, 4 * args.gpus)
+        args.mem = f"{12 * args.gpus}G" if args.strict_mem else f"{cold_ram}G"
     req_mem_gb = parse_mem_gb(args.mem)
     states = load_states()
     try:
@@ -356,7 +382,8 @@ def main():
 
     cpu_key = lab_auto.fingerprint(primary_user, cmd, os.getcwd(), args.vram, 0, args.type, args.no_mps)
     if cpu_auto:
-        args.cpus, hist = lab_cpu.suggestion(index, cpu_key)
+        suggested, hist = lab_cpu.suggestion(index, cpu_key)
+        args.cpus = max(suggested, 2 * args.gpus)
         if args.nodelist:
             args.cpus = min(args.cpus, NODE_META[args.nodelist]["max_cpus"])
         print(
@@ -369,8 +396,10 @@ def main():
     for n, meta in NODE_META.items():
         if args.nodelist and n != args.nodelist:
             continue
+        node_gpus = meta.get("gpus", NODE_GPUS.get(n, 1))
         if (
-            args.vram > meta["card_vram_gb"]
+            args.gpus > node_gpus
+            or args.vram > meta["card_vram_gb"]
             or args.cpus > meta["max_cpus"]
             or req_mem_gb > meta["max_mem_gb"]
         ):
@@ -392,7 +421,7 @@ def main():
 
     if not eligible_nodes:
         print(
-            f"[lab-submit] No eligible node satisfies vram={args.vram}G, cpus={args.cpus}, mem={args.mem} "
+            f"[lab-submit] No eligible node satisfies gpus={args.gpus}, vram={args.vram}G, cpus={args.cpus}, mem={args.mem} "
             f"for user {primary_user} ({caller_user} uid={caller_uid}).",
             file=sys.stderr,
         )
@@ -414,7 +443,7 @@ def main():
     req_compute = 0 if auto_compute else COMPUTE_REQ_UNITS[args.compute]
     allocations = {
         n: compute_allocation_for_node(
-            NODE_META[n], args.vram, args.exclusive_gpu, req_compute, args.compute
+            NODE_META[n], args.vram, args.exclusive_gpu, req_compute, args.compute, args.gpus
         )
         for n in eligible_nodes
     }
@@ -422,7 +451,7 @@ def main():
     import lab_input_check
     import lab_output_check
 
-    want_mps = args.type == "C" and not args.no_mps and not args.exclusive_gpu
+    want_mps = args.gpus == 1 and args.type == "C" and not args.no_mps and not args.exclusive_gpu
     mps_nodes = [n for n in eligible_nodes if want_mps and allocations[n][1]]
     if args.dry_run and args.preflight_only:
         p.error("Choose --dry-run or --preflight-only")
@@ -469,7 +498,7 @@ def main():
     if not eligible_nodes:
         p.error("No accessible target. Check the reported paths and bindings. No job submitted.")
     key = lab_auto.fingerprint(
-        primary_user, cmd, os.getcwd(), args.vram, args.cpus, args.type, args.no_mps
+        primary_user, cmd, os.getcwd(), args.vram, args.cpus, args.type, args.no_mps or args.gpus > 1
     )
     # Reserve RAM against the union, including alternate GRES classes.
     target_nodes = eligible_nodes[:]
@@ -477,6 +506,7 @@ def main():
         index, key, [(n, want_mps and allocations[n][1]) for n in target_nodes], args.strict_mem
     )
     if auto_ram:
+        ram = max(ram, 4 * args.gpus)
         args.mem = f"{ram}G"
         req_mem_gb = ram
         target_nodes = [n for n in target_nodes if NODE_META[n]["max_mem_gb"] >= ram]
@@ -493,9 +523,11 @@ def main():
     full_nodes = [n for n in target_nodes if not allocations[n][1]]
     whole = len(full_nodes) == len(target_nodes)
     use_mps = want_mps and not whole
+    if args.forward_ml_auth and use_mps:
+        p.error("--forward-ml-auth requires a non-MPS job. Use --no-mps or stage inputs first.")
     lead = preferred or min(target_nodes, key=lambda n: (not allocations[n][1], widths[n]))
     count = widths[lead]
-    gres = 'gpu:1' if whole else f'shard:{count}'
+    gres = f'gpu:{args.gpus}' if whole else f'shard:{count}'
     plan = dict(
         unit=4,
         prefer=preferred,
@@ -503,6 +535,9 @@ def main():
         widths=widths,
         exclusive=bool(args.exclusive_gpu),
     )
+    if args.gpus > 1:
+        plan['gpus'] = args.gpus
+    whole_label = f'{args.gpus}x whole' if args.gpus > 1 else 'whole'
     print(
         '[lab-submit] Placement:',
         (
@@ -511,7 +546,7 @@ def main():
             else f'Prefer {preferred} {plan["wait"]}s' if preferred else 'Auto'
         ),
         '| candidates:',
-        ', '.join(n + '=' + ('whole' if n in full_nodes else f'{w} shards') for n, w in widths.items()),
+        ', '.join(n + '=' + (whole_label if n in full_nodes else f'{w} shards') for n, w in widths.items()),
     )
     mps_label = ("ON (shared only)" if full_nodes else "ON") if use_mps else "OFF"
     if full_nodes:
@@ -523,13 +558,19 @@ def main():
         for node in full_nodes:
             packet = states.get(node, {})
             stamp = packet.get("data_timestamp")
-            if not (packet.get("probe_ok") and packet.get("apps_query_ok")
-                    and isinstance(stamp, (int, float)) and 0 <= time.time() - stamp <= 45):
+            if not (
+                packet.get("probe_ok")
+                and packet.get("apps_query_ok")
+                and isinstance(stamp, (int, float))
+                and 0 <= time.time() - stamp <= 45
+            ):
                 continue
             free = [g["mem_free_mib"] for g in packet.get("gpus", []) if type(g.get("mem_free_mib")) is int]
             if free:
-                print(f"[lab-submit] {node}: best current free VRAM {max(free)/1024:.2f} GiB"
-                      f" across {len(free)} sampled GPU(s); not a capacity guarantee.")
+                print(
+                    f"[lab-submit] {node}: best current free VRAM {max(free)/1024:.2f} GiB"
+                    f" across {len(free)} sampled GPU(s); not a capacity guarantee."
+                )
     if auto_compute or auto_ram:
         mode = (
             "auto (VRAM shards, throughput-based placement)"
@@ -560,7 +601,9 @@ def main():
     dom = allocations[lead][5]
     est_bill = min(
         max(
-            NODE_META[n]["gpu_bill"] if n in full_nodes else widths[n] * NODE_META[n]["shard_bill"],
+            args.gpus * NODE_META[n]["gpu_bill"]
+            if n in full_nodes
+            else widths[n] * NODE_META[n]["shard_bill"],
             args.cpus * NODE_META[n]["cpu_bill"],
             req_mem_gb * NODE_META[n]["mem_bill"],
         )
@@ -583,8 +626,6 @@ def main():
     acct = billing_id.canonical(acct)
     mps_env = []
     if use_mps:
-        # One lab shard is 4 GiB on all candidate GPUs. Heavy mode may
-        # allocate more shards than the minimum implied by --vram.
         cap_gib = 4 * count
         mps_env.append(f"LAB_MPS_MEM_LIMIT={cap_gib}G")
         print(
@@ -626,7 +667,11 @@ def main():
         print("[lab-submit] 费率预估 · 每运行 1 小时的基础标准卡时（共享及分池优惠另计）")
         for node in target_nodes:
             x = NODE_META[node]
-            gpu = x["gpu_bill"] if node in full_nodes else x["shard_bill"] * widths[node]
+            gpu = (
+                args.gpus * x["gpu_bill"]
+                if node in full_nodes
+                else x["shard_bill"] * widths[node]
+            )
             cpu = args.cpus * x["cpu_bill"]
             ram = req_mem_gb * x["mem_bill"]
             print(
@@ -659,6 +704,7 @@ def main():
         "stepped_ram": stepped,
         "elastic_ram": bool(ram_tag),
         "vram_gib": args.vram,
+        **({"gpus": args.gpus} if args.gpus > 1 else {}),
         **({} if auto_compute else {"compute_tier": tier}),
     }
     t_desc = ",".join(
@@ -685,7 +731,9 @@ def main():
             else '[lab-submit] Node checks complete. MPS off. No job submitted.'
         )
         return
-    broker_req["environment"] = route.environment(os.environ)
+    broker_req["environment"] = route.submission_environment(
+        os.environ, forward_ml_auth=args.forward_ml_auth, shared=use_mps
+    )
     # Keep the SDK importable even when output routing or the SSD cache is disabled.
     env = broker_req["environment"]
     if args.no_local_output or env.get("LAB_FAST_LOGS") == "0":

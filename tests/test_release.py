@@ -228,7 +228,7 @@ class JobIdReuse(unittest.TestCase):
         now = int(time.time())
         import datetime
         def fmt(t):
-            return datetime.datetime.fromtimestamp(t).isoformat()
+            return datetime.datetime.fromtimestamp(t, je.TZ).replace(tzinfo=None).isoformat()
         raw = '\n'.join(f'1|test|1009|u_test|COMPLETED|0:0|{fmt(t)}|{fmt(t+5)}|{fmt(t+55)}|50|gpu|p|None||0|test'
                         for t in [now-100,now-5000])
         history = {}

@@ -12,7 +12,7 @@
 
 </div>
 
-LabSlurm 面向多机型、无统一 NIS/LDAP、由多台物理服务器通过局域网与共享存储拼装而成的科研 GPU 集群。它将**选卡调度、NVIDIA MPS 跨用户共享、异构账号映射、目录 ACL 预检、弹性 CPU/内存、Fair-Share 多维折算计费、主备高可用与集群 Web 面板**深度集成进 **Slurm 25.11.9**，让用户只需进入共享目录执行一次 `lab-submit`，即可完成跨机提交、排障定位与用量审计。
+LabSlurm 面向多机型、无统一 NIS/LDAP、由多台物理服务器通过局域网与共享存储拼装而成的科研 GPU 集群。它将**选卡调度、NVIDIA MPS 跨用户共享、单机多卡 DDP/FSDP 并行、受管交互式调试终端 `lab-shell`、异构账号映射、目录 ACL 预检、弹性 CPU/内存、Fair-Share 多维折算计费、主备高可用与集群 Web 面板**深度集成进 **Slurm 25.11.9**，让用户只需进入共享目录执行一次 `lab-submit` 或 `lab-shell`，即可完成跨机训练提交、在线调试排障与用量审计。
 
 <details>
 <summary>目录</summary>
@@ -97,22 +97,22 @@ LabSlurm 面向多机型、无统一 NIS/LDAP、由多台物理服务器通过�
 
 ## 核心特性
 
-- **逐卡智能选卡与跨用户 MPS 共享**
-  - 队列中一旦出现整卡申请，优先让兼容作业同卡共享。整卡作业满 30 分钟后优先留出一张卡；分片作业满 2 小时后按申请片数在同一卡上预留。失败重试与排队保护可以共存。空闲分片按物理卡计算，不把不同卡的零散显存相加。
-  - 通过 Slurm `select/cons_tres` 扩展插件（[`slurm/cons-tres.patch`](slurm/cons-tres.patch)）在调度派发时刻实时评估目标卡的 4 GiB 显存分片、CPU/GPU 5 分钟平均利用率、主机内存余量与同卡并跑预测。
-  - `--type C` 作业自动通过安全封装器进入 NVIDIA MPS，按申请分片硬隔离显存上限；非 Slurm 原生进程触发**存量保护占位**（`legacy-gpu-hold-*`），防止调度任务与临时裸跑进程撞卡。
-- **跨机统一提交与多池存储路由**
-  - 允许同一个人在不同节点拥有不同系统用户名与 UID（通过 `/etc/slurm/user_bindings.json` 映射）；提交前自动对候选节点做只读路径检查与共享池 ACL 授权（`lab-submit-broker` + `lab-storage-acl`）。
-  - 新输出默认按训练节点亲和性写入 `/shared` 联合池（[`lab-pool-balancer.py.in`](src/commands/lab-pool-balancer.py.in)），并持续监控系统盘、数据盘与共享池余量，在磁盘告急时自动停派新作业而不打断在跑训练。
-- **弹性 CPU / 内存与 Fair-Share 多维计费**
-  - `--cpus auto` 与 `--mem auto` 基于历史同类任务指纹自动学习 P95 与内存工作集；运行中支持低冲突借核/归还及 1 GiB 阶梯弹性扩容。
-  - 计费引擎采用 **MAX_TRES 主导资源计费**（`max(GPU, CPU, RAM)`），24 小时半衰期滚动衰减，并按时段叠加**同卡共享折扣**与**机型池闲时折扣**。
-- **全栈 Web 集群面板与个人通知**
-  - 内置无外部前端框架依赖的集群面板（[`src/dashboard`](src/dashboard)），支持集群总览、排队原因逐卡诊断、跨机文件引用追踪、个人账单、磁盘扫描及自助绑号/建号。
-  - 支持订阅作业完成、失败归因（含 OOM / 权限 / GPU Xid 排查）、低活跃空闲与失败重试保留窗口的邮件提醒。
-- **主备高可用与安全编号循环**
-  - 主控与备控每 15 秒双向同步 Slurm 状态、账号绑定与会话快照（[`src/ha`](src/ha)），支持受控排空交接与 failback 零丢任务回切。
-  - 针对 Slurm 25.11.9 `1–9999` 本地作业号循环复用场景，结合提交时间与起始时间戳严格消歧历史、计费、重试补偿与状态恢复。
+- **逐卡智能选卡、跨用户 MPS 共享与单机多卡并行**
+  - 支持单卡 `4 GiB` 分片共享与 `--gpus 1..16` 单机多卡整卡并行（DDP / FSDP），兼容单节点 `1..16` 卡、单卡 `8..192 GiB`（最高 `48` 分片）及最高 `256` 核异构服务器拓扑。
+  - 队列中一旦出现整卡申请，优先让兼容作业同卡共享；整卡作业满 30 分钟后优先留出一张卡，分片作业满 2 小时后按申请片数在同一卡上预留。通过 Slurm `select/cons_tres` 扩展插件（[`slurm/cons-tres.patch`](slurm/cons-tres.patch)）实时评估 4 GiB 显存分片、CPU/GPU 5 分钟平均利用率、主机内存余量与同卡并跑预测。
+  - 共享 MPS 不复制个人凭据或转发平台令牌。非 MPS 作业可显式使用 `--forward-ml-auth`。非 Slurm 任务使用整卡保护占位。
+  - 按调度账号去重统计已分配的物理卡，同卡分片只计一张。启动前单机已占 3 张时，该机暂停新增作业。全集群已占 4 张时，所有节点暂停新增作业，至少有 2 张可用空卡时只放宽全集群限制。未达到门槛时，一项多卡作业可以一次跨过门槛。按实际分配卡数计费，不中断在跑任务。
+- **受管交互式 GPU 调试终端（`lab-shell`）**
+  - 提供单次最长 `2 小时`（默认 `1 小时`）的交互式调试终端（[`src/commands/lab-shell.in`](src/commands/lab-shell.in)），通过 Fernet 双向认证加密局域网 PTY 桥接流并同步窗口大小，在退出、断连、`Ctrl-C` 或键盘无输入超时（默认 `1800s`）时自动释放 GPU，杜绝僵尸交互会话长期占卡。
+- **跨机统一提交、多池存储路由与孤儿缓存自愈**
+  - 允许同一个人在不同节点拥有不同系统用户名与 UID（通过 `/etc/slurm/user_bindings.json` 映射）；提交前自动校验候选节点路径可读性与共享池 ACL（支持超 4 万条目大目录顶层动态赋权及 `.safetensors` / `.onnx` / `.parquet` / `.arrow` 等现代模型数据后缀）。
+  - 主备控制器统一运行 HA 感知的 v2 存储池均衡器（[`lab-pool-balancer.py.in`](src/commands/lab-pool-balancer.py.in)）；计算节点守护进程（`lab-storage-guard`）支持磁盘告警自动停派，并在降权至属主 UID 后自动恢复/清理超 2 小时已结束作业的孤儿日志暂存与临时编译缓存。
+- **弹性 CPU / 内存、冷启动保护与 Fair-Share 多维计费**
+  - `--cpus auto`（兼容 `srun` 多步及多任务 cgroup 层级）与 `--mem auto` 基于历史指纹自动学习，运行中动态借核/归还及 1 GiB 阶梯扩容；紧急内存回收为冷启动自动内存任务提供 `16 GiB` 保护基线与 `SIGTERM` 优雅刷盘宽限窗口。
+  - 计费引擎采用 **MAX_TRES 主导资源计费**（`max(GPU, CPU, RAM)`，多卡按实际卡数折算），24 小时半衰期滚动衰减，并按时段叠加**同卡共享折扣**与**机型池闲时折扣**。
+- **全栈 Web 集群面板与主备高可用**
+  - 内置无外部前端框架依赖的集群面板（[`src/dashboard`](src/dashboard)），支持集群总览、逐卡排队原因诊断、个人账单、磁盘扫描、邮件提醒及 `/llms.txt` AI 代理提示词下发。
+  - 主备控制器每 15 秒双向同步状态快照（[`src/ha`](src/ha)）；在主控 `slurmdbd` 离线切换期间，支持自动优雅降级至共享账户 `lab` 并保留 `LAB_OWNER` 严格鉴权，排队令牌支持 30 天长周期与 `lab-update` 自动续期。
 - **单机轮询 + 局域网签名分发**
   - 支持仅由主控节点访问 GitHub Latest Release，并通过 **Ed25519 签名包**经共享存储安全同步到局域网内全部节点（[`tools/release_agent.py`](tools/release_agent.py)），支持故障自动回滚。
 
@@ -123,22 +123,22 @@ LabSlurm 面向多机型、无统一 NIS/LDAP、由多台物理服务器通过�
 ```mermaid
 flowchart LR
     subgraph User["用户入口"]
-        CLI["lab-submit · 预检 / 路由 / 提交"]
-        WEB["Web 集群面板 · 监控 / 账单 / 诊断"]
+        CLI["lab-submit / lab-shell · 预检 / 提交 / 交互调试"]
+        WEB["Web 集群面板 · 监控 / 账单 / 诊断 / llms.txt"]
     end
 
     subgraph Control["控制平面 (head + standby)"]
         CTLD["slurmctld + select/cons_tres"]
         DBD["slurmdbd · Fair-Share 记账"]
-        HA["HA 双向状态同步与健康探针"]
+        HA["HA 双向同步 · v2 存储池均衡器"]
         REL["LAN 发布中心 · GitHub Release 轮询与签名"]
     end
 
     subgraph Compute["计算节点 (worker / edge / extra)"]
         SLURMD["slurmd + cgroup / prolog"]
-        MPS["lab-shared-mps · 显存硬隔离封装"]
-        PROBE["GPU / CPU / RAM 实时遥测探针"]
-        GUARD["磁盘水位保护与自动排空"]
+        MPS["lab-shared-mps · 显存硬隔离与凭证隔离"]
+        PROBE["GPU / CPU / RAM 实时遥测与弹性守护"]
+        GUARD["磁盘水位保护与孤儿日志/缓存回收"]
     end
 
     subgraph Storage["存储平面"]
@@ -173,40 +173,48 @@ lab-submit --dry-run --vram 16 --type C -- /shared/users/<user>/envs/<env>/bin/p
 # 2. 权限预检（可选）：准备目标节点共享目录 ACL 与输出父目录，确认通过但不提交
 lab-submit --preflight-only --vram 16 --type C -- /shared/users/<user>/envs/<env>/bin/python train.py
 
-# 3. 正式提交：去掉 --dry-run / --preflight-only
+# 3. 正式提交单卡共享训练：去掉 --dry-run / --preflight-only
 lab-submit --vram 16 --type C -J my-train -- /shared/users/<user>/envs/<env>/bin/python train.py
+
+# 4. 单机多卡 DDP / FSDP 整卡并行训练（--vram 为每张 GPU 的预算，自动独占 N 张整卡并关闭 MPS）
+lab-submit --vram 48 --gpus 4 --type C -J ddp-train -- /shared/users/<user>/envs/<env>/bin/python -m torch.distributed.run --nproc_per_node=4 train.py
+
+# 5. 短时交互式 GPU 调试会话（硬顶 2 小时，断连 / Ctrl-C / 键盘空闲 30 分钟自动释放 GPU）
+lab-shell --vram 8 --time 01:00:00
 ```
 
 ### 主动上报训练进度
 
-在 `lab-submit` 提交的 Python 训练循环中导入 `from lab_slurm import progress`，每次更新后由主进程调用 `progress(step + 1, total_steps)`。接口每 45 秒最多异步发送一次。调度器只接收计数，不需要读取训练日志。[接入说明](docs/operations.md#主动上报训练进度)
+在 `lab-submit` 提交的 Python 训练循环中导入 `from lab_slurm import progress`，每次更新后由全局 rank 0 调用 `progress(step + 1, total_steps)`。接口每 45 秒最多异步发送一次。调度器只接收计数，不需要读取训练日志。[接入说明](docs/operations.md#主动上报训练进度)
 
 ### 高频训练日志
 
-一次迭代可能产生几百条 TensorBoard 标量。逐条写到 NFS 时，训练线程会在日志队列满后等磁盘。安装日志组件后，`lab-submit` 启动的 Python 作业可以先把新事件文件和 W&B 的运行日志写入本机 SSD，每 30 秒增量同步到原共享路径。模型、优化器和检查点仍按训练代码指定的路径保存。
+一次迭代可能产生几百条 TensorBoard 标量。逐条写到 NFS 时，训练线程会在日志队列满后等磁盘。启用高频日志组件后，`lab-submit` 启动的 Python 作业先把新建的 TensorBoard 事件文件和 W&B 运行日志写入本机 SSD，每 30 秒增量同步到原共享路径，并在收到 `SIGTERM` / `SIGHUP` 或正常退出时强制执行尾部落盘；异常中断遗留的孤儿暂存目录还会由节点守护进程自动降权恢复。模型、优化器和检查点仍按训练代码指定的路径直接保存。
 
-无需改训练脚本。要让某次作业直接写回原路径，可使用 `LAB_FAST_LOGS=0 lab-submit ...`。共享端显示可能延迟，强制中断后需检查是否有尚未同步的记录。详见[安装与恢复](docs/operations.md#高频日志暂存)。
+无需改训练脚本。要让某次作业直接写回原路径，可使用 `LAB_FAST_LOGS=0 lab-submit ...`。详见[安装与恢复](docs/operations.md#高频日志暂存)。
 
-### `lab-submit` 常用参数速查
+### `lab-submit` 与 `lab-shell` 常用参数速查
 
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
-| `--vram GiB` | `12` | 申请显存预算（含余量整数，按 4 GiB 分片向上取整，上限 `96` GiB） |
+| `--vram GiB` | `12`（`lab-shell` 为 `8`） | 每张 GPU 的申请显存预算（含余量整数，按 4 GiB 分片向上取整，上限 `192` GiB） |
+| `--gpus N` | `1` | 单节点申请物理 GPU 张数（`1..16`；`N >= 2` 时自动启用整卡独占并关闭 MPS） |
 | `--compute` | `auto` | 算力档位：`auto` / `light` / `normal` / `heavy`；`heavy` 按显存与算力需求取大值 |
-| `--cpus` | `auto` | 逻辑 CPU 数：`auto`（冷启动 2 核，运行时动态借核/归还）或固定整数 |
+| `--cpus` | `auto`（`lab-shell` 为 `4`） | 逻辑 CPU 数：`auto`（冷启动 2 核，运行时动态借核/归还）或固定整数（最高 `256`） |
 | `--mem` | `auto` | 主机内存预留：`auto`（冷启动 `4G`，`--strict-mem` 下为 `12G`）或显式值（支持最多 +20% 弹性扩容） |
 | `--strict-mem` | 关闭 | 严格内存硬上限，禁止弹性超出申请量 |
-| `--type` | `C` | `C`（纯 CUDA / 无渲染计算，启用 MPS）；`CG`（GUI / 相机 / RTX 渲染，关闭 MPS） |
-| `--exclusive-gpu` | 关闭 | 独占一张物理卡并关闭 MPS，`--vram` 保留任务实际预算 |
-| `--no-mps` | 关闭 | 即使为 `--type C` 也关闭共享 MPS 封装 |
+| `--type` | `C` | `C`（纯 CUDA / 无渲染计算，单卡默认启用 MPS）；`CG`（GUI / 相机 / RTX 渲染，关闭 MPS） |
+| `--exclusive-gpu` | 关闭 | 独占物理卡并关闭 MPS，`--vram` 保留单卡任务实际预算 |
+| `--no-mps` | 关闭 | 即使为单卡 `--type C` 也关闭共享 MPS 封装 |
 | `--prefer NODE` | 无 | 优先等待指定节点；配合 `--prefer-wait`（默认 `5m`）超时后自动放宽至合格节点 |
 | `--strict` / `-w NODE` | 无 | 强制限定在单个节点运行 |
 | `--input-file PATH` | 无 | 可重复指定；在候选节点校验脚本间接依赖的数据或权重可读性（不授予 ACL） |
 | `--extra-dirs PATHS` | 无 | 冒号分隔的额外只读遍历目录，自动为 MPS 服务账号授予读取/遍历 ACL |
 | `--out-dir DIR` | 无 | 可重复指定；声明 `/shared/users/...` 输出父目录以启用本地存储池优先路由 |
 | `-o`, `--output PATH` | 自动生成 | 日志路径；默认 `slurm-%j-<ns>.out`，避免循环作业号覆盖旧日志 |
-| `-J`, `--name NAME` | `lab-job` | Slurm 作业名 |
-| `--time LIMIT` | `7-00:00:00` | 最长运行时长；传 `auto` 时仅作估算提示，硬上限仍保持 7 天 |
+| `-J`, `--name NAME` | `lab-job` / `lab-shell` | Slurm 作业名 |
+| `--time LIMIT` | `7-00:00:00`（`lab-shell` 为 `01:00:00`） | 最长运行时长；`lab-submit` 传 `auto` 保持 7 天硬上限，`lab-shell` 硬顶 `02:00:00` |
+| `--idle-timeout SEC` | `1800`（仅 `lab-shell`） | 连续无键盘输入达到指定秒数（`60..7200`）后自动取消交互会话并归还 GPU |
 | `--dry-run` | 关闭 | 仅做只读候选评估与费率估算，不修改 ACL、不提交 |
 | `--preflight-only` | 关闭 | 校验路径并准备 MPS 共享 ACL，确认通过但不提交 |
 | `--no-local-output` | 关闭 | 关闭自动日志与本地存储池输出路由 |
@@ -254,12 +262,12 @@ python3 -B tools/lab.py check --site "$site"
 
 ## 集群版本更新
 
-日常开发可直接推送代码到 GitHub。准备让已部署集群跟进版本时，在 `main` 分支选择通过验证的提交并手动发布正式 GitHub Release（例如 `v0.4.1`）；草稿、预发布版或仅推送标签不会触发集群更新。
+日常开发可直接推送代码到 GitHub。准备让已部署集群跟进版本时，在 `main` 分支选择通过验证的提交并手动发布正式 GitHub Release（例如 `v0.7.0`）；草稿、预发布版或仅推送标签不会触发集群更新。
 
 启用[局域网签名分发与版本更新](docs/operations.md#局域网签名分发与版本更新)后：
 - 仅分发机（`head`）需要访问 GitHub，每 15 分钟轮询 Latest Release，核对仓库、发布者数字 ID、版本号与 `main` 分支祖先关系；
 - 分发机先在本地自检并应用更新，再使用私钥做 **Ed25519** 签名，通过 `/shared/tools/lab-release/current.json` 分发公开源码快照；
-- 各节点校验签名与本地策略基线，自动更新脚本、文档与 Web 面板，遇到版本倒退、文件漂移或健康检查失败时自动原子回滚；涉及系统服务、原生源码、硬件拓扑或关键权限组件的变更则由维护人员按基准人工审核升级。
+- 各节点校验签名与本地策略基线，自动更新脚本、文档、提示词与 Web 面板，遇到版本倒退、文件漂移或健康检查失败时自动原子回滚；涉及系统服务、原生源码、硬件拓扑或关键权限组件的变更则由维护人员按基准人工审核升级。
 
 ---
 
@@ -268,23 +276,23 @@ python3 -B tools/lab.py check --site "$site"
 ```text
 LabSlurm/
 ├── config/          # 硬件档案 (hardware.json)、部署清单 (layout.json)、站点与外部文件边界示例
-├── docs/            # 运维部署 (operations.md)、测试审查 (review.md)、内嵌指南模板及文档截图
+├── docs/            # 运维部署 (operations.md)、测试审查 (review.md)、用户手册与 AI 提示词模板
 ├── slurm/           # Slurm 25.11.9 select/cons_tres 补丁与选卡头文件
 ├── src/
-│   ├── commands/    # lab-submit、lab-cancel、MPS 封装与存储池均衡器
-│   ├── dashboard/   # Web 面板服务、实时队列诊断、个人统计与通知 UI
-│   ├── dispatch/    # 提交代理 (broker)、路径/输出预检、跨机路由与 ACL 授权
-│   ├── guards/      # 作业审计、共享安全门禁与磁盘水位守护
+│   ├── commands/    # lab-submit、lab-shell、lab-update、lab-cancel、MPS 封装与 v2 存储池均衡器
+│   ├── dashboard/   # Web 面板服务、实时队列诊断、个人统计、通知 UI 与 /llms.txt 导出
+│   ├── dispatch/    # 提交代理 (broker)、路径/输出预检、跨机路由、凭证白名单与 ACL 授权
+│   ├── guards/      # 作业审计、共享安全门禁、磁盘水位守护与孤儿日志/缓存回收
 │   ├── ha/          # 主备状态同步、控制器健康探针与重排空交接
 │   ├── mail/        # 个人邮件路由、订阅设置与独立发件镜像
-│   ├── native/      # broker / suid 包装器、CUDA hook、快速磁盘扫描器与控制器探针
-│   ├── policy/      # CPU/RAM 弹性学习、Fair-Share MAX_TRES 计费与事件归因
-│   ├── telemetry/   # GPU/CPU/DRAM 采样探针与磁盘扫描状态
+│   ├── native/      # broker / suid 包装器、精确 cgroup CUDA hook、快速磁盘扫描器与控制器探针
+│   ├── policy/      # CPU/RAM 弹性学习、槽位归因显存借用、Fair-Share MAX_TRES 计费与事件归因
+│   ├── telemetry/   # GPU/CPU/DRAM 采样探针、多步 cgroup CPU 代理与冷启动保护弹性守护
 │   └── wrappers/    # sbatch / salloc / squeue / scancel / scontrol / nvidia-smi 包装器
 ├── systemd/         # 控制器与计算节点服务单元及 drop-in 配置
-├── tests/           # 离线单元测试、打包边界测试与 Web 会话浏览器测试
+├── tests/           # 300 项离线单元测试、打包边界测试与 Web 会话浏览器测试
 ├── tools/           # 配置渲染 (lab.py)、一致性校验 (verify.py)、源码打包 (package.py) 与 LAN 更新器
-└── variants/        # 各节点角色差异化覆盖实现 (standby / worker / edge / worker-edge)
+└── variants/        # 最小化角色差异覆盖（如计算节点轻量转发 broker 与特定 systemd drop-in）
 ```
 
 | 关注方向 | 推荐入口 |

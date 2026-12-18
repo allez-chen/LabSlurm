@@ -30,6 +30,7 @@ SLURM = '25.11.9'
 ARCHIVE = 'slurm-' + SLURM + '.tar.bz2'
 SHA256 = 'd238138c6c029045f3764b75f142171266992d07f47970e089fae386b1031cdb'
 MARK = re.compile(r'@@([A-Z_0-9]+)@@')
+_LOCAL_VARS = frozenset(('LOCAL_NODE', 'LOCAL_USER_ROOT'))
 
 
 def digest(file):
@@ -50,7 +51,7 @@ def settings(site):
     return site_config(site)[1]
 
 
-def source(relative, vals):
+def _read_template(relative):
     p = ROOT / relative
     require(
         not Path(relative).is_absolute()
@@ -61,14 +62,25 @@ def source(relative, vals):
         'Invalid source ' + str(relative),
     )
     text = p.read_text()
-    if p.name.endswith('.in'):
-        missing = set(MARK.findall(text)) - vals.keys()
+    marks = frozenset(MARK.findall(text)) if p.name.endswith('.in') else frozenset()
+    return p, text, marks
+
+
+def _substitute(relative, is_template, text, marks, vals):
+    if is_template:
+        missing = marks - vals.keys()
         require(
-            not missing, 'Unknown template variables in ' + relative + ': ' + ', '.join(sorted(missing))
+            not missing,
+            'Unknown template variables in ' + relative + ': ' + ', '.join(sorted(missing)),
         )
         text = MARK.sub(lambda m: vals[m[1]], text)
     require(not MARK.search(text), 'Unresolved template in ' + relative)
     return text
+
+
+def source(relative, vals):
+    p, text, marks = _read_template(relative)
+    return _substitute(relative, p.name.endswith('.in'), text, marks, vals)
 
 
 def check_file(path, text):
@@ -90,15 +102,7 @@ ROLE_SOURCES = {
     '/etc/slurm/cgroup.conf': ('config/files/slurm/cgroup.conf', 'variants/worker/config/files/slurm/cgroup.conf'),
     '/etc/systemd/system/lab-gpu-activity.service': ('systemd/lab-gpu-activity.service', 'variants/worker/systemd/lab-gpu-activity.service'),
     '/etc/systemd/system/lab-slurm-web.service': ('systemd/lab-slurm-web.service.in', 'variants/standby/systemd/lab-slurm-web.service.in'),
-    '/opt/lab-slurm/bin/lab-gpu-probe.py': ('src/telemetry/lab-gpu-probe.py.in', 'variants/edge/src/telemetry/lab-gpu-probe.py.in'),
-    '/opt/lab-slurm/bin/lab-pool-balancer.py': ('src/commands/lab-pool-balancer.py.in', 'variants/standby/src/commands/lab-pool-balancer.py.in'),
-    '/opt/lab-slurm/bin/lab_gpu_activity.py': ('src/telemetry/lab_gpu_activity.py', 'variants/worker/src/telemetry/lab_gpu_activity.py'),
-    '/opt/lab-slurm/bin/lab_job_events.py': ('src/policy/lab_job_events.py.in', 'variants/worker-edge/src/policy/lab_job_events.py.in'),
-    '/opt/lab-slurm/bin/lab_profile.py': ('src/policy/lab_profile.py.in', 'variants/worker-edge/src/policy/lab_profile.py.in'),
-    '/opt/lab-slurm/bin/lab_ram.py': ('src/policy/lab_ram.py.in', 'variants/worker-edge/src/policy/lab_ram.py.in'),
-    '/opt/lab-slurm/bin/lab_storage_view.py': ('src/policy/lab_storage_view.py.in', 'variants/worker-edge/src/policy/lab_storage_view.py.in'),
     '/usr/libexec/lab-broker-submit.py': ('src/dispatch/lab-broker-submit.py.in', 'variants/worker-edge/src/dispatch/lab-broker-submit.py.in'),
-    '/usr/local/lib/lab-storage-guard/guard.py': ('src/guards/lab-storage-guard/guard.py.in', 'variants/edge/src/guards/lab-storage-guard/guard.py.in'),
 }
 
 
@@ -171,11 +175,14 @@ def render(directory, site=None, release=None):
     values["RELEASE_VERSION"] = display_version(release) if release else "dev"
     require(not directory.exists(), 'Use a new output directory')
     directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    raw_cache = {}
+    rendered_cache = {}
     with tempfile.TemporaryDirectory(dir=directory.parent, prefix='.render-') as tmp:
         dest = Path(tmp)
         entries = {n.slot: {} for n in ns}
         for spec in layout():
             path = PurePosixPath(spec['path'])
+            rel_target = path.relative_to('/')
             for n in ns:
                 if n.role not in spec['nodes']:
                     continue
@@ -186,15 +193,30 @@ def render(directory, site=None, release=None):
                 )
                 row = {k: v for k, v in spec.items() if k != 'nodes'}
                 if 'source' in row:
-                    text = source(
-                        row['source'], dict(values, LOCAL_NODE=n.name, LOCAL_USER_ROOT=n.user_root)
-                    )
-                    d = dest / role / path.relative_to('/')
-                    check_file(d, text)
+                    src_rel = row['source']
+                    if src_rel not in raw_cache:
+                        raw_cache[src_rel] = _read_template(src_rel)
+                    src_path, raw_text, marks = raw_cache[src_rel]
+                    local_key = (n.name, n.user_root) if (marks & _LOCAL_VARS) else None
+                    cache_key = (src_rel, path.suffix, local_key)
+                    d = dest / role / rel_target
+                    if cache_key in rendered_cache:
+                        data_bytes, sha = rendered_cache[cache_key]
+                    else:
+                        node_vals = (
+                            dict(values, LOCAL_NODE=n.name, LOCAL_USER_ROOT=n.user_root)
+                            if local_key is not None
+                            else values
+                        )
+                        text = _substitute(src_rel, src_path.name.endswith('.in'), raw_text, marks, node_vals)
+                        check_file(d, text)
+                        data_bytes = text.encode('utf-8')
+                        sha = hashlib.sha256(data_bytes).hexdigest()
+                        rendered_cache[cache_key] = (data_bytes, sha)
                     d.parent.mkdir(parents=True, exist_ok=True)
-                    d.write_text(text)
+                    d.write_bytes(data_bytes)
                     d.chmod(0o700 if int(row['mode'], 8) & 0o111 else 0o600)
-                    row['sha256'] = digest(d)
+                    row['sha256'] = sha
                 elif 'build' in row:
                     require(row['build'] in NATIVE, 'Unknown native target')
                 else:
@@ -296,7 +318,21 @@ def build(out, site, upstream, jobs=2, release=None):
     run(obj, 'make', '-C', 'src/api', 'full_version.map')
     run(obj, 'make', '-j' + str(jobs), '-C', 'src/api', 'libslurmfull.la')
     run(obj, 'make', '-j' + str(jobs), '-C', 'src/slurmd/slurmd', 'slurmd')
-    shutil.copy2(obj / 'src/slurmd/slurmd/slurmd', bin / 'slurmd')
+    # libtool's top-level slurmd can be a non-relocatable shell launcher.
+    daemon = obj / 'src/slurmd/slurmd'
+    source = daemon / '.libs/slurmd'
+    if not source.is_file():
+        source = daemon / 'slurmd'
+    require(source.read_bytes()[:4] == b'\x7fELF', 'Missing native slurmd binary')
+    shutil.copyfile(source, bin / 'slurmd')
+    (bin / 'slurmd').chmod(0o755)
+    dynamic = subprocess.check_output(['readelf', '-d', bin / 'slurmd'], text=True, env=env)
+    require(str(obj) not in dynamic and '/opt/lab-slurm/' + SLURM + '/lib/slurm' in dynamic,
+            'slurmd must resolve the installed Slurm libraries without the build directory')
+    version = subprocess.check_output(
+        [bin / 'slurmd', '-V'], text=True, timeout=10,
+        env=dict(env, LD_LIBRARY_PATH=str(obj / 'src/api/.libs')))
+    require(version.strip() == 'slurm ' + SLURM, 'Unexpected staged slurmd version')
     native = out / 'build-input/src/native'
     common = [
         '-Wall',
@@ -352,12 +388,14 @@ def build(out, site, upstream, jobs=2, release=None):
         '-o',
         bin / 'lab-ctl-probe',
     )
-    for name in NATIVE:
+    # The daemon is a reviewed manual install, never a role auto-update target.
+    artifacts = (*NATIVE, 'slurmd')
+    for name in artifacts:
         require((bin / name).is_file() and not (bin / name).stat().st_mode & 0o6000, 'Invalid artifact')
     (out / 'SHA256SUMS').write_text(
-        ''.join(f'{digest(bin/name)}  artifacts/{name}\n' for name in NATIVE)
+        ''.join(f'{digest(bin/name)}  artifacts/{name}\n' for name in artifacts)
     )
-    print('Verified build outputs:', len(NATIVE))
+    print('Verified build outputs:', len(artifacts))
 
 
 def main():

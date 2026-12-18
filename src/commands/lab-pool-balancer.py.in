@@ -13,8 +13,12 @@ Policies:
   4. Full-Pool Overflow Eviction: if ANY pool drops below 100 GB available, migrate oldest cold pool dirs (>= 5 GiB, idle >= 2d) to the roomiest healthy
      pool (>= 1.5 TiB free) and atomically update the /shared/users/... symlink.
 """
-import argparse, json, os, re, subprocess, time
+import argparse, base64, fcntl, hashlib, json, os, re, socket, stat, subprocess, sys, time
 from pathlib import Path
+
+sys.path.insert(0, '/opt/lab-slurm/bin')
+sys.path.insert(0, '/usr/libexec')
+import lab_pool_worker as worker
 
 SLURM_BIN = "/opt/lab-slurm/25.11.9/bin"
 USERCTL_BIN = "/usr/libexec/lab-node-userctl"
@@ -25,6 +29,9 @@ LOG_PATH = Path("/var/log/lab-pool-balancer.log")
 
 GIB = 1024**3
 TIB = 1024**4
+
+HOST_ALIASES = @@HOST_ALIASES@@
+LOCAL_NODE = HOST_ALIASES.get(socket.gethostname().split(".")[0], "")
 
 POOLS = {
     "p_5090": {
@@ -53,6 +60,7 @@ NODE_IPS = @@NODE_IPS@@
 PROTECTED_TOP_NAMES = {"envs", ".cache", ".local", ".conda", "logs", "tools"}
 DEST_HEALTHY_MIN = int(1.5 * TIB)
 RSYNC_BWLIMIT_KB = 10000  # rsync KiB/s, approximately 9.77 MiB/s
+PRIMARY = 'p_5090'
 
 
 def log_msg(msg):
@@ -65,9 +73,35 @@ def log_msg(msg):
         pass
 
 
+def is_local_controller_in_control():
+    if any(
+        Path(f).exists()
+        for f in (
+            '/run/lab-controller-handoff/freeze',
+            '/etc/slurm/lab-controller-away.json',
+            '/etc/slurm/lab-controller-receiving.json',
+        )
+    ):
+        return False
+    if subprocess.run(["systemctl", "is-active", "--quiet", "slurmctld"], check=False).returncode != 0:
+        return False
+    import lab_controller_health as health
+    import lab_drain as drain
+
+    host = socket.gethostname().split('.')[0]
+    if host == '@@HEAD@@':
+        return health.serving(True)
+    if host not in ('@@STANDBY_HOST@@', '@@STANDBY@@'):
+        return False
+    try:
+        return health.serving(False, drain._promoted())
+    except (OSError, KeyError, ValueError):
+        return False
+
+
 def call_node_userctl(node, req_dict, timeout=15):
     payload = json.dumps(req_dict, ensure_ascii=False)
-    if node == "@@HEAD@@":
+    if node == LOCAL_NODE:
         res = subprocess.run(
             [USERCTL_BIN], input=payload, text=True, capture_output=True, timeout=timeout, check=False
         )
@@ -151,8 +185,6 @@ def get_active_slurm_paths():
 
 def is_dir_busy_cluster(paths_to_check):
     """Return True if ANY Slurm job or live process across all nodes references any path."""
-    # A job started before the access views may still have its old path.
-    # Include the kernel paths for both open file descriptors and cwd.
     norm_paths = set()
     for path in paths_to_check:
         if not path:
@@ -199,17 +231,9 @@ def is_dir_busy_cluster(paths_to_check):
     return False
 
 
-import base64, fcntl, hashlib, sys, stat
-
-sys.path.insert(0, '/usr/libexec')
-import lab_pool_worker as worker
-
-PRIMARY = 'p_5090'
-
-
 def rpc(req):
     pool = req['pool']
-    if pool == PRIMARY:
+    if POOLS[pool]['node'] == LOCAL_NODE:
         return worker.handle(req)
     resp = call_node_userctl(
         POOLS[pool]['node'], dict(req, action='pool_transfer_v2'), timeout=3600 * 12
@@ -282,16 +306,17 @@ def verify(req, source):
 
 
 def run_copy(src, dst, signature):
+    local_pool = NODE_TO_POOL.get(LOCAL_NODE, PRIMARY)
     stage = stage_for(src, dst)
-    if src['pool'] == PRIMARY:
+    if src['pool'] == local_pool:
         transfer(src, stage, True)
-    elif dst == PRIMARY:
+    elif dst == local_pool:
         transfer(stage, src, False)
     else:
-        # Both endpoints are remote: relay via isolated controller HDD staging.
-        if get_pool_stats()[PRIMARY]['avail'] < signature['bytes'] + POOLS[PRIMARY]['reserve']:
+        # Both endpoints are remote: relay via isolated local controller HDD staging.
+        if get_pool_stats()[local_pool]['avail'] < signature['bytes'] + POOLS[local_pool]['reserve']:
             raise RuntimeError('insufficient protected relay space')
-        relay = stage_for(src, PRIMARY)
+        relay = stage_for(src, local_pool)
         transfer(relay, src, False)
         verify(relay, signature)
         transfer(relay, stage, True)
@@ -403,8 +428,6 @@ def guarded_move(cand, dst):
     old = dict(src, token=stage['token'], stage=True)
     if src['pool'] != PRIMARY:
         rpc(dict(old, op='quarantine'))
-    # The old directory is now private. If a process raced us or data differs,
-    # retain it for review rather than removing an unverified tree.
     if rpc(dict(old, op='digest')) != sig:
         raise RuntimeError('retained old source: changed')
     logical_matches(dict(stage, stage=False))
@@ -428,8 +451,10 @@ def migrate_dir(cand, dst_pool, dry_run=False):
 
 def discover_candidates():
     # Discover links on the local primary tree. Never stat a foreign NFS target.
-    # Include routed run directories nested beneath a project.
     base = worker.BASE / PRIMARY / 'raw'
+    if not base.is_dir():
+        log_msg('[SKIP] primary raw ext4 tree is not local on this host; skipping symlink migration')
+        return []
     results = []
     seen = set()
     stats = get_pool_stats()
@@ -480,7 +505,6 @@ def discover_candidates():
             log_msg('[SKIP-SCAN] ' + str((user, rel, pool)) + ' ' + str(ex)[:150])
 
     def walk(user, fd, rel):
-        # lstat only: even fwalk's classification can follow a remote symlink.
         if len(rel.parts) > 46:
             return
         for name in sorted(os.listdir(fd)):
@@ -527,8 +551,6 @@ def discover_candidates():
     return results
 
 
-# A light poll never walks trees or mounts NFS. The regular timer retries
-# unresolved low space. Only a fresh local data-disk report may trigger early.
 def pressure_pools(now, state=Path('/run/lab-gpu-state')):
     try:
         last = json.loads(STATUS_PATH.read_bytes())
@@ -588,7 +610,7 @@ def run_balance(dry_run=False, max_moves=3, pressure_only=False):
         opts.sort(reverse=True)
         return opts[0][1]
 
-    # Phase 1: Overflow Eviction ("腾笼换鸟") for any pool below its safety floor
+    # Phase 1: Overflow Eviction for any pool below its safety floor
     for pid, meta in POOLS.items():
         st = pstats.get(pid) or {}
         if not st.get("ok") or st["avail"] >= meta["floor"]:
@@ -655,6 +677,7 @@ def run_balance(dry_run=False, max_moves=3, pressure_only=False):
 
     summary = {
         "timestamp": now,
+        "controller": LOCAL_NODE,
         "dry_run": dry_run,
         "pools": pstats,
         "candidates_scanned": len(cands),
@@ -686,6 +709,7 @@ def main():
         print(
             json.dumps(
                 {
+                    "controller": LOCAL_NODE,
                     "pools": get_pool_stats(),
                     "last_status": (
                         json.loads(STATUS_PATH.read_text()) if STATUS_PATH.exists() else None
@@ -695,6 +719,9 @@ def main():
                 indent=2,
             )
         )
+        return
+
+    if not args.dry_run and not is_local_controller_in_control():
         return
 
     lock = open('/run/lab-pool-balance-v2.lock', 'a')

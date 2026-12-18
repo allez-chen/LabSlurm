@@ -5,15 +5,22 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import stat
 import subprocess
 import tempfile
 
+_RE_VARIANT_PREFIX = re.compile(r'^variants/[^/]+/')
+
 
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+
+def _canonical_source(name):
+    return _RE_VARIANT_PREFIX.sub('', name)
 
 
 def export(site, repo, installed, tag, out):
@@ -65,7 +72,14 @@ def inspect(policy, evidence, api):
             api['version'](evidence['tag']) >= api['version'](policy['tag']), 'wrong installed tag')
     require(policy['tag'] != evidence['tag'] or policy['commit'] == evidence['commit'], 'retagged release')
     require(set(policy['targets']) <= set(evidence['targets']), 'removed targets need manual review')
-    require(set(policy['manual']) <= set(evidence['manual']), 'removed pins need manual review')
+    require(
+        all(
+            k in evidence['manual']
+            or (k.startswith('variants/') and _canonical_source(k) in evidence['manual'])
+            for k in policy['manual']
+        ),
+        'removed pins need manual review',
+    )
     api['check_installed'](policy, metadata_only=True)
     updated = copy.deepcopy(policy)
     updated['manual'] = evidence['manual']
@@ -84,8 +98,17 @@ def inspect(policy, evidence, api):
         directory = p.parent.stat()
         spec['parent'] = [directory.st_dev, directory.st_ino]
         old = policy['targets'].get(name)
-        require(not old or all(old[k] == spec[k] for k in ('mode','source','parent')),
-                'changed target identity ' + name)
+        same_source = bool(
+            old
+            and (
+                old['source'] == spec['source']
+                or (old['source'].startswith('variants/') and _canonical_source(old['source']) == spec['source'])
+            )
+        )
+        require(
+            not old or (same_source and old['mode'] == spec['mode'] and old['parent'] == spec['parent']),
+            'changed target identity ' + name,
+        )
         before = p.read_bytes()
         if digest(before) != spec['sha256']:
             require(old and digest(before) == prior, 'not the reviewed build ' + name)

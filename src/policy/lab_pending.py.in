@@ -33,11 +33,16 @@ ENDPOINTS = {
 MAX_EDITS = 6
 SHARD_WAIT = 2 * 3600
 
+_RE_JOB_ID = re.compile(r'[1-9][0-9]{0,8}')
+_RE_GRES = re.compile(r'(?:gres/)?(gpu|shard):([1-9][0-9]?)')
+_RE_VRAM_TAG = re.compile(r';LAB_VRAM=([1-9][0-9]{0,2});')
+_RE_STATIC_EXEC = re.compile(rb'exec /usr/libexec/lab-dispatch-suid (gAAAA[A-Za-z0-9_=-]+) ([a-f0-9]{64})')
+_WHOLE_REASONS = frozenset(RESOURCE_REASONS | {'BeginTime'})
+_DISABLED_FLAGS = frozenset(('DOWN', 'DRAIN', 'FAIL', 'NO_RESPOND', 'REBOOT_ISSUED', 'REBOOT_REQUESTED'))
 
 
 def queue_order(row):
     return -row['priority'], row['start'], int(row['id'])
-
 
 
 def epoch(value):
@@ -68,28 +73,39 @@ def pending(text):
         j, uid, state, account, submitted, parts, gres, priority, limit, expected, reason, tag = row
         if (
             uid != '@@DISPATCH_UID@@'
-            or not re.fullmatch('[1-9][0-9]{0,8}', j)
+            or not _RE_JOB_ID.fullmatch(j)
             or state != 'PD'
             or not priority.isdigit()
         ):
             continue
         owner = identity.dispatch_owner('--comment=' + tag)
-        if not owner or 'LEGACY_HOLD=' in tag or account not in identity.accounts('u_' + owner.lower()):
+        if (
+            not owner
+            or 'LEGACY_HOLD=' in tag
+            or account not in (*identity.accounts('u_' + owner.lower()), 'lab')
+        ):
             continue
-        parts = parts.split(',')
-        if any(p not in plan.NODE for p in parts) or not epoch(submitted):
+        part_list = parts.split(',')
+        if any(p not in plan.NODE for p in part_list):
             continue
-        match = re.fullmatch(r'(?:gres/)?(gpu|shard):([1-9][0-9]?)', gres)
-        if not match or (match[1] == 'gpu' and match[2] != '1'):
+        sub_ts = epoch(submitted)
+        if not sub_ts:
             continue
+        match = _RE_GRES.fullmatch(gres)
+        if not match or (match[1] == 'gpu' and not 1 <= int(match[2]) <= plan.MAX_GPUS):
+            continue
+        gpus = int(match[2]) if match[1] == 'gpu' else 1
         yield dict(
             id=j,
             owner=owner,
-            billing_owner=identity.accounts(account)[0],
+            billing_owner=(
+                'u_' + identity.owner(owner) if account == 'lab' else identity.accounts(account)[0]
+            ),
             tag=tag,
-            start=epoch(submitted),
-            nodes=[plan.NODE[p] for p in parts],
+            start=sub_ts,
+            nodes=[plan.NODE[p] for p in part_list],
             width=int(match[2]) if match[1] == 'shard' else 0,
+            gpus=gpus,
             priority=int(priority),
             limit=seconds(limit),
             expected=epoch(expected),
@@ -111,7 +127,7 @@ def read_plan(row, secret):
         if marker is None:
             marker = lab_edit.admin(j)
         if marker.startswith(lab_edit.PREFIX):
-            rec = lab_edit.decode(secret,marker,j)
+            rec = lab_edit.decode(secret, marker, j)
             if rec['tag'] != row['tag'] or epoch(rec['submitted']) != row['start']:
                 return None
             item = rec['plan']
@@ -139,13 +155,22 @@ def loan_plan(row, secret):
         return item
     j = row['id']
     width = row['width']
-    if (not re.fullmatch('[1-9][0-9]{0,8}', j) or width < 2 or not row['nodes']
-            or row['reason'] not in RESOURCE_REASONS or ';LAB_MPS=1;' not in row['tag']
-            or ';LAB_AUTO=1;' not in row['tag']):
+    if (
+        not _RE_JOB_ID.fullmatch(j)
+        or width < 2
+        or not row['nodes']
+        or row['reason'] not in RESOURCE_REASONS
+        or ';LAB_MPS=1;' not in row['tag']
+        or ';LAB_AUTO=1;' not in row['tag']
+    ):
         return None
-    budget = re.search(r';LAB_VRAM=([1-9][0-9]?);',row['tag'])
-    if not budget or any(n not in plan.HARDWARE or width*4 >= plan.HARDWARE[n][0]
-                         or plan.expected(n,4,int(budget[1]),False) != width for n in row['nodes']):
+    budget = _RE_VRAM_TAG.search(row['tag'])
+    if not budget or any(
+        n not in plan.HARDWARE
+        or width * 4 >= plan.HARDWARE[n][0]
+        or plan.expected(n, 4, int(budget[1]), False) != width
+        for n in row['nodes']
+    ):
         return None
     # Verify the MAC over the opaque dispatch envelope. Never decrypt the
     # application command. A malformed signed placement must not fall back.
@@ -155,13 +180,22 @@ def loan_plan(row, secret):
             lines = f.read(121001).rstrip(b'\x00\n').splitlines()
             if f.read(1) or len(lines) != 2 or lines[0] != b'#!/usr/bin/env bash':
                 return None
-        m = re.fullmatch(rb'exec /usr/libexec/lab-dispatch-suid (gAAAA[A-Za-z0-9_=-]+) ([a-f0-9]{64})', lines[1])
-        if not m or not hmac.compare_digest(hmac.new(secret,m[1],hashlib.sha256).hexdigest(), m[2].decode()):
+        m = _RE_STATIC_EXEC.fullmatch(lines[1])
+        if not m or not hmac.compare_digest(
+            hmac.new(secret, m[1], hashlib.sha256).hexdigest(), m[2].decode()
+        ):
             return None
         if lab_edit.admin(j) not in ('', '(null)'):
             return None
-        return dict(widths=dict.fromkeys(row['nodes'],width), unit=4, whole=False, mps=True,
-                    prefer='', wait=0, static_mac=m[2].decode())
+        return dict(
+            widths=dict.fromkeys(row['nodes'], width),
+            unit=4,
+            whole=False,
+            mps=True,
+            prefer='',
+            wait=0,
+            static_mac=m[2].decode(),
+        )
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
@@ -185,9 +219,16 @@ def _release(job, profiles, now):
 def ranking_estimate(job, estimate, profiles, now):
     """Use a bounded downside scenario for uncertain release times, never for admission."""
     eta = estimate.get('eta')
-    if (job.get('st') != 'R' or not job.get('start') or job['start'] > now
-            or estimate.get('start') != job['start'] or estimate.get('node') != job['node']
-            or type(eta) is not int or eta <= now or estimate.get('capped')):
+    if (
+        job.get('st') != 'R'
+        or not job.get('start')
+        or job['start'] > now
+        or estimate.get('start') != job['start']
+        or estimate.get('node') != job['node']
+        or type(eta) is not int
+        or eta <= now
+        or estimate.get('capped')
+    ):
         return _release(job, profiles, now), None
     limit = seconds(job.get('limit', ''))
     deadline = job['start'] + limit if limit else None
@@ -204,8 +245,10 @@ def ranking_estimate(job, estimate, profiles, now):
     if deadline:
         delayed = min(deadline, delayed)
     if probs:
-        probs = [p * (1 - 1 / divisor) if now + h < delayed else p
-                 for h, p in zip(forecast.HORIZONS, probs)]
+        probs = [
+            p * (1 - 1 / divisor) if now + h < delayed else p
+            for h, p in zip(forecast.HORIZONS, probs)
+        ]
     return eta + (delayed - eta + divisor - 1) // divisor, probs
 
 
@@ -218,11 +261,18 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
 
     cards = {}
     for node, state in devices.items():
-        if (node in disabled or not state.get('probe_ok') or not state.get('apps_query_ok')
-                or not all(type(state.get(k)) in (int, float) and 0 <= now - state[k] <= 25
-                           for k in ('timestamp', 'data_timestamp'))
-                or any(x.get('level') == 'block' for x in state.get('storage', {}).get('disks', {}).values())):
+        if (
+            node in disabled
+            or not state.get('probe_ok')
+            or not state.get('apps_query_ok')
+            or not all(
+                type(state.get(k)) in (int, float) and 0 <= now - state[k] <= 25
+                for k in ('timestamp', 'data_timestamp')
+            )
+            or any(x.get('level') == 'block' for x in state.get('storage', {}).get('disks', {}).values())
+        ):
             continue
+        capacity = plan.HARDWARE[node][0] // unit
         for gpu in state.get('gpus', []):
             idx = int(gpu['slurm_idx'])
             slot = allocations.get((node, idx), {})
@@ -230,7 +280,9 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
             if slot.get('hold_jids'):
                 continue
             legacy = gpu.get('legacy_pids')
-            if legacy != [] and not (legacy and len(legacy) == 1 and gpu.get('verified_idle_context') is True):
+            if legacy != [] and not (
+                legacy and len(legacy) == 1 and gpu.get('verified_idle_context') is True
+            ):
                 continue
             occupants = {str(x['id']) for x in slot.get('user_jobs', [])}
             seen = {str(x.get('job_id')) for x in gpu['slurm_pids']}
@@ -240,13 +292,14 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
                 continue
             if any(live.get(j, {}).get('node') != node for j in occupants):
                 continue
-            ranked = {j: ranking_estimate(live[j], (forecasts or {}).get(j, {}), profiles, now)
-                      for j in occupants}
+            ranked = {
+                j: ranking_estimate(live[j], (forecasts or {}).get(j, {}), profiles, now)
+                for j in occupants
+            }
             ends = {j: value[0] for j, value in ranked.items()}
             times = list(ends.values())
             if None in times:
                 continue
-            capacity = plan.HARDWARE[node][0] // unit
             used = capacity if slot.get('exclusive') else slot.get('used_shards', 0)
             if not 0 <= used <= capacity:
                 continue
@@ -269,13 +322,21 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
             # discard the earliest duplicated availability, never overbook.
             curves = None
             if forecasts and sum(demand.values()) == used:
-                jobs = [(amount, ranked[j][1] or
-                         [int(ends[j] <= now+h) for h in forecast.HORIZONS])
-                        for j, amount in demand.items()]
+                jobs = [
+                    (
+                        amount,
+                        ranked[j][1] or [int(ends[j] <= now + h) for h in forecast.HORIZONS],
+                    )
+                    for j, amount in demand.items()
+                ]
                 retry = [(g['until'], g.get('shards') or capacity) for g in grants]
                 curves = forecast.release_curve(capacity, jobs, retry, now)
-            cards[node, idx] = dict(curves=curves,
-                physical=int(gpu['index']), count=len(occupants), used=used, capacity=capacity,
+            cards[node, idx] = dict(
+                curves=curves,
+                physical=int(gpu['index']),
+                count=len(occupants),
+                used=used,
+                capacity=capacity,
                 ready=sorted(available)[-capacity:],
                 release=max(max(times, default=now), max(available)),
                 retry_until=max((g['until'] for g in grants), default=0),
@@ -286,21 +347,29 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
 
 def whole_targets(jobs, now, live, devices, allocations, holds, disabled, profiles):
     """Compatibility entry point for offline replays."""
-    return choose_whole(jobs, now, card_inventory(
-        now, live, devices, allocations, holds, disabled, profiles, 4))
+    return choose_whole(
+        jobs, now, card_inventory(now, live, devices, allocations, holds, disabled, profiles, 4)
+    )
 
 
 def choose_whole(jobs, now, cards):
     choices = {}
     for (node, idx), c in cards.items():
-        score = (c['release'], -forecast.benefit(c, c['capacity']),
-                 c['count'], c['used'] / c['capacity'], c['physical'], idx)
-        choices[node] = min(choices.get(node, score), score)
+        score = (
+            c['release'],
+            -forecast.benefit(c, c['capacity']),
+            c['count'],
+            c['used'] / c['capacity'],
+            c['physical'],
+            idx,
+        )
+        prev = choices.get(node)
+        if prev is None or score < prev:
+            choices[node] = score
     result = {}
     for row in sorted(jobs, key=queue_order):
         age = now - row['start']
-        if (row.get('width') != 0 or not row['priority'] or age < 0
-                or row['reason'] not in RESOURCE_REASONS | {'BeginTime'}):
+        if row.get('width') != 0 or row.get('gpus', 1) != 1 or not row['priority'] or age < 0 or row['reason'] not in _WHOLE_REASONS:
             continue
         candidates = [n for n in row['nodes'] if n in choices and n not in result]
         if not candidates:
@@ -308,10 +377,16 @@ def choose_whole(jobs, now, cards):
         node = min(candidates, key=lambda n: (choices[n], n))
         eta, _, _, _, physical, index = choices[node]
         card = cards[node, index]
-        result[node] = dict(id=row['id'], submitted=row['start'], index=index,
-                            physical=physical, eta=eta, phase=2 if age >= 1800 else 1,
-                            retry_until=card['retry_until'],
-                            probabilities=card['curves'][-1] if card.get('curves') else None)
+        result[node] = dict(
+            id=row['id'],
+            submitted=row['start'],
+            index=index,
+            physical=physical,
+            eta=eta,
+            phase=2 if age >= 1800 else 1,
+            retry_until=card['retry_until'],
+            probabilities=card['curves'][-1] if card.get('curves') else None,
+        )
     return result
 
 
@@ -320,7 +395,8 @@ def accruing_jobs(now):
     try:
         raw = subprocess.check_output(
             [BIN / 'squeue', '-ha', '-t', 'PD', '-O', 'JobID:12,SubmitTime:22,AccrueTime:22'],
-            timeout=3, text=True,
+            timeout=3,
+            text=True,
         )
     except (OSError, subprocess.SubprocessError):
         return set()
@@ -353,6 +429,7 @@ def reservation_heads(jobs, accruing):
 
 def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None):
     """One contiguous-on-device budget per job. Never reserve on several nodes."""
+
     @lru_cache(maxsize=None)
     def ready(node, idx, width, mode):
         return fit is None or fit(node, width, unit, mode, now, index=idx) > 0
@@ -362,13 +439,14 @@ def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None):
     placements = {}
     assigned = {entry['id'] for entry in whole.values() if 'id' in entry}
     for row in reservation_heads(jobs, accruing):
-        if row['id'] in assigned or now - row['start'] < SHARD_WAIT:
+        if row['id'] in assigned or row.get('gpus', 1) != 1 or now - row['start'] < SHARD_WAIT:
             continue
         mode = int('LAB_MPS=1;' in row.get('tag', ''))
+        row_nodes = set(row['nodes'])
         choices = []
         for key, card in cards.items():
             node, idx = key
-            if node not in row['nodes']:
+            if node not in row_nodes:
                 continue
             fence = whole.get(node, {})
             if fence.get('index') == idx and fence.get('phase') == 2:
@@ -380,13 +458,21 @@ def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None):
             if need > card['capacity']:
                 continue
             eta = card['ready'][need - 1]
-            mixed = (bool(card['modes'] - {mode}) or waiting_modes.get(key, mode) != mode)
+            mixed = bool(card['modes'] - {mode}) or waiting_modes.get(key, mode) != mode
             # Prefer an immediate fit, then likely near-term releases. For ties,
             # pack reservations and leave the largest contiguous gaps intact.
             can_run = eta == now and ready(node, idx, width, mode)
-            score = (not can_run, eta, -forecast.benefit(card, need),
-                     mixed, fence.get('index') == idx, not reserved[key],
-                     max(0, card['capacity'] - card['used'] - need), card['physical'], key)
+            score = (
+                not can_run,
+                eta,
+                -forecast.benefit(card, need),
+                mixed,
+                fence.get('index') == idx,
+                not reserved[key],
+                max(0, card['capacity'] - card['used'] - need),
+                card['physical'],
+                key,
+            )
             choices.append(score)
         if not choices:
             continue
@@ -396,10 +482,18 @@ def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None):
         width = row['width'] or cards[key]['capacity']
         reserved[key] += width
         waiting_modes.setdefault(key, mode)
-        placements[row['id']] = dict(node=node, index=idx, physical=cards[key]['physical'],
-                                     submitted=row['start'], width=width, eta=eta, whole=not row['width'],
-                                     probabilities=(cards[key]['curves'][reserved[key]]
-                                                    if cards[key].get('curves') else None))
+        placements[row['id']] = dict(
+            node=node,
+            index=idx,
+            physical=cards[key]['physical'],
+            submitted=row['start'],
+            width=width,
+            eta=eta,
+            whole=not row['width'],
+            probabilities=(
+                cards[key]['curves'][reserved[key]] if cards[key].get('curves') else None
+            ),
+        )
     return placements
 
 
@@ -422,7 +516,7 @@ def publish_shards(targets, now):
 def publish_whole(targets, now):
     for node in plan.PART:
         t = targets.get(node)
-        line = (f"v1 {now} {t['id']} {t['submitted']} {t['index']}\n" if t else 'none\n')
+        line = f"v1 {now} {t['id']} {t['submitted']} {t['index']}\n" if t else 'none\n'
         path = ROOT / ('whole.' + node)
         with tempfile.NamedTemporaryFile(dir=ROOT, mode='w', delete=False) as f:
             f.write(line)
@@ -436,10 +530,12 @@ def pressure(queue, unit, now):
     for job in sorted(queue, key=queue_order):
         if not job['width'] or not job['priority'] or job['reason'] not in RESOURCE_REASONS:
             continue
+        demand = job['width']
         for n in job['nodes']:
+            if n in result:
+                continue
             total = plan.HARDWARE[n][0] // unit
-            demand = job['width']
-            if total / 2 < demand <= total and n not in result:
+            if total / 2 < demand <= total:
                 result[n] = dict(
                     width=demand, priority=job['priority'], id=job['id'], expected=job['expected']
                 )
@@ -458,7 +554,6 @@ def publish_pressure(rows, unit, now):
             r.get('expected', 0),
         )
         path = ROOT / ('queue.' + n)
-
         with tempfile.NamedTemporaryFile(dir=ROOT, mode='w', delete=False) as f:
             f.write(text)
             os.fchmod(f.fileno(), 0o644)
@@ -571,7 +666,7 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
     disabled = {
         n
         for n, (flags, _) in lab_drain.read_nodes().items()
-        if flags & {'DOWN', 'DRAIN', 'FAIL', 'NO_RESPOND', 'REBOOT_ISSUED', 'REBOOT_REQUESTED'}
+        if flags & _DISABLED_FLAGS
     }
     secret = KEY.read_bytes().strip()
     end = time.monotonic() + 4
@@ -581,15 +676,18 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
     last = {k: t for k, t in last.items() if now - t < 90}
     estimates = plan.read_json(plan.HOME / 'duration.json')
     targets, aged = {}, {}
-    if resources and any(j['width'] == 0 or now - j['start'] >= SHARD_WAIT for j in jobs):
+    has_aged_shard = any(now - j['start'] >= SHARD_WAIT for j in jobs)
+    if resources and (has_aged_shard or any(j['width'] == 0 for j in jobs)):
         from lab_job_events import gpu_retries
+
         held = gpu_retries(now).values()
         profiles = estimates.get('profiles', {}) if 0 <= now - estimates.get('ts', 0) <= 900 else {}
         cards = card_inventory(now, *resources, held, disabled | excluded, profiles, unit, forecasts)
         targets = choose_whole(jobs, now, cards)
-        if any(now - j['start'] >= SHARD_WAIT for j in jobs):
-            aged = shard_targets(jobs, now, cards, targets, unit, plan.read_fit,
-                                 accruing=accruing_jobs(now))
+        if has_aged_shard:
+            aged = shard_targets(
+                jobs, now, cards, targets, unit, plan.read_fit, accruing=accruing_jobs(now)
+            )
     publish_whole(targets, now)
     publish_shards(aged, now)
     markers = lab_edit.pending_markers()

@@ -11,6 +11,10 @@ import lab_billing_identity as billing_id
 SLURM_BIN = "/opt/lab-slurm/25.11.9/bin"
 BINDINGS_PATH = Path("/etc/slurm/user_bindings.json")
 KEY_PATH = Path("/etc/slurm/dispatch_hmac.key")
+QUEUE_TOKEN_TTL = 30 * 86400
+MAX_VRAM_GIB = 192
+MAX_CPUS = 256
+NODE_GPUS = @@NODE_GPU_COUNT@@
 CONTROLLER_ENDPOINTS = [
     (
         "@@HEAD@@",
@@ -41,11 +45,7 @@ def _tcp_alive(ip, port, timeout=1.5):
         return False
 
 
-def ensure_per_user_account(primary_user):
-    acct = f"u_{primary_user.lower()}"
-    if not re.fullmatch(r"u_[a-z0-9._-]+", acct):
-        return "lab"
-    # Fast path: check active slurmctld's cached assoc_mgr (3ms, works even when slurmdbd is offline!)
+def _assoc_cached(acct):
     try:
         am = subprocess.run(
             [
@@ -61,13 +61,22 @@ def ensure_per_user_account(primary_user):
             check=False,
             timeout=3,
         ).stdout
-        if f"Account={acct}" in am and "UserName=_labdispatch" in am:
-            return acct
+        return f"Account={acct}" in am and "UserName=_labdispatch" in am
     except Exception:
-        pass
+        return False
+
+
+def ensure_per_user_account(primary_user):
+    acct = f"u_{primary_user.lower()}"
+    if not re.fullmatch(r"u_[a-z0-9._-]+", acct):
+        return ""
+    # Fast path: check active slurmctld's cached assoc_mgr (3ms, works even when slurmdbd is offline!)
+    if _assoc_cached(acct):
+        return acct
     # Slow path: create via slurmdbd if reachable (3s timeout; fallback to 'lab' during @@HEAD@@ outage)
+    dbd_reachable = False
     try:
-        out = subprocess.run(
+        probe = subprocess.run(
             [
                 f"{SLURM_BIN}/sacctmgr",
                 "-n",
@@ -81,56 +90,60 @@ def ensure_per_user_account(primary_user):
             capture_output=True,
             check=False,
             timeout=3,
-        ).stdout.strip()
-        if out:
-            return acct
-        q_user = f"q_{acct[2:]}"
-        subprocess.run(
-            [f"{SLURM_BIN}/sacctmgr", "-i", "add", "qos", q_user, "Priority=100", "UsageFactor=1.0"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=3,
         )
-        r1 = subprocess.run(
-            [
-                f"{SLURM_BIN}/sacctmgr",
-                "-i",
-                "add",
-                "account",
-                acct,
-                "Parent=lab",
-                "GrpJobsAccrue=1",
-                "Fairshare=1",
-                f"QOS=normal,{q_user}",
-                f"DefaultQOS={q_user}",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=3,
-        )
-        r2 = subprocess.run(
-            [
-                f"{SLURM_BIN}/sacctmgr",
-                "-i",
-                "add",
-                "user",
-                "_labdispatch",
-                f"Account={acct}",
-                f"QOS=normal,{q_user}",
-                f"DefaultQOS={q_user}",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=3,
-        )
-        if r1.returncode == 0 or r2.returncode == 0:
-            return acct
+        if probe.returncode == 0:
+            dbd_reachable = True
+            if probe.stdout.strip():
+                return acct
+            q_user = f"q_{acct[2:]}"
+            subprocess.run(
+                [f"{SLURM_BIN}/sacctmgr", "-i", "add", "qos", q_user, "Priority=100", "UsageFactor=1.0"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=3,
+            )
+            r1 = subprocess.run(
+                [
+                    f"{SLURM_BIN}/sacctmgr",
+                    "-i",
+                    "add",
+                    "account",
+                    acct,
+                    "Parent=lab",
+                    "GrpJobsAccrue=1",
+                    "Fairshare=1",
+                    f"QOS=normal,{q_user}",
+                    f"DefaultQOS={q_user}",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=3,
+            )
+            r2 = subprocess.run(
+                [
+                    f"{SLURM_BIN}/sacctmgr",
+                    "-i",
+                    "add",
+                    "user",
+                    "_labdispatch",
+                    f"Account={acct}",
+                    f"QOS=normal,{q_user}",
+                    f"DefaultQOS={q_user}",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=3,
+            )
+            if r1.returncode == 0 or r2.returncode == 0:
+                return acct
     except Exception:
         pass
-    return "lab"
+    if not dbd_reachable and _assoc_cached("lab"):
+        return "lab"
+    return ""
 
 
 def _record_cancel(context, result, rc=None):
@@ -296,8 +309,10 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
 
     if argv == ['--update']:
         import lab_update
-        return lab_update.handle(origin_node, caller_user, caller_uid, primary_user, stdin_text,
-                                 _record_cancel)
+
+        return lab_update.handle(
+            origin_node, caller_user, caller_uid, primary_user, stdin_text, _record_cancel
+        )
 
     if len(argv) == 2 and argv[0] == "--cancel":
         jid = str(argv[1])
@@ -333,7 +348,7 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
                 allowed = (
                     old.get("uid") == int(uid)
                     and old.get("user") == uname
-                    and account == "u_" + primary_user.lower()
+                    and account in ("u_" + primary_user.lower(), "lab")
                 )
         if not allowed:
             audit["outcome"] = "denied"
@@ -378,8 +393,12 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
         return 1
 
     gres_s = str(req.get("gres", "")).strip()
-    if not re.fullmatch(r"(?:gpu:1|shard:[1-9][0-9]?)", gres_s):
+    if not re.fullmatch(r"(?:gpu:(?:[1-9]|1[0-6])|shard:[1-9][0-9]?)", gres_s):
         sys.stderr.write(f"lab-submit-broker: invalid gres {gres_s!r}\n")
+        return 1
+    gpus_i = int(gres_s.split(":", 1)[1]) if gres_s.startswith("gpu:") else 1
+    if gpus_i > 1 and any(n in NODE_GPUS and NODE_GPUS[n] < gpus_i for n in req_nodes):
+        sys.stderr.write("lab-submit-broker: target node lacks requested GPU count\n")
         return 1
 
     try:
@@ -387,8 +406,8 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
     except Exception:
         sys.stderr.write("lab-submit-broker: invalid cpus\n")
         return 1
-    if not (1 <= cpus_i <= 64):
-        sys.stderr.write("lab-submit-broker: cpus out of range (1..64)\n")
+    if not (1 <= cpus_i <= MAX_CPUS):
+        sys.stderr.write(f"lab-submit-broker: cpus out of range (1..{MAX_CPUS})\n")
         return 1
 
     mem_s = str(req.get("mem", "12G")).strip().upper()
@@ -432,6 +451,8 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
     ):
         sys.stderr.write("Invalid CPU mode or fingerprint\n")
         return 1
+    if req.get("use_mps") or "/opt/lab-slurm/bin/lab-shared-mps" in cmd:
+        env = {k:v for k,v in env.items() if k not in route.ML_AUTH_KEYS}
     payload = {
         "cpu_auto": cpu_auto,
         "v": 2,
@@ -440,7 +461,7 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
         "name": raw_jn,
         "primary_user": primary_user,
         "targets": targets,
-        "exp": int(time.time()) + 7 * 86400,
+        "exp": int(time.time()) + QUEUE_TOKEN_TTL,
         "output": str(req.get("output", "") or ""),
         "cwd": str(req.get("cwd", "") or ""),
         "cmd": cmd,
@@ -468,9 +489,13 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
     )
     bill_to = billing_id.owner(primary_user)
     acct = ensure_per_user_account(bill_to)
-    if acct != "u_" + bill_to:
+    if acct not in ("u_" + bill_to, "lab"):
         sys.stderr.write("Billing account unavailable, submission cancelled\n")
         return 1
+    if acct == "lab":
+        sys.stderr.write(
+            f"[lab-submit] Notice: accounting DB temporarily offline; using fallback account 'lab' for {primary_user}\n"
+        )
     node_part = @@NODE_PART@@
     parts = []
     for n in req_nodes:
@@ -504,18 +529,23 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
     if req.get("use_mps", use_mps_b) != use_mps_b:
         sys.stderr.write("MPS tag and wrapper disagree\n")
         return 1
+    if gpus_i > 1 and use_mps_b:
+        sys.stderr.write("Multi-GPU allocations require MPS off\n")
+        return 1
     vram = req.get("vram_gib", 0)
     profile = req.get("profile_key", "")
     automatic = bool(profile) and req.get("auto_compute") is True
     tier = None if automatic else req.get("compute_tier", 1)
     if (
         type(vram) != int
-        or not 0 <= vram <= 96
+        or not 0 <= vram <= MAX_VRAM_GIB
         or (not automatic and (type(tier) != int or tier not in (0, 1, 2)))
     ):
         sys.stderr.write("Invalid dispatch metadata\n")
         return 1
     mps_tag = f"LAB_MPS={int(use_mps_b)};LAB_VRAM={vram};"
+    if gpus_i > 1:
+        mps_tag += f"LAB_GPUS={gpus_i};"
     if not automatic:
         mps_tag += f"LAB_TIER={tier};"
     if profile:
@@ -576,7 +606,8 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
         import lab_cpu
 
         sb.insert(-1, "--extra=" + lab_cpu.tag(key, acct, profile, cpu_key, cpus_i, cpu_auto))
-    sb.insert(-1, "--qos=q_" + acct[2:])
+    qos_flag = "--qos=q_" + acct[2:] if acct.startswith("u_") else "--qos=normal"
+    sb.insert(-1, qos_flag)
     if plan:
         script = lab_plan.initial(req, sb, script, key, plan, int(time.time()))
     import lab_recovery
@@ -641,8 +672,15 @@ def stamp_acl(raw):
     data.pop('_launch', None)
     try:
         cg = Path('/proc/self/cgroup').read_text()
-        ids = set(re.findall(r'/job_([1-9][0-9]{0,8})/step_batch(?:/|$)', cg, re.M))
-        if len(ids) == 1 and 'slurm' in cg:
+        ids = set(
+            re.findall(
+                r':(?:/system\.slice/(?:slurmstepd\.scope|slurmd\.service)|/slurm(?:/uid_[0-9]+)?)'
+                r'/job_([1-9][0-9]{0,8})/step_(?:batch|[0-9]+|interactive|extern)(?:/|$)',
+                cg,
+                re.M,
+            )
+        )
+        if len(ids) == 1:
             pid = os.getppid()
             # broker <- storage client <- unprivileged ACL child <- MPS launcher
             for depth in range(3):

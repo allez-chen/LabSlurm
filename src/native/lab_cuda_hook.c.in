@@ -5,10 +5,11 @@
 #include <string.h>
 #include <unistd.h>
 
-static volatile unsigned char g_checked = 0;
+/* 0 = unchecked, 1 = check in progress, 2 = checked and permitted */
+static volatile unsigned char g_state = 0;
 
 static ssize_t read_small_file(const char *path, char *buf, size_t cap) {
-    int fd = open(path, O_RDONLY);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -1;
     ssize_t n = read(fd, buf, cap - 1);
     close(fd);
@@ -26,10 +27,46 @@ static void write_all_stderr(const char *msg, size_t len) {
     }
 }
 
-static void maybe_notify_or_enforce(void) {
-    if (__atomic_exchange_n(&g_checked, 1, __ATOMIC_SEQ_CST)) {
-        return;
+static int has_job_id_suffix(const char *s) {
+    return s && s[0] >= '1' && s[0] <= '9';
+}
+
+static int is_slurm_job_cgroup(char *buf) {
+    char *p = buf;
+    while (p && *p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = '\0';
+        char *c1 = strchr(p, ':');
+        if (c1) {
+            char *c2 = strchr(c1 + 1, ':');
+            if (c2) {
+                const char *cg = c2 + 1;
+                if (strncmp(cg, "/system.slice/slurmstepd.scope/job_", 35) == 0 &&
+                    has_job_id_suffix(cg + 35)) {
+                    return 1;
+                }
+                if (strncmp(cg, "/system.slice/slurmd.service/job_", 33) == 0 &&
+                    has_job_id_suffix(cg + 33)) {
+                    return 1;
+                }
+                if (strncmp(cg, "/slurm/job_", 11) == 0 &&
+                    has_job_id_suffix(cg + 11)) {
+                    return 1;
+                }
+                if (strncmp(cg, "/slurm/uid_", 11) == 0 && cg[11] >= '0' && cg[11] <= '9') {
+                    const char *job = strstr(cg + 11, "/job_");
+                    if (job && has_job_id_suffix(job + 5)) {
+                        return 1;
+                    }
+                }
+            }
+        }
+        p = nl ? (nl + 1) : NULL;
     }
+    return 0;
+}
+
+static void run_policy_check(void) {
     uid_t u = getuid();
     uid_t eu = geteuid();
     if (u < 1000 || eu < 1000 || u != eu) {
@@ -47,7 +84,7 @@ static void maybe_notify_or_enforce(void) {
     }
     char cg[4096];
     if (read_small_file("/proc/self/cgroup", cg, sizeof(cg)) > 0) {
-        if (strstr(cg, "slurm") != NULL) {
+        if (is_slurm_job_cgroup(cg)) {
             return;
         }
     }
@@ -84,15 +121,34 @@ static void maybe_notify_or_enforce(void) {
     write_all_stderr(version, strlen(version));
     static const char notice_msg[] =
         " | http://@@VIP@@/ ] Unmanaged GPU init. Read /opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md (UPGRADE-DRAIN exception).\n"
-        "lab-submit --vram PLAN_GIB --type C|CG -- CMD (defaults: --compute auto --mem auto)\n";
+        "lab-submit --vram PLAN_GIB [--gpus N] --type C|CG -- CMD  (or lab-shell --vram PLAN_GIB for <=2h debug)\n";
     static const char block_msg[] =
         " | http://@@VIP@@/ ] Unmanaged GPU execution blocked. Do not retry directly. Read /opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md.\n"
-        "lab-submit --vram PLAN_GIB --type C|CG -- CMD (defaults: --compute auto --mem auto)\n";
+        "lab-submit --vram PLAN_GIB [--gpus N] --type C|CG -- CMD  (or lab-shell --vram PLAN_GIB for <=2h debug)\n";
     if (enforce) {
         write_all_stderr(block_msg, sizeof(block_msg) - 1);
         _exit(99);
     }
     write_all_stderr(notice_msg, sizeof(notice_msg) - 1);
+}
+
+static void maybe_notify_or_enforce(void) {
+    unsigned char cur = __atomic_load_n(&g_state, __ATOMIC_ACQUIRE);
+    if (cur == 2) {
+        return;
+    }
+    unsigned char expected = 0;
+    if (__atomic_compare_exchange_n(&g_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        run_policy_check();
+        __atomic_store_n(&g_state, 2, __ATOMIC_RELEASE);
+        return;
+    }
+    for (int spin = 0; spin < 2000; ++spin) {
+        if (__atomic_load_n(&g_state, __ATOMIC_ACQUIRE) == 2) {
+            return;
+        }
+        usleep(1000);
+    }
 }
 
 void *dlopen(const char *filename, int flags) {

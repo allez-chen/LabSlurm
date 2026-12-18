@@ -7,6 +7,7 @@ CAPACITY = @@NODE_CPUS@@
 STATE = Path('/run/lab-cpu/status.json')
 PRIVATE = Path('/run/lab-private-ram')
 COLD = 2
+MAX_CPUS = 256
 EXTRA = re.compile(r'cpu1-([am])-([0-9a-f]{32})-([0-9a-f]{32})')
 
 
@@ -42,14 +43,14 @@ def suggestion(index, key):
     if not isinstance(r, dict) or not r.get('runs'):
         return COLD, 0
     n = r.get('cpu')
-    if type(n) != int or not 2 <= n <= 64:
+    if type(n) != int or not 2 <= n <= MAX_CPUS:
         return COLD, 0
     return n, int(r['runs'])
 
 
 def recommend(p95):
-    # CR_Core_Memory allocates a complete SMT pair on all three large nodes.
-    return min(64, max(COLD, 2 * math.ceil(p95 * 1.2 / 2 - 1e-9)))
+    # CR_Core_Memory allocates a complete SMT pair on multi-socket nodes.
+    return min(MAX_CPUS, max(COLD, 2 * math.ceil(p95 * 1.2 / 2 - 1e-9)))
 
 
 def telemetry(packet, node, now):
@@ -84,7 +85,7 @@ def price(sample, base, w, price, pts):
     cap = sample.get('peak_cap')
     if not isinstance(used, (float, int)) or not math.isfinite(used) or type(cap) != int:
         return price, pts
-    if not base < used <= cap + 0.05 or cap > 64:
+    if not base < used <= cap + 0.05 or cap > MAX_CPUS:
         return price, pts
     cpu = round(min(used, cap) * float(w['cpu']), 6)
     return max(price, cpu), [pts[0], max(pts[1], cpu), pts[2]]
@@ -118,134 +119,120 @@ def learn(state, live, ram, now):
         )
     profiles = {}
     for r in state['past'].values():
-        if r.get('cpu_done'):
-            x = r['cpu_done']
-            profiles.setdefault(x['key'], []).append((r['end'], x['p95']))
-    table = {
-        'cpu1.'
-        + key: dict(cpu=recommend(max(t[1] for t in sorted(samples)[-5:])), runs=len(samples), ram=4)
-        for key, samples in profiles.items()
-    }
-    table.update(pair_advice(state['past'].values()))
-    return table
+        d = r.get('cpu_done')
+        if d:
+            profiles.setdefault(d['key'], []).append((r['end'], d['p95']))
+    out = {}
+    for k, items in profiles.items():
+        items.sort()
+        values = sorted(v for _, v in items[-20:])
+        out['cpu1.' + k] = dict(
+            cpu=recommend(values[math.ceil(len(values) * 0.8) - 1]),
+            runs=len(items),
+            updated=items[-1][0],
+        )
+    out.update(pair_advice(state['past'].values()))
+    return out
 
 
-def shape(row):
-    return row['key'] + '.' + str(row['base'])
+def shape(r):
+    return f"{r['key']}.{r['base']}"
 
 
 def pair_key(node, a, b):
-    return (
-        'cpu1.pair.' + hashlib.sha256((node + '|' + ','.join(sorted([a, b]))).encode()).hexdigest()[:32]
-    )
+    x, y = sorted((a, b))
+    return f'cpu1_pair.{node}.{x}.{y}'
+
+
+def completed(r, runtime, ended, ok):
+    c = r.get('cpu')
+    if not ok or not c or runtime < 600 or ended - r['start'] != runtime:
+        return None
+    if c['first'] - r['start'] > 30 or ended - c['ts'] > 30 or c['n'] < 0.8 * runtime / 5:
+        return None
+    groups = r.get('cpu_groups', {})
+    top = max(groups.items(), key=lambda kv: kv[1], default=('', 0))
+    dominant = top[0] if top[0] != '?' and top[1] >= 0.8 * sum(groups.values()) else ''
+    return dict(c, seconds=runtime, group=dominant)
+
+
+def median(values):
+    s = sorted(values)
+    m = len(s) // 2
+    return s[m] if len(s) % 2 else (s[m - 1] + s[m]) / 2
 
 
 def pair_advice(records):
-    # Each side needs at least two non-overlapping matched completed runs
-    # both with and without sharing. Compare conservative inverse durations.
-    buckets = {}
-    for rec in sorted(records, key=lambda r: r['end']):
-        item = rec.get('cpu_done', {})
-        if not item.get('group') or item['group'] == '?':
+    """Compare full runs of the same two workloads together vs each alone."""
+    solo = {}
+    together = {}
+    for r in records:
+        c = r.get('cpu_done')
+        if not c or not c.get('group'):
             continue
-        k = (item['node'], shape(item), item['group'])
-        runs = buckets.setdefault(k, [])
-        if not runs or runs[-1][0] <= rec['end'] - item['seconds']:
-            runs.append((rec['end'], item['seconds']))
-
-    def observed(n, a, b):
-        v = [item[1] for item in buckets.get((n, a, b), [])[-5:]]
-        return v if len(v) >= 2 and min(v) > 0 and max(v) <= 1.25 * min(v) else []
-
-    result = {}
-    for n, a, b in buckets:
-        if b == 'solo' or a > b:
+        item = f"{c['key']}.{c['base']}"
+        if c['group'] == 'solo':
+            solo.setdefault((c['node'], item), []).append((r['end'], c['seconds']))
+        elif '.' in c['group']:
+            k = (c['node'], *sorted((item, c['group'])))
+            together.setdefault(k, {}).setdefault(item, []).append((r['end'], c['seconds']))
+    out = {}
+    for (node, a, b), seen in together.items():
+        if a == b:
+            samples = [
+                ([t for _, t in solo.get((node, a), [])[-20:]], [t for _, t in seen.get(a, [])[-20:]])
+            ]
+        else:
+            samples = [
+                ([t for _, t in solo.get((node, x), [])[-20:]], [t for _, t in seen.get(x, [])[-20:]])
+                for x in (a, b)
+            ]
+        if any(len(s) < 3 or len(p) < 3 for s, p in samples):
             continue
-        solo1, solo2 = observed(n, a, 'solo'), observed(n, b, 'solo')
-        pair1, pair2 = observed(n, a, b), observed(n, b, a)
-        if not all((solo1, solo2, pair1, pair2)):
+        ratios = [median(p) / median(s) for s, p in samples]
+        if any(not 0 < x < 100 for x in ratios):
             continue
-        rates = [min(solo1) / max(pair1), min(solo2) / max(pair2)]
-        gain = sum(rates) / 2 - 1
-        loss = 1 - min(rates)
-        result[pair_key(n, a, b)] = dict(
-            gain=round(gain, 5), loss=round(loss, 5), allow=gain >= 0.05 and loss <= 0.20
+        loss = max(ratios) - 1
+        gain = sum(1 / x for x in (ratios * 2 if a == b else ratios)) - 1
+        updated = max(
+            t
+            for x in (a, b)
+            for t, _ in solo.get((node, x), [])[-20:] + seen.get(x, [])[-20:]
         )
-    return result
+        out[pair_key(node, a, b)] = dict(
+            allow=gain >= 0.05 and loss <= 0.20,
+            gain=round(gain, 4),
+            loss=round(loss, 4),
+            runs=min(min(len(s), len(p)) for s, p in samples),
+            updated=updated,
+        )
+    return out
 
 
-def completed(row, seconds, end, success):
-    x = row.get('cpu', {})
-    if (
-        success
-        and not row.get('invalid')
-        and seconds >= 900
-        and x.get('p95', 0) > 0
-        and x.get('n', 0) * 5 >= seconds * 0.75
-        and x.get('ts', 0) >= end - 90
-        and x.get('first', end) <= row['start'] + 90
-    ):
-        groups = row.get('cpu_groups', {})
-        if groups:
-            group, count = max(groups.items(), key=lambda p: p[1])
-            if count >= 0.9 * sum(groups.values()) and count * 20 >= 0.75 * seconds:
-                return dict(x, group=group, seconds=seconds)
-        return x
-    return None
-
-
-def host_info(node, now):
-    d = read(node, now)
-    return {
-        k: d[k]
-        for k in ('capacity', 'borrowed', 'available', 'busy', 'pressure', 'gate', 'ts')
-        if k in d
-    }
-
-
-def render_info(row):
-    if not row:
-        return ''
-    own = row.get('mode') == 'auto'
-    title = 'Auto' if own else '固定'
-    used = row.get('mean')
-    if not isinstance(used, (int, float)):
-        return ''
-    return f"{title} · 基础 {int(row['base'])} · 实际使用 {used:.1f} · P95 {row['p95']:.1f} 核"
-
-
-def follow_cpuset(job, node):
-    """Only the unprivileged launch process, before any application threads exist."""
+def follow_cpuset(job, host):
+    """Opt out of Slurm's implicit task affinity on launch; never widen an explicit pin."""
     import os
 
-    if os.geteuid() < 1000 or os.getuid() != os.geteuid() or not job.isdigit() or node not in CAPACITY:
+    if not job.isdigit():
         return False
-    root = Path('/sys/fs/cgroup')
-    v1 = not (root / 'cgroup.controllers').exists()
-    path = (
-        f'/slurm/uid_@@DISPATCH_UID@@/job_{job}/step_batch/task_0'
+    v1 = not Path('/sys/fs/cgroup/cgroup.controllers').exists()
+    p = (
+        Path('/sys/fs/cgroup/cpuset/slurm') / f'uid_{os.getuid()}' / f'job_{job}/step_batch'
         if v1
-        else f'/system.slice/slurmstepd.scope/job_{job}/step_batch/user/task_0'
+        else Path('/sys/fs/cgroup/system.slice/slurmstepd.scope') / f'job_{job}/step_batch/user'
     )
-    prefix = ':cpuset:' if v1 else '0::'
-    if not any(
-        line.endswith(prefix + path) for line in Path('/proc/self/cgroup').read_text().splitlines()
-    ):
+    leaf = 'cpuset.effective_cpus' if v1 else 'cpuset.cpus.effective'
+    try:
+        raw = (p / leaf).read_text().strip()
+        cpus = set()
+        for part in raw.split(','):
+            if part:
+                lo, _, hi = part.partition('-')
+                cpus.update(range(int(lo), int(hi or lo) + 1))
+        if not cpus or len(cpus) > CAPACITY[host]:
+            return False
+        if os.sched_getaffinity(0) != cpus:
+            return False
+        return True
+    except (OSError, ValueError, KeyError):
         return False
-    f = (
-        (root / 'cpuset' if v1 else root)
-        / path[1:]
-        / ('cpuset.effective_cpus' if v1 else 'cpuset.cpus.effective')
-    )
-    allowed = set()
-    for token in f.read_text().strip().split(','):
-        a, _, b = token.partition('-')
-        allowed.update(range(int(a), int(b or a) + 1))
-    possible = set(range(CAPACITY[node]))
-    if not allowed or not allowed <= possible or os.sched_getaffinity(0) != allowed:
-        return False
-    os.sched_setaffinity(0, possible)
-    if os.sched_getaffinity(0) != allowed:
-        os.sched_setaffinity(0, allowed)
-        return False
-    return True

@@ -77,6 +77,8 @@ static bool lab_match(job_record_t *job,const char *node,int idx,unsigned int si
 
 #include "retry.h"
 #define LAB_SLICE_GIB 4
+#define LAB_MAX_VRAM_GIB 192
+#define LAB_MAX_SHARDS (LAB_MAX_VRAM_GIB / LAB_SLICE_GIB)
 /* Ranking only. Slurm has already checked allocation, access, memory,
  * compatibility, retries, co-location history, and per-account limits.
  * No recommendation can override a retry or make an ineligible slot legal. */
@@ -93,7 +95,7 @@ static lab_pressure_t lab_pressure(const char *node, time_t now)
         sscanf(data,"v1 %ld %u %u %u %u %ld",&ts,&unit,&q.job,&q.demand,
                &q.priority,&q.expected)!=6 ||
         ts>now+3 || ts<now-35 || !q.job || !q.priority ||
-        unit!=LAB_SLICE_GIB || !q.demand || q.demand>96/unit)
+        unit!=LAB_SLICE_GIB || !q.demand || q.demand>LAB_MAX_VRAM_GIB/unit)
         return none;
     return q;
 }
@@ -165,7 +167,7 @@ static bool lab_can_fill(lab_fence_t f, time_t now, const job_record_t *job)
 }
 
 /* Ordered pending shares per GRES device, never a node-wide drain.
- * With 32 devices and <=24 shards per device the feed fits within 32 KiB. */
+ * With 32 devices and <=48 shards per device the feed fits within 32 KiB. */
 typedef struct {
     unsigned held[32];
     unsigned mine[32];
@@ -187,7 +189,7 @@ static lab_aged_t lab_aged_shares(const char *node, time_t now, job_record_t *jo
         unsigned id, index, width;
         long submit;
         if (sscanf(row,"%u %ld %u %u",&id,&submit,&index,&width)!=4 ||
-            !id || index>=32 || !width || width>24 || submit<=0 ||
+            !id || index>=32 || !width || width>LAB_MAX_SHARDS || submit<=0 ||
             submit>now-7200 || result.mine[index]) continue;
         job_record_t *owner=find_job_record(id);
         if (!owner || !IS_JOB_PENDING(owner) || IS_JOB_COMPLETING(owner) ||
@@ -199,7 +201,7 @@ static lab_aged_t lab_aged_shares(const char *node, time_t now, job_record_t *jo
         /* Do not block others on behalf of an account at its physical
          * GPU limit. Reuse the mask for adjacent jobs in the same account. */
         if (!owner->account) continue;
-        if (!last_account || strcmp(last_account, owner->account)) {
+        if (!last_account || !strcmp(owner->account, "lab") || strcmp(last_account, owner->account)) {
             allowed = lab_allowed_cards(owner, node);
             last_account = owner->account;
         }
@@ -268,7 +270,7 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
        sscanf(job->admin_comment+4,"%u:%ld:%71[a-zA-Z0-9_.-]:%u:%u:%u:%ld%c",
               &lid,&lsubmit,lnode,&li,&lwidth,&lsig,&expires,&extra_char)!=7 ||
        lid!=job->job_id || job->details->submit_time!=lsubmit || strcmp(lnode,node) ||
-       expires<now || expires>now+25 || li>=32 || lwidth<=borrowed || lwidth>24 ||
+       expires<now || expires>now+25 || li>=32 || lwidth<=borrowed || lwidth>LAB_MAX_SHARDS ||
        js->gres_per_node!=lwidth-borrowed || (vram+3)/4!=lwidth))return -1;
     unsigned allowed=lab_allowed_cards(job,node);
     retry_grant grants[LAB_RETRIES],who={0};

@@ -26,7 +26,7 @@ def accounts(acct):
 def dispatch_owner(line):
     # Final broker-supplied flag only. Ignore earlier tokens inside job names.
     m = re.search(
-        r'(?:^|\s)--comment=LAB_OWNER=([a-zA-Z0-9._-]+);(?:LAB_TARGET=[a-zA-Z0-9._-]+;|LEGACY_HOLD=1;)(?:LAB_MODE=(?:pin|auto);)?(?:LAB_MPS=[01];)?(?:LAB_VRAM=[0-9]{1,2};(?:LAB_TIER=[012];|(?=LAB_AUTO=1;LAB_KEY=[0-9a-f]{32};)))?(?:LAB_AUTO=[01];LAB_KEY=[0-9a-f]{32};)?(?:LAB_RAM=E[12];)?$',
+        r'(?:^|\s)--comment=LAB_OWNER=([a-zA-Z0-9._-]+);(?:LAB_TARGET=[a-zA-Z0-9._-]+;|LEGACY_HOLD=1;)(?:LAB_MODE=(?:pin|auto);)?(?:LAB_MPS=[01];)?(?:LAB_VRAM=[0-9]{1,3};(?:LAB_GPUS=[1-9][0-9]?;)?(?:LAB_TIER=[012];|(?=LAB_AUTO=1;LAB_KEY=[0-9a-f]{32};)))?(?:LAB_AUTO=[01];LAB_KEY=[0-9a-f]{32};)?(?:LAB_RAM=E[12];)?$',
         line.strip(),
     )
     return m[1] if m else None

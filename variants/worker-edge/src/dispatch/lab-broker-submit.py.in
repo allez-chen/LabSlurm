@@ -7,8 +7,6 @@ import lab_route as route
 
 sys.path.insert(0, "/opt/lab-slurm/bin")
 
-SLURM_BIN = "/opt/lab-slurm/25.11.9/bin"
-BINDINGS_PATH = Path("/etc/slurm/user_bindings.json")
 KEY_PATH = Path("/etc/slurm/dispatch_hmac.key")
 CONTROLLER_ENDPOINTS = [
     (
@@ -81,8 +79,15 @@ def stamp_acl(raw):
     data.pop('_launch', None)
     try:
         cg = Path('/proc/self/cgroup').read_text()
-        ids = set(re.findall(r'/job_([1-9][0-9]{0,8})/step_batch(?:/|$)', cg, re.M))
-        if len(ids) == 1 and 'slurm' in cg:
+        ids = set(
+            re.findall(
+                r':(?:/system\.slice/(?:slurmstepd\.scope|slurmd\.service)|/slurm(?:/uid_[0-9]+)?)'
+                r'/job_([1-9][0-9]{0,8})/step_(?:batch|[0-9]+|interactive|extern)(?:/|$)',
+                cg,
+                re.M,
+            )
+        )
+        if len(ids) == 1:
             pid = os.getppid()
             # broker <- storage client <- unprivileged ACL child <- MPS launcher
             for depth in range(3):

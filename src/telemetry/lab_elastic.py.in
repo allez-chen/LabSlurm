@@ -1,10 +1,13 @@
-"""Node-local elastic RAM policy. Only annotated single-GPU jobs are eligible."""
+"""Node-local elastic RAM policy. Annotated managed GPU jobs are eligible."""
 
-import os, sys, time, json, subprocess, re, datetime, tempfile, socket
+import os, sys, time, json, signal, subprocess, re, datetime, tempfile, threading, socket
 from pathlib import Path
 
 G = 1024**3
 M = 1024**2
+COLD_PROTECT_BYTES = 16 * G
+HARD_KILL_AVAIL = 1536 * M
+GRACE_SECONDS = 2.5
 BIN = '/opt/lab-slurm/25.11.9/bin/'
 NODES = @@HOST_ALIASES@@
 LOCAL = NODES.get(socket.gethostname().split('.')[0])
@@ -12,6 +15,23 @@ ROOT = Path('/run/lab-reserve')
 CG = Path('/sys/fs/cgroup')
 REASON = 'lab_ram_pressure'
 REAL_MIB = 0
+PAGE = os.sysconf('SC_PAGE_SIZE')
+LEDGER = Path('/var/lib/lab-ram-guard')
+
+_RE_MEM_MIB = re.compile(r'[0-9]+M')
+_RE_JOB_ID = re.compile(r'[1-9][0-9]{0,8}')
+_RE_USER_ACCT = re.compile(r'(?:u_[a-z0-9._-]+|lab)')
+_RE_MANAGED_GPU = re.compile(r'gres/(?:gpu(?::[a-zA-Z0-9_]+)?:[1-9][0-9]*|shard:[1-9][0-9]*)')
+_RE_DISPATCH_PREFIX = re.compile(r'^LAB_OWNER=[a-zA-Z0-9._-]+;LAB_TARGET=[a-zA-Z0-9._-]+;')
+_RE_ELASTIC_COMMENT = re.compile(
+    r'(?:LAB_OWNER=[a-zA-Z0-9._-]+;LAB_TARGET=[a-zA-Z0-9._-]+;)?'
+    r'LAB_MODE=(?:pin|auto);LAB_MPS=[01];LAB_VRAM=[0-9]{1,3};(?:LAB_GPUS=[1-9][0-9]?;)?'
+    r'(?:LAB_TIER=[012];|(?=LAB_AUTO=1;LAB_KEY=[0-9a-f]{32};))'
+    r'(?:LAB_AUTO=[01];LAB_KEY=[0-9a-f]{32};)?LAB_RAM=E[12];'
+)
+_RE_NODE_STATE = re.compile(r'\bState=(\S+)')
+_RE_CONF_MEM = re.compile(r'(?:^|\s)(NodeName|RealMemory)=([^\s]+)')
+_RE_TASK_DIR = re.compile(r'task_[0-9]+')
 
 
 def read(p):
@@ -35,6 +55,10 @@ def cmd(*args):
     return subprocess.check_output(args, text=True, timeout=5, stderr=subprocess.DEVNULL)
 
 
+def _is_v1():
+    return not (CG / 'cgroup.controllers').exists()
+
+
 def joblist(n, reservations=None):
     raw = cmd(
         BIN + 'squeue',
@@ -52,44 +76,32 @@ def joblist(n, reservations=None):
         if line.count('|') < 10:
             continue
         j, uid, node, mem, cpu, acct, start, submit, gpu, state, comment = line.split('|', 10)
+        mem_is_mib = bool(_RE_MEM_MIB.fullmatch(mem))
         if reservations is not None and node == n and uid.isdigit() and j.isdigit():
-            if re.fullmatch('[0-9]+M', mem):
-                reservations[j] = (uid, int(mem[:-1]) * M)
-            else:
-                reservations[j] = (uid, 2**62)
+            reservations[j] = (uid, int(mem[:-1]) * M) if mem_is_mib else (uid, 2**62)
         if (
-            not re.fullmatch('[1-9][0-9]{0,8}', j)
+            not _RE_JOB_ID.fullmatch(j)
             or not uid.isdigit()
             or node != n
-            or not re.fullmatch('u_[a-z0-9._-]+', acct)
-        ):
-            continue
-        if state not in ('R', 'ST') or not re.fullmatch(
-            r'gres/(?:gpu(?::[a-zA-Z0-9_]+)?:1|shard:[1-9][0-9]*)', gpu
-        ):
-            continue
-        if (
-            not re.fullmatch(r'[0-9]+M', mem)
+            or not _RE_USER_ACCT.fullmatch(acct)
+            or state not in ('R', 'ST')
+            or not mem_is_mib
             or not comment.endswith((';LAB_RAM=E1;', ';LAB_RAM=E2;'))
             or 'LEGACY_HOLD' in comment
+            or not _RE_MANAGED_GPU.fullmatch(gpu)
         ):
             continue
         if uid == '@@DISPATCH_UID@@':
-            if not re.match(r'^LAB_OWNER=[a-zA-Z0-9._-]+;LAB_TARGET=[a-zA-Z0-9._-]+;', comment):
+            if not _RE_DISPATCH_PREFIX.match(comment):
                 continue
-        elif int(uid) < 1000 or int(uid) >= 60000:
+        elif acct == 'lab' or not 1000 <= int(uid) < 60000:
             continue
         try:
             t = int(datetime.datetime.fromisoformat(start).timestamp())
             sub = int(datetime.datetime.fromisoformat(submit).timestamp())
         except ValueError:
             continue
-        if not re.fullmatch(
-            r'(?:LAB_OWNER=[a-zA-Z0-9._-]+;LAB_TARGET=[a-zA-Z0-9._-]+;)?LAB_MODE=(?:pin|auto);LAB_MPS=[01];LAB_VRAM=[0-9]{1,2};(?:LAB_TIER=[012];|(?=LAB_AUTO=1;LAB_KEY=[0-9a-f]{32};))(?:LAB_AUTO=[01];LAB_KEY=[0-9a-f]{32};)?LAB_RAM=E[12];',
-            comment,
-        ):
-            continue
-        if sub < CUTOVER or t < sub:
+        if sub < CUTOVER or t < sub or not _RE_ELASTIC_COMMENT.fullmatch(comment):
             continue
         req = int(mem[:-1]) * M
         if req < 1:
@@ -102,24 +114,29 @@ def joblist(n, reservations=None):
             req=req,
             state=state,
             node=n,
-            stage=comment.endswith(";LAB_RAM=E2;"),
+            stage=comment.endswith(';LAB_RAM=E2;'),
         )
     return out
 
 
 def pressure():
-    v = {
-        x.split(':')[0]: int(x.split()[1]) * 1024
-        for x in Path('/proc/meminfo').read_text().splitlines()
-        if x.startswith(('MemTotal:', 'MemAvailable:'))
-    }
+    total = avail = 0
+    with open('/proc/meminfo', 'r', encoding='utf-8') as mf:
+        for line in mf:
+            if line.startswith('MemTotal:'):
+                total = int(line.split()[1]) * 1024
+            elif line.startswith('MemAvailable:'):
+                avail = int(line.split()[1]) * 1024
+            if total and avail:
+                break
     psi = {}
     try:
         for l in Path('/proc/pressure/memory').read_text().splitlines():
-            psi[l.split()[0]] = float(l.split()[1].split('=')[1])
+            parts = l.split()
+            psi[parts[0]] = float(parts[1].split('=')[1])
     except (OSError, ValueError, IndexError):
         pass
-    return v['MemTotal'], v['MemAvailable'], psi.get('some', 0), psi.get('full', 0)
+    return total, avail, psi.get('some', 0), psi.get('full', 0)
 
 
 def classify(total, avail, some, full):
@@ -132,8 +149,9 @@ def classify(total, avail, some, full):
     return 'ok'
 
 
-def locate(j, x):
-    v1 = not (CG / 'cgroup.controllers').exists()
+def locate(j, x, v1=None):
+    if v1 is None:
+        v1 = _is_v1()
     if v1:
         root = CG / 'memory' / 'slurm' / ('uid_' + x['uid']) / ('job_' + j)
         return root, root / 'step_batch', True
@@ -146,14 +164,11 @@ def values(root, v1):
     used = int((root / ('memory.usage_in_bytes' if v1 else 'memory.current')).read_text())
     cache = int(stat.get('total_cache' if v1 else 'file', 0))
     locked = (
-        sum(int(stat.get(('total_' if v1 else '') + k, 0)) for k in ('shmem', 'dirty', 'writeback'))
+        sum(int(stat.get('total_' + k, 0)) for k in ('shmem', 'dirty', 'writeback'))
         if v1
         else sum(int(stat.get(k, 0)) for k in ('shmem', 'file_dirty', 'file_writeback'))
     )
     return max(0, used - max(0, cache - locked))
-
-
-PAGE = os.sysconf('SC_PAGE_SIZE')
 
 
 def manual_limit(req):
@@ -168,18 +183,17 @@ def next_cap(cap, x):
 
 # Both manual (E1) and automatic (E2) jobs now grow only as needed.
 # Slurm reservations stay unchanged. Existing caps are never lowered by the loop.
-import threading
-
 inventory = None
 summary = {}
+wake = threading.Event()
 
 
 def read_cap(root, v1):
     return int((root / ('memory.limit_in_bytes' if v1 else 'memory.max')).read_text())
 
 
-def install_cap(j, x, old, new, apply):
-    root, step, v1 = locate(j, x)
+def install_cap(j, x, old, new, apply, v1=None):
+    root, step, v1 = locate(j, x, v1)
     assert old <= new
     if not apply:
         return
@@ -189,6 +203,7 @@ def install_cap(j, x, old, new, apply):
     child = read_cap(step, v1)
     if read_cap(root, v1) != old or child > old or child < x['req']:
         raise ValueError('limits changed')
+    soft_str = str(((new * 9 // 10) // 4096) * 4096)
     for d in (root, step):
         v = read_cap(d, v1)
         if v > new:
@@ -197,13 +212,13 @@ def install_cap(j, x, old, new, apply):
             (d / mx).write_text(str(new))
         if read_cap(d, v1) != new:
             raise OSError('limit readback')
-        soft = ((new * 9 // 10) // 4096) * 4096
-        if (d / hi).read_text().strip() != str(soft):
-            (d / hi).write_text(str(soft))
+        if (d / hi).read_text().strip() != soft_str:
+            (d / hi).write_text(soft_str)
 
 
 def account(now, total, avail, level, reservations, eligible, prior, apply):
     allocated = sum(v[1] for v in reservations.values()) // M
+    v1 = _is_v1()
     fast = False
     queue = []
     jobs = {}
@@ -211,7 +226,7 @@ def account(now, total, avail, level, reservations, eligible, prior, apply):
         if j not in eligible:
             continue
         x = eligible[j]
-        root, step, v1 = locate(j, x)
+        root, _, _ = locate(j, x, v1)
         try:
             cap = read_cap(root, v1)
             use = values(root, v1)
@@ -246,7 +261,7 @@ def account(now, total, avail, level, reservations, eligible, prior, apply):
                 waiting = True
                 row['waiting'] = True
         try:
-            install_cap(j, row, cap, new, apply)
+            install_cap(j, row, cap, new, apply, v1)
             row.update(hard=new, soft=(new * 9 // 10) // PAGE * PAGE)
             if new > cap and apply:
                 log('RAM growth', j, cap // M, '->', new // M, 'MiB')
@@ -288,15 +303,8 @@ def growth_loop():
         wake.clear()
 
 
-wake = threading.Event()
-
-
 def local_set():
-    pat = (
-        'system.slice/slurmstepd.scope/job_*'
-        if (CG / 'cgroup.controllers').exists()
-        else 'memory/slurm/uid_*/job_*'
-    )
+    pat = 'memory/slurm/uid_*/job_*' if _is_v1() else 'system.slice/slurmstepd.scope/job_*'
     return {p.name for p in CG.glob(pat)}
 
 
@@ -323,7 +331,7 @@ def state_of(n):
     line = cmd(BIN + 'scontrol', 'show', 'node', n, '-o')
     if not line.startswith('NodeName=' + n + ' '):
         raise ValueError()
-    return re.search(r'\bState=(\S+)', line)[1], line.partition(' Reason=')[2].split(' [')[0].strip()
+    return _RE_NODE_STATE.search(line)[1], line.partition(' Reason=')[2].split(' [')[0].strip()
 
 
 def protect(n, level, healthy):
@@ -349,20 +357,22 @@ def same(x, y):
 
 
 def victim(jobs):
-    choices = [
-        (x['used'] - x['req'], j)
-        for j, x in jobs.items()
-        if x['state'] in ('R', 'ST') and x['used'] > x['req'] and x['hard'] > x['req']
-    ]
-    return max(choices)[1] if choices else None
-
-
-LEDGER = Path('/var/lib/lab-ram-guard')
+    """Protect cold-start auto-RAM jobs (req <= 4 GiB, used <= 16 GiB) when heavier over-budget jobs exist."""
+    choices = []
+    for j, x in jobs.items():
+        if x['state'] not in ('R', 'ST') or x['used'] <= x['req'] or x['hard'] <= x['req']:
+            continue
+        cold_auto = bool(x.get('stage')) and x['req'] <= 4 * G
+        baseline = COLD_PROTECT_BYTES if cold_auto else x['req']
+        tier = 1 if x['used'] > baseline else 0
+        excess = x['used'] - (baseline if tier else x['req'])
+        choices.append((tier, excess, x['used'], j))
+    return max(choices)[3] if choices else None
 
 
 def configured():
     for line in Path('/etc/slurm/slurm.conf').read_text().splitlines():
-        fields = dict(re.findall(r'(?:^|\s)(NodeName|RealMemory)=([^\s]+)', line))
+        fields = dict(_RE_CONF_MEM.findall(line))
         if fields.get('NodeName') == LOCAL and fields.get('RealMemory', '').isdigit():
             return int(fields['RealMemory'])
     raise ValueError('missing local RealMemory')
@@ -380,14 +390,15 @@ def identity(root, step):
 
 def candidates(items, anchors):
     out = {}
+    v1 = _is_v1()
     for j, x in items.items():
-        if not re.fullmatch('[1-9][0-9]{0,8}', j) or x['node'] != LOCAL or x['submit'] < CUTOVER:
+        if not _RE_JOB_ID.fullmatch(j) or x['node'] != LOCAL or x['submit'] < CUTOVER:
             continue
-        if not re.fullmatch('u_[a-z0-9._-]+', x['account']) or not (
+        if not _RE_USER_ACCT.fullmatch(x['account']) or not (
             x['uid'] == '@@DISPATCH_UID@@' or 1000 <= int(x['uid']) < 60000
         ):
             continue
-        root, step, v1 = locate(j, x)
+        root, step, _ = locate(j, x, v1)
         try:
             if identity(root, step) != anchors.get(j):
                 continue
@@ -401,20 +412,21 @@ def candidates(items, anchors):
     return out
 
 
-def signal_v1(step, anchor, verify):
-    # Ada has cgroup v1 and Python 3.8. Use pinned process handles, never
-    # a numeric kill against a potentially recycled PID. Skip the step daemon.
-    import ctypes, signal
+def _open_step_pidfds(step, v1):
+    """Pin non-root user process descriptors in the step subtree using pidfd_open on x86_64."""
+    import ctypes
 
     if os.uname().machine != 'x86_64':
-        raise RuntimeError('pidfd unavailable')
+        return None, []
     libc = ctypes.CDLL(None, use_errno=True)
-    tasks = []
+    fds = []
     try:
         for d in step.glob('task_*'):
-            if not re.fullmatch(r'task_[0-9]+', d.name) or d.is_symlink():
+            if not _RE_TASK_DIR.fullmatch(d.name) or d.is_symlink():
                 continue
-            group = '/' + str(d.relative_to(CG / 'memory'))
+            expected_group = (
+                '/' + str(d.relative_to(CG / 'memory')) if v1 else '/' + str(d.relative_to(CG))
+            )
             for p in (d / 'cgroup.procs').read_text().split():
                 if not p.isdigit() or int(p) < 2:
                     continue
@@ -425,20 +437,89 @@ def signal_v1(step, anchor, verify):
                     proc = Path('/proc') / p
                     if proc.stat().st_uid == 0:
                         continue
-                    if not any(
-                        'memory' in v[1].split(',') and v[2] == group
-                        for v in (l.split(':', 2) for l in (proc / 'cgroup').read_text().splitlines())
-                    ):
+                    lines = (proc / 'cgroup').read_text().splitlines()
+                    matched = (
+                        any(
+                            'memory' in v[1].split(',') and v[2] == expected_group
+                            for v in (l.split(':', 2) for l in lines)
+                        )
+                        if v1
+                        else any(l.partition('::')[2] == expected_group for l in lines)
+                    )
+                    if not matched:
                         continue
-                    tasks.append(fd)
+                    fds.append(fd)
                     fd = -1
                 except FileNotFoundError:
                     pass
                 finally:
                     if fd >= 0:
                         os.close(fd)
+    except Exception:
+        for fd in fds:
+            os.close(fd)
+        raise
+    return libc, fds
+
+
+def _step_has_user_procs(step):
+    for d in step.glob('task_*'):
+        if _RE_TASK_DIR.fullmatch(d.name) and not d.is_symlink():
+            try:
+                if (d / 'cgroup.procs').read_text().split():
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _graceful_sigterm_wait(step, v1, anchor_ino, grace_ok):
+    """Offer a short SIGTERM flush window when host RAM is above the hard panic floor."""
+    if grace_ok is None or not grace_ok():
+        return False
+    libc, tasks = _open_step_pidfds(step, v1)
+    if not tasks:
+        return False
+    try:
+        if step.stat().st_ino != anchor_ino:
+            return False
+        sent = 0
+        for fd in tasks:
+            if libc.syscall(424, fd, signal.SIGTERM, 0, 0) == 0:
+                sent += 1
+        if not sent:
+            return False
+        deadline = time.monotonic() + GRACE_SECONDS
+        while time.monotonic() < deadline:
+            time.sleep(0.25)
+            if not _step_has_user_procs(step):
+                return True
+            if not grace_ok():
+                break
+        return not _step_has_user_procs(step)
+    finally:
+        for fd in tasks:
+            os.close(fd)
+
+
+def signal_v1(step, anchor, verify, grace_ok=None):
+    # Ada has cgroup v1 and Python 3.8. Use pinned process handles, never
+    # a numeric kill against a potentially recycled PID. Skip the step daemon.
+    if os.uname().machine != 'x86_64':
+        raise RuntimeError('pidfd unavailable')
+    libc, tasks = _open_step_pidfds(step, True)
+    try:
         if step.stat().st_ino != anchor or not tasks or not verify():
             return False
+    finally:
+        for fd in tasks:
+            os.close(fd)
+    if _graceful_sigterm_wait(step, True, anchor, grace_ok):
+        return True
+    libc, tasks = _open_step_pidfds(step, True)
+    try:
+        if step.stat().st_ino != anchor or not tasks:
+            return True
         sent = 0
         for fd in tasks:
             if libc.syscall(424, fd, signal.SIGKILL, 0, 0) == 0:
@@ -449,17 +530,21 @@ def signal_v1(step, anchor, verify):
             os.close(fd)
 
 
-def terminate_user(j, x, anchor, verify):
+def terminate_user(j, x, anchor, verify, grace_ok=None):
     root, step, v1 = locate(j, x)
     if identity(root, step) != anchor:
         return False
     if v1:
-        return signal_v1(step, anchor[1], verify)
+        return signal_v1(step, anchor[1], verify, grace_ok=grace_ok)
     # Pin the exact user group before the last pressure and identity check.
     fd = os.open(step / 'cgroup.kill', os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         if identity(root, step) != anchor or not verify():
             return False
+        if _graceful_sigterm_wait(step, False, anchor[1], grace_ok):
+            return True
+        if identity(root, step) != anchor:
+            return True
         return os.write(fd, b'1') == 1
     finally:
         os.close(fd)
@@ -510,9 +595,13 @@ def emergency(inv):
         log('host OOM selected', json.dumps(marker, sort_keys=True))
         return True
 
-    if terminate_user(j, x, anchors[j], verify):
+    def grace_ok():
+        total, avail, some, full = pressure()
+        return avail >= HARD_KILL_AVAIL and classify(total, avail, some, full) == 'critical'
+
+    if terminate_user(j, x, anchors[j], verify, grace_ok=grace_ok):
         last_action = (j, anchors[j], time.monotonic())
-        log('host OOM SIGKILL', json.dumps(marker, sort_keys=True))
+        log('host OOM terminated', json.dumps(marker, sort_keys=True))
         save(LEDGER / (j + '-' + str(x['start']) + '.json'), marker)
 
 
@@ -541,10 +630,11 @@ def sample(before, apply=True):
     reservations = {}
     eligible = joblist(LOCAL, reservations)
     if apply:
+        v1 = _is_v1()
         anchors = {}
         for j, x in eligible.items():
             try:
-                anchors[j] = identity(*locate(j, x)[:2])
+                anchors[j] = identity(*locate(j, x, v1)[:2])
             except OSError:
                 pass
         changed = not inventory or inventory[1:] != (reservations, eligible, anchors)

@@ -11,10 +11,30 @@ except Exception:
     pass
 SLURMD_BIN = "/opt/lab-slurm/25.11.9/sbin/slurmd"
 GRES_MAP_CACHE = Path("/run/lab-slurmd-gres-map.json")
+BINDINGS_PATH = Path("/etc/slurm/user_bindings.json")
+
+_RE_GPU_UUID = re.compile(r"GPU UUID:\s*(\S+)")
+_RE_DEV_MINOR = re.compile(r"Device Minor:\s*(\d+)")
+_RE_GRES_FILE = re.compile(r"\bFile=(/dev/nvidia\d+)")
+_RE_PEER_NAME = re.compile(r"[a-zA-Z0-9_-]+")
+_RE_PPID = re.compile(r"^PPid:\s*(\d+)", re.M)
+_RE_JOB_CGROUP = re.compile(r"job_(\d+)")
 
 
 def run_cmd(cmd, timeout=8):
     return subprocess.check_output(cmd, text=True, timeout=timeout).strip()
+
+
+def _atomic_write_json(target_dir, name, obj, mode=0o644):
+    fd, tmp = tempfile.mkstemp(dir=str(target_dir), prefix=f".{name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+        os.chmod(tmp, mode)
+        os.replace(tmp, target_dir / f"{name}.json")
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
 
 
 def load_minor_to_uuid():
@@ -23,8 +43,8 @@ def load_minor_to_uuid():
     for p in sorted(Path("/proc/driver/nvidia/gpus").glob("*/information")):
         try:
             txt = p.read_text(encoding="utf-8", errors="ignore")
-            m_u = re.search(r"GPU UUID:\s*(\S+)", txt)
-            m_d = re.search(r"Device Minor:\s*(\d+)", txt)
+            m_u = _RE_GPU_UUID.search(txt)
+            m_d = _RE_DEV_MINOR.search(txt)
             if m_u and m_d:
                 m2u[f"/dev/nvidia{m_d.group(1)}"] = m_u.group(1).strip()
         except Exception:
@@ -61,7 +81,7 @@ def sync_slurmd_gres_map_as_root():
         for ln in combined.splitlines():
             if "Gres Name=gpu " not in ln:
                 continue
-            m_f = re.search(r"\bFile=(/dev/nvidia\d+)", ln)
+            m_f = _RE_GRES_FILE.search(ln)
             if m_f:
                 dev_f = m_f.group(1)
                 uuid = m2u.get(dev_f)
@@ -159,7 +179,7 @@ def sync_cluster_telemetry_as_root(node_name):
         except OSError:
             pass
     for peer_n, peer_d in merged.items():
-        if peer_n == node_name or not re.fullmatch(r"[a-zA-Z0-9_-]+", peer_n):
+        if peer_n == node_name or not _RE_PEER_NAME.fullmatch(peer_n):
             continue
         dst = RUN_OUT_DIR / f"{peer_n}.json"
         try:
@@ -169,15 +189,7 @@ def sync_cluster_telemetry_as_root(node_name):
                     continue
         except Exception:
             pass
-        fd, tmp = tempfile.mkstemp(dir=str(RUN_OUT_DIR), prefix=f".{peer_n}.")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(peer_d, f)
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, dst)
-        finally:
-            if os.path.exists(tmp):
-                os.unlink(tmp)
+        _atomic_write_json(RUN_OUT_DIR, peer_n, peer_d)
 
 
 if len(sys.argv) >= 2 and sys.argv[1] == "--sync-gres-map":
@@ -188,13 +200,51 @@ if len(sys.argv) >= 3 and sys.argv[1] == "--sync-cluster":
     sys.exit(0)
 
 
+# Snapshot local passwd & user_bindings once per probe tick to avoid repeated NSS / disk scans.
+_pw_by_uid = {}
+_human_by_gid = {}
+user_uids = {}
+try:
+    for _entry in pwd.getpwall():
+        _pw_by_uid[_entry.pw_uid] = _entry.pw_name
+        if 1000 <= _entry.pw_uid < 60000:
+            user_uids[_entry.pw_name] = _entry.pw_uid
+            if not _entry.pw_name.startswith("_"):
+                _human_by_gid.setdefault(_entry.pw_gid, []).append(_entry)
+    for _cands in _human_by_gid.values():
+        _cands.sort(key=lambda x: x.pw_uid)
+except Exception:
+    pass
+
+_bound_gid_to_user = {}
+try:
+    if BINDINGS_PATH.exists():
+        _busers = json.loads(BINDINGS_PATH.read_text(encoding="utf-8")).get("users") or {}
+        for _nmap in _busers.values():
+            if isinstance(_nmap, dict):
+                _ninfo = _nmap.get(NODE)
+                if isinstance(_ninfo, dict) and _ninfo.get("user") and "gid" in _ninfo:
+                    _bound_gid_to_user.setdefault(int(_ninfo["gid"]), str(_ninfo["user"]))
+except Exception:
+    pass
+
+
+def _uid_name(uid):
+    name = _pw_by_uid.get(uid)
+    if name is not None:
+        return name
+    name = pwd.getpwuid(uid).pw_name
+    _pw_by_uid[uid] = name
+    return name
+
+
 def resolve_real_user(pid, st):
     # Walk up to 6 ancestor PIDs for a human UID (1000..59999) when running under _labmps
     cur = pid
     for _ in range(6):
         try:
             status_txt = Path(f"/proc/{cur}/status").read_text(errors="ignore")
-            m = re.search(r"^PPid:\s*(\d+)", status_txt, re.M)
+            m = _RE_PPID.search(status_txt)
             if not m:
                 break
             ppid = int(m.group(1))
@@ -202,44 +252,25 @@ def resolve_real_user(pid, st):
                 break
             pst = Path(f"/proc/{ppid}").stat()
             if 1000 <= pst.st_uid < 60000:
-                return pwd.getpwuid(pst.st_uid).pw_name
+                return _uid_name(pst.st_uid)
             cur = ppid
         except Exception:
             break
     try:
         if 1000 <= st.st_gid < 60000:
-            bp = Path("/etc/slurm/user_bindings.json")
-            if bp.exists():
-                try:
-                    busers = json.loads(bp.read_text(encoding="utf-8")).get("users") or {}
-                    for _pri, nmap in busers.items():
-                        if isinstance(nmap, dict):
-                            ninfo = nmap.get(NODE)
-                            if (
-                                isinstance(ninfo, dict)
-                                and int(ninfo.get("gid", -1)) == st.st_gid
-                                and ninfo.get("user")
-                            ):
-                                return str(ninfo["user"])
-                except Exception:
-                    pass
+            bound_user = _bound_gid_to_user.get(st.st_gid)
+            if bound_user:
+                return bound_user
             gr_name = ""
             try:
                 gr_name = grp.getgrgid(st.st_gid).gr_name
             except Exception:
                 pass
-            pw_cands = [
-                pw
-                for pw in pwd.getpwall()
-                if pw.pw_gid == st.st_gid
-                and 1000 <= pw.pw_uid < 60000
-                and not pw.pw_name.startswith("_")
-            ]
+            pw_cands = _human_by_gid.get(st.st_gid, ())
             if pw_cands:
                 for pw in pw_cands:
                     if gr_name and pw.pw_name == gr_name:
                         return pw.pw_name
-                pw_cands.sort(key=lambda x: x.pw_uid)
                 return pw_cands[0].pw_name
             if gr_name:
                 return gr_name
@@ -358,11 +389,11 @@ if smi_ok:
                 cg = Path(f"/proc/{pid}/cgroup").read_text(errors="ignore")
                 if "slurm" in cg or "slurmd" in cg:
                     is_slurm = True
-                jm = re.search(r"job_(\d+)", cg)
+                jm = _RE_JOB_CGROUP.search(cg)
                 if jm:
                     job_id = jm.group(1)
                 st = Path(f"/proc/{pid}").stat()
-                user = pwd.getpwuid(st.st_uid).pw_name
+                user = _uid_name(st.st_uid)
                 if user == "_labmps":
                     user = resolve_real_user(pid, st)
             except Exception:
@@ -420,15 +451,6 @@ for g in gpus:
         active_leg = leg if (leg and (leg_mib >= 2560.0 or g.get("util_gpu", 0.0) >= 5.0)) else []
     g["has_cg"] = any("G" in str(x.get("type", "")) for x in (slr + active_leg))
 
-# Also record local user->uid map so lab-submit can filter UID-compatible nodes automatically
-user_uids = {}
-try:
-    for entry in pwd.getpwall():
-        if 1000 <= entry.pw_uid < 60000:
-            user_uids[entry.pw_name] = entry.pw_uid
-except Exception:
-    pass
-
 cpu_total = os.cpu_count() or 1
 try:
     cpu_load1 = round(os.getloadavg()[0], 2)
@@ -436,11 +458,14 @@ except Exception:
     cpu_load1 = 0.0
 mem_total_gib, mem_avail_gib = 0.0, 0.0
 try:
-    for ln in Path("/proc/meminfo").read_text().splitlines():
-        if ln.startswith("MemTotal:"):
-            mem_total_gib = round(float(ln.split()[1]) / (1024.0 * 1024.0), 1)
-        elif ln.startswith("MemAvailable:"):
-            mem_avail_gib = round(float(ln.split()[1]) / (1024.0 * 1024.0), 1)
+    with open("/proc/meminfo", "r", encoding="utf-8") as _mf:
+        for ln in _mf:
+            if ln.startswith("MemTotal:"):
+                mem_total_gib = round(float(ln.split()[1]) / (1024.0 * 1024.0), 1)
+            elif ln.startswith("MemAvailable:"):
+                mem_avail_gib = round(float(ln.split()[1]) / (1024.0 * 1024.0), 1)
+            if mem_total_gib and mem_avail_gib:
+                break
 except Exception:
     pass
 
@@ -465,7 +490,8 @@ payload = {
 def host_metrics(previous):
     result = {"sampled_at": time.time(), "disks": {}}
     try:
-        ticks = [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+        with open("/proc/stat", "r", encoding="utf-8") as sf:
+            ticks = [int(x) for x in sf.readline().split()[1:9]]
         total, idle = sum(ticks), ticks[3] + ticks[4]
         result["cpu_ticks"] = [total, idle]
         prev = (previous or {}).get("host_metrics") or {}
@@ -478,12 +504,28 @@ def host_metrics(previous):
     except (OSError, ValueError, TypeError, IndexError, AttributeError):
         pass
     data_path = @@MOUNTS@@.get(NODE)
+    devices = {}
+    if NODE in @@NO_POOL_NODES@@:
+        try:
+            for line in Path("/proc/self/mountinfo").read_text().splitlines():
+                left, right = line.split(" - ", 1)
+                mount = left.split()[4]
+                source = right.split()[1]
+                if (mount == "/" or mount == data_path) and source.startswith("/dev/"):
+                    devices[mount] = Path(source).name
+        except (OSError, IndexError, ValueError):
+            pass
+    root_dev = None
+    try:
+        root_dev = os.stat("/").st_dev
+    except OSError:
+        pass
     for key, path in (("system", "/"), ("data", data_path)):
         try:
             if not path:
                 continue
             sv = os.statvfs(path)
-            if key == "data" and os.stat(path).st_dev == os.stat("/").st_dev:
+            if key == "data" and root_dev is not None and os.stat(path).st_dev == root_dev:
                 continue
             if sv.f_blocks > 0:
                 result["disks"][key] = dict(
@@ -492,6 +534,8 @@ def host_metrics(previous):
                     used=(sv.f_blocks - sv.f_bfree) * sv.f_frsize,
                     available=sv.f_bavail * sv.f_frsize,
                 )
+                if path in devices:
+                    result["disks"][key]["device"] = devices[path]
         except OSError:
             pass
     return result
@@ -514,18 +558,6 @@ try:
         payload["storage"] = storage
 except (OSError, KeyError, TypeError, ValueError):
     pass
-
-
-def _atomic_write_json(target_dir, name, obj):
-    fd, tmp = tempfile.mkstemp(dir=str(target_dir), prefix=f".{name}.")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(obj, f)
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, target_dir / f"{name}.json")
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
 
 
 _atomic_write_json(RUN_OUT_DIR, NODE, payload)

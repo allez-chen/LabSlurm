@@ -9,6 +9,7 @@ try:
 except ImportError:
     trace = None
 phase = 'dispatch'
+MAX_QUEUE_HORIZON = 30 * 86400
 
 
 def mark(stage, reason='ok'):
@@ -53,20 +54,25 @@ def main():
             sys.exit("invalid dispatch format")
     else:
         req = json.loads(base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8"))
-    phase = 'expired'
-    if time.time() > float(req.get("exp", 0)):
-        sys.stderr.write("lab-dispatch-suid: dispatch token expired\n")
-        sys.exit(1)
 
     phase = 'node'
     local_node = os.environ.get("SLURMD_NODENAME", "")
     if req.get('v') == 2:
         sys.path.insert(0, '/opt/lab-slurm/bin')
         import lab_edit
-        job = os.environ.get('SLURM_JOB_ID','')
+
+        job = os.environ.get('SLURM_JOB_ID', '')
         # Only an authenticated amendment to this exact sealed job may
-        # replace placement. A mismatched amendment must never launch.
-        lab_edit.apply_edit(req, lab_edit.admin(job), job, local_node, key, sig_hex)
+        # replace placement or extend the active pending queue horizon.
+        admin_token = lab_edit.admin(job)
+        lab_edit.apply_edit(req, admin_token, job, local_node, key, sig_hex)
+        if admin_token.startswith(lab_edit.PREFIX):
+            req['exp'] = max(float(req.get('exp', 0)), time.time() + MAX_QUEUE_HORIZON)
+
+    phase = 'expired'
+    if time.time() > float(req.get("exp", 0)):
+        sys.stderr.write("lab-dispatch-suid: dispatch token expired\n")
+        sys.exit(1)
     targets = req.get("targets")
     if isinstance(targets, dict) and targets:
         if not local_node or local_node not in targets:

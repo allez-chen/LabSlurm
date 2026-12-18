@@ -1,0 +1,1410 @@
+"""Hidden cluster operations & administration console (/admin) for authorized operators."""
+
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import syslog
+import threading
+import time
+from urllib.parse import quote
+
+ROUTE = "/admin"
+TABS = ("overview", "nodes", "jobs", "accounts", "system")
+AUDIT_PATH = Path("/var/lib/slurm/lab_admin_audit.jsonl")
+VRAM_LOAN_SINCE = Path("/etc/slurm/lab-vram-loans.since")
+VRAM_LOAN_MAX = Path("/etc/slurm/lab-vram-loans.max-shards")
+CUDA_HOOK_MODE = Path("/etc/slurm/cuda_hook_mode")
+RELEASE_PAUSED = Path("/var/lib/lab-release/paused")
+GPU_HOLDS_DIR = Path("/run/lab-gpu-holds")
+AUTO_DIR = Path("/var/lib/lab-auto")
+POOL_BALANCER_BIN = "/opt/lab-slurm/bin/lab-pool-balancer.py"
+
+_AUDIT_LOCK = threading.Lock()
+_RE_JOB_ID = re.compile(r"^[1-9][0-9]{0,8}$")
+_RE_ACCT = re.compile(r"^u_[a-z0-9._-]{1,31}$")
+_RE_WALLTIME = re.compile(r"^(?:\d+-)?\d{1,2}(?::\d{2}(?::\d{2})?)?$")
+_RE_CTRL_CHARS = re.compile(r"[\x00-\x1f\x7f]+")
+
+CORE_UNITS = (
+    ("slurmctld.service", "Slurm 主调度控制器"),
+    ("slurmdbd.service", "SlurmDBD 记账数据库服务"),
+    ("lab-ha-sync.timer", "主备 HA 状态同步定时器"),
+    ("lab-auto-learn.timer", "弹性画像与等待分片学习"),
+    ("lab-pool-balancer.timer", "三池写入均衡巡检定时器"),
+    ("lab-pool-pressure.timer", "存储池水位压力保护定时器"),
+    ("lab-release.timer", "GitHub 签名版本自动同步"),
+)
+
+ADMIN_CSS = """
+.adm-badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;letter-spacing:.03em;background:var(--violet-bg);color:var(--violet-fg);border:1px solid var(--violet-border)}
+.adm-grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px;margin-bottom:14px}
+.adm-grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:14px}
+.adm-grid-3>.panel,.adm-grid-2>.panel{margin-bottom:0}
+@media(max-width:980px){.adm-grid-3,.adm-grid-2{grid-template-columns:1fr}}
+.adm-kv{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid var(--border-subtle);font-size:12.5px}
+.adm-kv:last-child{border-bottom:none}
+.adm-kv-k{color:var(--text-secondary)}
+.adm-kv-v{color:var(--text-primary);font-weight:500;text-align:right}
+.adm-inline-form{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0}
+.adm-input-sm{height:28px;padding:0 8px;border-radius:5px;border:1px solid var(--border-default);background:var(--bg-subtle);color:var(--text-primary);font-size:12px;min-width:0}
+.adm-input-sm:focus{outline:none;border-color:var(--accent)}
+.adm-btn-sm{height:28px;padding:0 10px;font-size:12px;border-radius:5px}
+.adm-alert-list{display:flex;flex-direction:column;gap:8px}
+.adm-alert-item{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:6px;border:1px solid var(--border-subtle);background:var(--bg-subtle);font-size:12.5px}
+.adm-alert-item.warn{border-left:3px solid var(--warn-dot)}
+.adm-alert-item.err{border-left:3px solid var(--err-dot)}
+.adm-alert-item.ok{border-left:3px solid var(--ok-dot)}
+.adm-filter-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 16px;border-bottom:1px solid var(--border-subtle);background:var(--bg-surface)}
+.adm-code-box{max-height:240px;overflow:auto;margin:0;font-size:11.5px}
+.adm-muted{color:var(--text-muted);font-size:12px}
+.adm-modal-mask{position:fixed;inset:0;z-index:90;background:rgba(0,0,0,0.58);backdrop-filter:blur(3px);display:none;align-items:center;justify-content:center;padding:16px}
+.adm-modal-mask.open{display:flex}
+.adm-modal{width:100%;max-width:420px;background:var(--bg-surface);border:1px solid var(--border-strong);border-radius:10px;padding:18px 20px;box-shadow:0 16px 40px rgba(0,0,0,0.45)}
+.adm-modal-title{margin:0 0 8px;font-size:14.5px;font-weight:600;color:var(--text-primary)}
+.adm-modal-desc{margin:0 0 16px;font-size:12.5px;color:var(--text-secondary);line-height:1.6}
+.adm-modal-acts{display:flex;justify-content:flex-end;gap:8px}
+""".strip()
+
+
+ADMIN_MODAL_HTML = """
+<div class="adm-modal-mask" id="adm-confirm-mask" role="dialog" aria-modal="true" aria-labelledby="adm-confirm-title">
+  <div class="adm-modal">
+    <h3 class="adm-modal-title" id="adm-confirm-title">确认执行高危运维操作</h3>
+    <p class="adm-modal-desc" id="adm-confirm-msg"></p>
+    <div class="adm-modal-acts">
+      <button type="button" class="btn btn-secondary adm-btn-sm" id="adm-confirm-cancel">取消</button>
+      <button type="button" class="btn btn-danger adm-btn-sm" id="adm-confirm-ok">确认执行</button>
+    </div>
+  </div>
+</div>
+<script>
+(function(){
+  var mask=document.getElementById('adm-confirm-mask'),msg=document.getElementById('adm-confirm-msg'),
+      btnOk=document.getElementById('adm-confirm-ok'),btnNo=document.getElementById('adm-confirm-cancel'),
+      pendingForm=null;
+  if(!mask)return;
+  document.addEventListener('submit',function(ev){
+    var f=ev.target;
+    if(!f||!f.getAttribute)return;
+    var promptTxt=f.getAttribute('data-adm-confirm');
+    if(promptTxt&&!f.dataset.confirmed){
+      ev.preventDefault();
+      pendingForm=f;
+      msg.textContent=promptTxt;
+      mask.classList.add('open');
+    }
+  });
+  btnNo.addEventListener('click',function(){mask.classList.remove('open');pendingForm=null;});
+  mask.addEventListener('click',function(ev){if(ev.target===mask){mask.classList.remove('open');pendingForm=null;}});
+  btnOk.addEventListener('click',function(){
+    if(pendingForm){
+      var f=pendingForm;pendingForm=null;
+      mask.classList.remove('open');
+      f.dataset.confirmed='1';
+      f.submit();
+    }
+  });
+})();
+</script>
+""".strip()
+
+
+def clean_tab(raw):
+    t = str(raw or "").strip().lower()
+    return t if t in TABS else "overview"
+
+
+def _clean_reason(raw, max_len=96):
+    s = _RE_CTRL_CHARS.sub(" ", str(raw or "")).strip()
+    return s[:max_len]
+
+
+def _fmt_ts(ts):
+    try:
+        v = float(ts)
+        if v <= 0:
+            return "—"
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(v))
+    except (TypeError, ValueError, OSError):
+        return "—"
+
+
+def _fmt_age(ts, now=None):
+    try:
+        v = float(ts)
+        if v <= 0:
+            return "未知"
+        diff = max(0, int((now or time.time()) - v))
+        if diff < 60:
+            return f"{diff}s 前"
+        if diff < 3600:
+            return f"{diff // 60}m 前"
+        if diff < 86400:
+            return f"{diff // 3600}h 前"
+        return f"{diff // 86400}d 前"
+    except (TypeError, ValueError):
+        return "未知"
+
+
+def record_audit(sess, client_ip, action, target, ok, detail=""):
+    entry = {
+        "ts": round(time.time(), 3),
+        "actor": f"{sess.get('login_user', '?')}@{sess.get('login_node', '?')}",
+        "primary": str(sess.get("primary_user", "")),
+        "ip": str(client_ip or ""),
+        "action": str(action),
+        "target": str(target),
+        "ok": bool(ok),
+        "detail": _clean_reason(detail, 200),
+    }
+    line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+    try:
+        syslog.openlog("lab-admin-action", syslog.LOG_PID, syslog.LOG_AUTHPRIV)
+        syslog.syslog(syslog.LOG_NOTICE, line)
+    except Exception:
+        pass
+    with _AUDIT_LOCK:
+        try:
+            AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
+            existing = []
+            if AUDIT_PATH.is_file():
+                existing = AUDIT_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-199:]
+            existing.append(line)
+            tmp = AUDIT_PATH.with_suffix(".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, ("\n".join(existing) + "\n").encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.replace(tmp, AUDIT_PATH)
+        except OSError:
+            pass
+    return entry
+
+
+def read_audit_entries(limit=50):
+    if not AUDIT_PATH.is_file():
+        return []
+    out = []
+    try:
+        lines = AUDIT_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+        for raw in reversed(lines[-limit:]):
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    out.append(obj)
+            except ValueError:
+                continue
+    except OSError:
+        return []
+    return out
+
+
+def _unit_states():
+    names = [u for u, _ in CORE_UNITS]
+    states = {}
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", *names],
+            text=True,
+            capture_output=True,
+            timeout=3,
+            check=False,
+        )
+        lines = (res.stdout or "").splitlines()
+        for idx, (u, _) in enumerate(CORE_UNITS):
+            states[u] = lines[idx].strip() if idx < len(lines) else "unknown"
+    except Exception:
+        for u, _ in CORE_UNITS:
+            states[u] = "unknown"
+    return states
+
+
+def _vram_loan_config():
+    enabled = VRAM_LOAN_SINCE.is_file()
+    max_sh = 1
+    if VRAM_LOAN_MAX.is_file():
+        try:
+            if VRAM_LOAN_MAX.read_text(encoding="utf-8").strip() == "2":
+                max_sh = 2
+        except OSError:
+            pass
+    if not enabled:
+        return "off", "已关闭"
+    return (f"lv{max_sh}", f"已启用 · 最多借 {max_sh} 片 ({max_sh * 4} GiB)")
+
+
+def _cuda_hook_config():
+    try:
+        raw = CUDA_HOOK_MODE.read_text(encoding="utf-8").strip().lower()
+    except OSError:
+        raw = "warn"
+    if raw.startswith("enforce"):
+        return "enforce", "强制阻断 (enforce)"
+    if raw.startswith("off"):
+        return "off", "已关闭 (off)"
+    return "warn", "仅告警提示 (warn)"
+
+
+def _read_gpu_holds(nodes):
+    holds = {}
+    for n in nodes:
+        p = GPU_HOLDS_DIR / f"{n}.json"
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data:
+                holds[n] = data
+            elif isinstance(data, list) and data:
+                holds[n] = {"cards": data}
+        except (OSError, ValueError):
+            continue
+    return holds
+
+
+def _query_slurm_accounts(slurm_bin):
+    """Fetch Fairshare, MaxJobs, and MaxSubmitJobs for u_* accounts from sacctmgr."""
+    info = {}
+    try:
+        res = subprocess.run(
+            [
+                f"{slurm_bin}/sacctmgr",
+                "-n",
+                "-P",
+                "show",
+                "assoc",
+                "format=Account,User,Share,MaxJobs,MaxSubmit",
+            ],
+            text=True,
+            capture_output=True,
+            timeout=4,
+            check=False,
+        )
+        if res.returncode != 0:
+            return info
+        for line in res.stdout.splitlines():
+            parts = line.split("|")
+            if len(parts) < 5:
+                continue
+            acct, user_col, share, max_jobs, max_sub = (x.strip() for x in parts[:5])
+            if not _RE_ACCT.fullmatch(acct):
+                continue
+            # Prefer account-level row (empty User) or _labdispatch association
+            if user_col in ("", "_labdispatch") or acct not in info:
+                cur = info.setdefault(
+                    acct, {"share": "1", "max_jobs": "", "max_submit": "", "frozen": False}
+                )
+                if share.isdigit():
+                    cur["share"] = share
+                if user_col == "" or not cur["max_jobs"]:
+                    cur["max_jobs"] = max_jobs
+                if user_col == "" or not cur["max_submit"]:
+                    cur["max_submit"] = max_sub
+                if max_sub == "0":
+                    cur["frozen"] = True
+    except Exception:
+        pass
+    return info
+
+
+def _write_mode_atomic(path, content, mode=0o644):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+    try:
+        os.write(fd, content.encode("utf-8"))
+    finally:
+        os.close(fd)
+    os.replace(tmp, path)
+
+
+REBOOT_DRAIN = "/opt/lab-slurm/sbin/lab-reboot-drain"
+
+
+def _job_stamp(job):
+    # Reject a stale browser form even when the numeric job ID is recycled.
+    fields = [str(job.get(k, "")) for k in ("id", "submitted", "state", "name", "user", "started")]
+    return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def _confirm_job(slurm_bin, job, stamp, action):
+    jid = str(job["id"])
+    if not stamp or stamp != _job_stamp(job) or not job.get("submitted"):
+        return False
+    result = subprocess.run(
+        [f"{slurm_bin}/squeue", "-h", "-j", jid, "-o", "%i|%V|%t|%S|%u|%j|%k"],
+        text=True, capture_output=True, timeout=5, check=True)
+    rows = result.stdout.splitlines()
+    if len(rows) != 1:
+        return False
+    parts = rows[0].split("|")
+    if len(parts) != 7:
+        return False
+    live_id, submitted, state, start, user, name, comment = parts
+    if user == "_labdispatch":
+        match = re.match(r"^LAB_OWNER=([^;]+);", comment)
+        if not match:
+            return False
+        user = match[1]
+    return (
+        (live_id, submitted, state, user, name) ==
+        (jid, job["submitted"], job["state"], job["user"], job["name"])
+        and state in ("PD", "R", "S", "ST", "CF")
+        and (state == "PD" or start == job.get("started"))
+        and (state == "PD" or action not in ("job_hold", "job_release"))
+        and not name.startswith("legacy-gpu-hold-") and "LEGACY_HOLD=" not in comment
+    )
+
+
+def handle_post(ctx, sess, form, client_ip):
+    """Execute an authenticated admin action and return (tab, ok_msg, err_msg)."""
+    action = str(form.get("action", "")).strip()
+    tab = clean_tab(form.get("tab", "overview"))
+    slurm_bin = ctx["SLURM_BIN"]
+    nodes = list(ctx["NODE_NAMES"])
+    actor = sess.get("login_user", "admin")
+
+    def fail(target, msg):
+        record_audit(sess, client_ip, action or "unknown", target, False, msg)
+        return tab, "", msg
+
+    def succeed(target, msg):
+        record_audit(sess, client_ip, action, target, True, msg)
+        return tab, msg, ""
+
+    if action == "node_state":
+        tab = "nodes"
+        node = str(form.get("node", "")).strip()
+        mode = str(form.get("state_mode", "")).strip()
+        note = _clean_reason(form.get("reason", ""), 80)
+        if node not in nodes:
+            return fail(node, "未知计算节点名称。")
+        if mode == "reboot":
+            cmd = [REBOOT_DRAIN, "start", node]
+            label = f"已启动 {node} 的重启排空流程，请查看主控交接状态。"
+        elif mode == "resume":
+            import lab_drain
+            try:
+                flags, reason = lab_drain.read_nodes()[node]
+            except (KeyError, OSError, RuntimeError, subprocess.SubprocessError):
+                return fail(node, "节点状态无法确认，未恢复。")
+            if lab_drain.is_reboot(flags, reason):
+                if reason != "lab_reboot" or flags & {"REBOOT_REQUESTED", "REBOOT_ISSUED"}:
+                    return fail(node, "请通过原维护流程处理此重启请求。")
+                cmd = [REBOOT_DRAIN, "cancel", node]
+                label = f"已撤销 {node} 的重启排空，请核对主控状态。"
+            else:
+                cmd = [f"{slurm_bin}/scontrol", "update", f"NodeName={node}", "State=RESUME"]
+                label = f"已恢复节点 {node} 正常调度上线。"
+        elif mode in ("drain", "upgrade"):
+            prefix = {
+                "drain": f"admin:{actor} maintenance",
+                "upgrade": f"admin:{actor} nondestructive shard upgrade",
+            }[mode]
+            full_reason = f"{prefix} - {note}" if note else prefix
+            cmd = [
+                f"{slurm_bin}/scontrol",
+                "update",
+                f"NodeName={node}",
+                "State=DRAIN",
+                f"Reason={full_reason}",
+            ]
+            label = f"已将节点 {node} 设为排空状态（{full_reason}）。"
+        else:
+            return fail(node, "不支持的节点状态操作。")
+        try:
+            res = subprocess.run(cmd, text=True, capture_output=True, timeout=120 if cmd[0] == REBOOT_DRAIN else 6, check=False)
+            if res.returncode != 0:
+                return fail(node, f"节点操作失败：{_clean_reason(res.stderr or res.stdout, 140)}")
+            return succeed(node, label)
+        except Exception as exc:
+            return fail(node, f"节点状态更新异常：{type(exc).__name__}")
+
+    if action == "clear_gpu_hold":
+        tab = "nodes"
+        node = str(form.get("node", "")).strip()
+        if node not in nodes:
+            return fail(node, "未知节点。")
+        hold_file = GPU_HOLDS_DIR / f"{node}.json"
+        try:
+            if hold_file.is_file():
+                hold_file.unlink()
+            return succeed(node, f"已清除节点 {node} 的本地 GPU Xid 隔离标记文件（如硬件故障仍存在，探针会自动重新上报）。")
+        except OSError as exc:
+            return fail(node, f"无法移除隔离记录：{exc.strerror or type(exc).__name__}")
+
+    if action in ("job_hold", "job_release", "job_cancel", "job_update"):
+        tab = "jobs"
+        jid = str(form.get("job_id", "")).strip()
+        if not _RE_JOB_ID.fullmatch(jid):
+            return fail(jid, "无效的 Slurm 作业编号。")
+        # Protect system legacy-gpu-hold-* placeholders from accidental cancellation
+        try:
+            matches = [j for j in ctx["collect_status"]()["jobs"] if str(j["id"]) == jid]
+        except (KeyError, TypeError, OSError, RuntimeError, subprocess.SubprocessError):
+            matches = []
+        if len(matches) != 1:
+            return fail(jid, "无法唯一确认作业，未执行。请刷新后重试。")
+        job_row = matches[0]
+        if job_row and str(job_row.get("name", "")).startswith("legacy-gpu-hold-"):
+            return fail(jid, "系统非 Slurm 进程保护占位（legacy-gpu-hold-*）由探针自动托管，禁止在此手动终止。")
+
+        if action == "job_hold":
+            cmd = [f"{slurm_bin}/scontrol", "hold", jid]
+            ok_text = f"已挂起排队作业 #{jid}（JobHeldAdmin）。"
+        elif action == "job_release":
+            cmd = [f"{slurm_bin}/scontrol", "release", jid]
+            ok_text = f"已解除作业 #{jid} 的挂起状态。"
+        elif action == "job_cancel":
+            cmd = [f"{slurm_bin}/scancel", jid]
+            ok_text = f"已向作业 #{jid} 发送终止指令（scancel）。"
+        else:
+            updates = []
+            prio_s = str(form.get("priority", "")).strip()
+            tlim_s = str(form.get("time_limit", "")).strip()
+            if prio_s:
+                if not prio_s.isdigit() or not (0 <= int(prio_s) <= 1000000):
+                    return fail(jid, "优先级须为 0 至 1000000 之间的整数。")
+                updates.append(f"Priority={int(prio_s)}")
+            if tlim_s:
+                if not _RE_WALLTIME.fullmatch(tlim_s):
+                    return fail(jid, "时限格式不合法，请使用分钟数或 [D-]HH:MM[:SS]。")
+                updates.append(f"TimeLimit={tlim_s}")
+            if not updates:
+                return fail(jid, "请填写要调整的优先级或运行时限。")
+            cmd = [f"{slurm_bin}/scontrol", "update", f"JobId={jid}", *updates]
+            ok_text = f"已更新作业 #{jid} 参数（{', '.join(updates)}）。"
+
+        try:
+            if not _confirm_job(slurm_bin, job_row, form.get("job_stamp"), action):
+                return fail(jid, "作业身份、状态或保护标志有变，未执行。请刷新后重试。")
+            res = subprocess.run(cmd, text=True, capture_output=True, timeout=6, check=False)
+            if res.returncode != 0:
+                return fail(jid, f"作业操作失败：{_clean_reason(res.stderr or res.stdout, 140)}")
+            return succeed(jid, ok_text)
+        except Exception as exc:
+            return fail(jid, f"作业操作异常：{type(exc).__name__}")
+
+    if action in ("acct_freeze", "acct_unfreeze", "acct_quota"):
+        tab = "accounts"
+        user_key = str(form.get("primary_user", "")).strip().lower()
+        acct = f"u_{user_key}"
+        if not _RE_ACCT.fullmatch(acct):
+            return fail(acct, "无效的计费账户标识。")
+        ctx["ensure_slurm_user"](user_key)
+        if action == "acct_freeze":
+            mods = ["MaxSubmitJobs=0"]
+            ok_text = f"已冻结账号 {user_key}（{acct}）的新作业提交权限（MaxSubmitJobs=0）。"
+        elif action == "acct_unfreeze":
+            mods = ["MaxSubmitJobs=-1"]
+            ok_text = f"已恢复账号 {user_key}（{acct}）的作业提交权限。"
+        else:
+            mods = []
+            fs_s = str(form.get("fairshare", "")).strip()
+            mj_s = str(form.get("max_jobs", "")).strip()
+            if fs_s:
+                if not fs_s.isdigit() or not (1 <= int(fs_s) <= 1000):
+                    return fail(acct, "Fairshare 权重须为 1 至 1000 的整数。")
+                mods.append(f"Fairshare={int(fs_s)}")
+            if mj_s:
+                if not re.fullmatch(r"-1|[0-9]{1,3}", mj_s):
+                    return fail(acct, "最大并发运行作业数须为 -1（不限）或 0..999。")
+                mods.append(f"MaxJobs={int(mj_s)}")
+            if not mods:
+                return fail(acct, "未指定需要更新的配额字段。")
+            ok_text = f"已更新账号 {user_key}（{acct}）配额：{', '.join(mods)}。"
+        try:
+            res = subprocess.run(
+                [f"{slurm_bin}/sacctmgr", "-i", "modify", "account", acct, "set", *mods],
+                text=True,
+                capture_output=True,
+                timeout=6,
+                check=False,
+            )
+            if res.returncode != 0:
+                return fail(acct, f"sacctmgr 更新失败：{_clean_reason(res.stderr or res.stdout, 140)}")
+            return succeed(acct, ok_text)
+        except Exception as exc:
+            return fail(acct, f"账户配额更新异常：{type(exc).__name__}")
+
+    if action == "set_vram_loan":
+        tab = "overview"
+        tier = str(form.get("loan_tier", "")).strip()
+        try:
+            if tier == "off":
+                if VRAM_LOAN_SINCE.is_file():
+                    VRAM_LOAN_SINCE.unlink()
+                return succeed("vram_loan", "已关闭全局 MPS 显存借用超分配开关。")
+            if tier in ("lv1", "lv2"):
+                shards = "2" if tier == "lv2" else "1"
+                _write_mode_atomic(VRAM_LOAN_MAX, shards + "\n")
+                if not VRAM_LOAN_SINCE.is_file():
+                    _write_mode_atomic(VRAM_LOAN_SINCE, f"{int(time.time())}\n")
+                return succeed("vram_loan", f"已启用 MPS 显存受控借用（单卡最多借 {shards} 片 / {int(shards) * 4} GiB）。")
+            return fail("vram_loan", "未知的显存借用档位。")
+        except OSError as exc:
+            return fail("vram_loan", f"写入显存借用配置失败：{exc.strerror or type(exc).__name__}")
+
+    if action == "set_cuda_hook":
+        tab = "overview"
+        mode = str(form.get("hook_mode", "")).strip()
+        if mode not in ("warn", "enforce", "off"):
+            return fail("cuda_hook", "无效的 CUDA Hook 模式。")
+        try:
+            _write_mode_atomic(CUDA_HOOK_MODE, mode + "\n")
+            return succeed("cuda_hook", f"已将本机 CUDA 非纳管拦截模式切换为 {mode}。")
+        except OSError as exc:
+            return fail("cuda_hook", f"写入 cuda_hook_mode 失败：{exc.strerror or type(exc).__name__}")
+
+    if action == "toggle_release_pause":
+        tab = "overview"
+        pause_req = str(form.get("pause", "")) == "1"
+        try:
+            if pause_req:
+                _write_mode_atomic(
+                    RELEASE_PAUSED,
+                    f"paused by {actor} at {_fmt_ts(time.time())}\n",
+                    mode=0o600,
+                )
+                return succeed("lab_release", "已暂停本机 GitHub 自动版本同步（维护保护已开启）。")
+            if RELEASE_PAUSED.is_file():
+                RELEASE_PAUSED.unlink()
+            return succeed("lab_release", "已恢复本机 GitHub 自动版本同步轮询。")
+        except OSError as exc:
+            return fail("lab_release", f"切换发布暂停状态失败：{exc.strerror or type(exc).__name__}")
+
+    if action == "run_pool_balancer":
+        tab = "overview"
+        try:
+            res = subprocess.run(
+                ["/usr/bin/python3", "-ISB", POOL_BALANCER_BIN],
+                text=True,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if res.returncode != 0:
+                return fail("pool_balancer", f"存储池均衡执行失败：{_clean_reason(res.stderr or res.stdout, 140)}")
+            return succeed("pool_balancer", "已手动触发一次三存储池写入路由重均衡巡检。")
+        except Exception as exc:
+            return fail("pool_balancer", f"调用存储池均衡器异常：{type(exc).__name__}")
+
+    return fail("admin", "未知的运维管理操作。")
+
+
+def _state_chip(state_str):
+    s = (state_str or "UNKNOWN").upper()
+    if "DRAIN" in s or "DRNG" in s:
+        return f'<span class="chip warn"><span class="dot warn"></span>{html.escape(s)}</span>'
+    if any(x in s for x in ("DOWN", "FAIL", "ERR", "INVAL", "UNK")):
+        return f'<span class="chip err"><span class="dot err"></span>{html.escape(s)}</span>'
+    if any(x in s for x in ("ALLOC", "MIX")):
+        return f'<span class="chip info"><span class="dot info"></span>{html.escape(s)}</span>'
+    if "IDLE" in s:
+        return f'<span class="chip ok"><span class="dot ok"></span>{html.escape(s)}</span>'
+    return f'<span class="chip neutral"><span class="dot neutral"></span>{html.escape(s)}</span>'
+
+
+def _job_chip(st_code, reason=""):
+    c = (st_code or "").upper()
+    if c == "R":
+        return '<span class="chip ok"><span class="dot ok"></span>运行中 R</span>'
+    if c == "PD":
+        if "Held" in (reason or ""):
+            return '<span class="chip warn"><span class="dot warn"></span>已挂起 Held</span>'
+        return '<span class="chip info"><span class="dot info"></span>排队中 PD</span>'
+    if c in ("ST", "S"):
+        return f'<span class="chip warn"><span class="dot warn"></span>暂停 {html.escape(c)}</span>'
+    if c in ("CG", "CF"):
+        return f'<span class="chip neutral"><span class="dot neutral"></span>{html.escape(c)}</span>'
+    return f'<span class="chip neutral">{html.escape(c)}</span>'
+
+
+def render_admin_page(ctx, admin_sess, qs=None, msg_ok="", msg_err=""):
+    qs = qs or {}
+    tab = clean_tab((qs.get("tab") or ["overview"])[0])
+    now = time.time()
+    st = ctx["collect_status"]()
+    cfs = ctx["get_cluster_fs_snapshot"]()
+    bindings = ctx["load_bindings"]().get("users", {})
+    nodes_order = list(ctx["NODE_NAMES"])
+    node_ips = ctx["NODE_IPS"]
+    node_hw = ctx["NODE_HARDWARE"]
+    fmt_bytes = ctx["fmt_bytes"]
+    csrf = html.escape(admin_sess.get("csrf", ""))
+
+    try:
+        ha = ctx["get_ha_controller_status"]()
+    except Exception:
+        ha = {"ok": False, "slurmctld_active": False, "primary_up": False, "backup_up": False}
+
+    ha_sync = {}
+    for p_sync in (Path("/run/lab-ha-last-sync.json"), Path("/var/lib/slurm/ha_last_sync.json")):
+        if p_sync.is_file():
+            try:
+                ha_sync = json.loads(p_sync.read_text(encoding="utf-8"))
+                break
+            except Exception:
+                pass
+
+    gpu_holds = _read_gpu_holds(nodes_order)
+    loan_code, loan_label = _vram_loan_config()
+    hook_code, hook_label = _cuda_hook_config()
+    rel_paused = RELEASE_PAUSED.is_file()
+
+    jobs = st.get("jobs", [])
+    real_jobs = [j for j in jobs if not str(j.get("name", "")).startswith("legacy-gpu-hold-")]
+    hold_placeholders = [j for j in jobs if str(j.get("name", "")).startswith("legacy-gpu-hold-")]
+    run_cnt = sum(1 for j in real_jobs if j.get("state") == "R")
+    pd_cnt = sum(1 for j in real_jobs if j.get("state") == "PD")
+    held_cnt = sum(
+        1
+        for j in real_jobs
+        if j.get("state") in ("ST", "S") or "Held" in str(j.get("reason", ""))
+    )
+
+    slurm_nodes = st.get("slurm_nodes", {})
+    node_states = st.get("nodes", {})
+    healthy_nodes = 0
+    drained_nodes = []
+    down_nodes = []
+    total_gpus = 0
+    busy_gpus = 0
+    for n in nodes_order:
+        sn = slurm_nodes.get(n, {})
+        nd = node_states.get(n, {})
+        s_txt = str(sn.get("state", "UNKNOWN")).upper()
+        if any(x in s_txt for x in ("DOWN", "FAIL", "UNK")):
+            down_nodes.append(n)
+        elif "DRAIN" in s_txt or "DRNG" in s_txt:
+            drained_nodes.append(n)
+        elif nd.get("telemetry_healthy", False):
+            healthy_nodes += 1
+        for g in nd.get("gpus", []):
+            total_gpus += 1
+            alloc = g.get("slurm_alloc") or {}
+            if alloc.get("exclusive") or alloc.get("used_shards", 0) > 0 or g.get("legacy_pids"):
+                busy_gpus += 1
+
+    # Inspect lowest disk headroom across cluster
+    fs_nodes = (cfs or {}).get("nodes", {})
+    shared_fs = (cfs or {}).get("shared") or {}
+    disk_alerts = []
+    min_free_label = "充足"
+    for n in nodes_order:
+        nf = fs_nodes.get(n) or {}
+        for kind_k, kind_lbl in (("sys", "系统盘"), ("data", "数据盘")):
+            fobj = nf.get(kind_k)
+            if not isinstance(fobj, dict):
+                continue
+            lvl = str(fobj.get("level") or "ok")
+            avail_b = int(fobj.get("avail_bytes", 0))
+            if lvl in ("block", "warn") or (kind_k == "sys" and avail_b < 25 * 1024**3):
+                disk_alerts.append((n, kind_lbl, avail_b, lvl))
+    if disk_alerts:
+        worst = min(disk_alerts, key=lambda x: x[2])
+        min_free_label = f"{worst[0]} {worst[1]} 仅剩 {fmt_bytes(worst[2])}"
+    elif shared_fs.get("avail_bytes"):
+        min_free_label = f"/shared 余 {fmt_bytes(int(shared_fs['avail_bytes']))}"
+
+    # Top KPI Ledger
+    ctrl_ok = bool(ha.get("slurmctld_active"))
+    ctrl_badge = (
+        '<span class="dot ok"></span>备控接管中'
+        if ha.get("backup_in_control")
+        else ('<span class="dot ok"></span>主控在线' if ctrl_ok else '<span class="dot err"></span>控制器异常')
+    )
+    ha_foot = (
+        f"主控 {'在线' if ha.get('primary_up') else '离线'} · 备控 {'可达' if ha.get('backup_up') else '不可达'}"
+    )
+    if ha_sync.get("ts"):
+        ha_foot += f" · 同步 {_fmt_age(ha_sync['ts'], now)}"
+
+    kpi_html = f"""
+    <div class="kpi-ledger">
+      <div class="kpi-cell">
+        <div class="kpi-label">{ctrl_badge} · 控制平面</div>
+        <div class="kpi-val mono">{html.escape(ctx['_local_slurm_node']())}</div>
+        <div class="kpi-foot">{html.escape(ha_foot)}</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-label"><span class="dot {'warn' if (drained_nodes or down_nodes) else 'ok'}"></span>节点与 GPU 健康</div>
+        <div class="kpi-val num">{healthy_nodes} / {len(nodes_order)} <span style="font-size:13px;font-weight:500;color:var(--text-secondary)">节点正常</span></div>
+        <div class="kpi-foot">活跃卡 {busy_gpus}/{total_gpus} · 排空 {len(drained_nodes)} · Xid 隔离 {len(gpu_holds)} · 存量保护 {len(hold_placeholders)}</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-label"><span class="dot info"></span>调度队列态势</div>
+        <div class="kpi-val num">{run_cnt} <span style="font-size:13px;font-weight:500;color:var(--text-secondary)">运行</span> · {pd_cnt} <span style="font-size:13px;font-weight:500;color:var(--text-secondary)">排队</span></div>
+        <div class="kpi-foot">暂停/挂起 {held_cnt} · 显存借用：{html.escape(loan_label)}</div>
+      </div>
+      <div class="kpi-cell">
+        <div class="kpi-label"><span class="dot {'err' if disk_alerts else 'ok'}"></span>存储水位与版本</div>
+        <div class="kpi-val mono">{html.escape(st.get('platform_version', 'dev'))}</div>
+        <div class="kpi-foot">{html.escape(min_free_label)} · 自动更新 {'已暂停' if rel_paused else '运行中'}</div>
+      </div>
+    </div>
+    """
+
+    # Segmented tab bar
+    tab_defs = (
+        ("overview", "运维总览"),
+        ("nodes", f"节点与排空 ({len(nodes_order)})"),
+        ("jobs", f"作业干预 ({len(real_jobs)})"),
+        ("accounts", f"账号与配额 ({len(bindings)})"),
+        ("system", "审计与诊断"),
+    )
+    seg_links = "".join(
+        f'<a class="seg-btn{" active" if tab == k else ""}" href="{ROUTE}?tab={k}">{html.escape(lbl)}</a>'
+        for k, lbl in tab_defs
+    )
+
+    alert_html = ""
+    if msg_ok:
+        alert_html += f'<div class="notice ok">{html.escape(msg_ok)}</div>'
+    if msg_err:
+        alert_html += f'<div class="notice err">{html.escape(msg_err)}</div>'
+
+    body_html = ""
+    if tab == "overview":
+        body_html = _render_overview_tab(
+            ctx,
+            csrf,
+            now,
+            st,
+            nodes_order,
+            slurm_nodes,
+            node_states,
+            drained_nodes,
+            down_nodes,
+            gpu_holds,
+            disk_alerts,
+            held_cnt,
+            loan_code,
+            loan_label,
+            hook_code,
+            hook_label,
+            rel_paused,
+        )
+    elif tab == "nodes":
+        body_html = _render_nodes_tab(
+            ctx, csrf, now, nodes_order, node_ips, node_hw, slurm_nodes, node_states, fs_nodes, gpu_holds
+        )
+    elif tab == "jobs":
+        body_html = _render_jobs_tab(csrf, qs, jobs)
+    elif tab == "accounts":
+        body_html = _render_accounts_tab(ctx, csrf, bindings, real_jobs)
+    else:
+        body_html = _render_system_tab(now)
+
+    actor_disp = f"{admin_sess.get('login_user', 'admin')}@{admin_sess.get('login_node', '')}"
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>运维管理控制台 · lab-gpu</title>
+<style>{ctx['COMMON_CSS']}\n{ADMIN_CSS}</style>{ctx['COMMON_JS']}</head>
+<body><div class="wrap">
+{ctx['render_nav']("admin", sess=admin_sess, current_path=ROUTE)}
+<main class="main-wrap">
+<div class="page-head">
+  <div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <h1 class="page-title">集群运维控制台</h1>
+      <span class="adm-badge mono">HIDDEN OPS · /admin</span>
+    </div>
+    <p class="page-sub">管理员会话 <span class="mono">{html.escape(actor_disp)}</span> · 所有变更操作均实时写入安全审计日志</p>
+  </div>
+  <div class="toolbar">
+    <div class="seg-ctrl">{seg_links}</div>
+    <a class="btn btn-secondary" href="/register">+ 注册新用户</a>
+  </div>
+</div>
+{alert_html}
+{kpi_html}
+{body_html}
+</main>
+{ADMIN_MODAL_HTML}</div></body></html>"""
+
+
+def _render_overview_tab(
+    ctx,
+    csrf,
+    now,
+    st,
+    nodes_order,
+    slurm_nodes,
+    node_states,
+    drained_nodes,
+    down_nodes,
+    gpu_holds,
+    disk_alerts,
+    held_cnt,
+    loan_code,
+    loan_label,
+    hook_code,
+    hook_label,
+    rel_paused,
+):
+    fmt_bytes = ctx["fmt_bytes"]
+    findings = []
+    if st.get("queue_error"):
+        findings.append(("err", "Slurm 队列查询异常", "squeue 返回错误，请检查本机 slurmctld 服务与 MUNGE 认证状态。", ""))
+    for n in down_nodes:
+        rsn = slurm_nodes.get(n, {}).get("reason") or "无原因说明"
+        findings.append(("err", f"节点 {n} 处于 DOWN/不可用状态", f"Slurm 原因：{rsn}", f"{ROUTE}?tab=nodes"))
+    for n in drained_nodes:
+        rsn = slurm_nodes.get(n, {}).get("reason") or "维护排空中"
+        findings.append(("warn", f"节点 {n} 正在排空 (DRAIN)", f"排空原因：{rsn}", f"{ROUTE}?tab=nodes"))
+    for n, hdata in gpu_holds.items():
+        findings.append(
+            ("err", f"节点 {n} 存在 GPU Xid 硬件故障隔离", json.dumps(hdata, ensure_ascii=False)[:140], f"{ROUTE}?tab=nodes")
+        )
+    for n, klbl, avail_b, lvl in disk_alerts:
+        sev = "err" if lvl == "block" else "warn"
+        findings.append(
+            (sev, f"节点 {n} {klbl}空间紧张 ({lvl})", f"当前可用空间仅剩 {fmt_bytes(avail_b)}", f"{ROUTE}?tab=nodes")
+        )
+    for n in nodes_order:
+        nd = node_states.get(n, {})
+        if not nd.get("telemetry_healthy", False):
+            age_s = _fmt_age(nd.get("timestamp", 0), now)
+            findings.append(("warn", f"节点 {n} 遥测探针心跳陈旧或异常", f"最近上报：{age_s}", f"{ROUTE}?tab=nodes"))
+    if held_cnt:
+        findings.append(("warn", f"当前有 {held_cnt} 个暂停或管理员挂起作业", "注意 ST 状态作业仍继续占用显存分片与计费额度。", f"{ROUTE}?tab=jobs"))
+
+    if not findings:
+        alerts_box = (
+            '<div class="adm-alert-item ok">'
+            '<div><strong>集群全部核心指标正常</strong>'
+            '<div class="adm-muted">所有节点遥测在线、无 Xid 硬件隔离、无磁盘停派告警、主调度队列响应正常。</div></div>'
+            '<span class="chip ok"><span class="dot ok"></span>HEALTHY</span></div>'
+        )
+    else:
+        items_html = []
+        for sev, title, desc, link in findings:
+            act = f'<a class="btn btn-secondary adm-btn-sm" href="{link}">前往处理</a>' if link else ""
+            items_html.append(
+                f'<div class="adm-alert-item {sev}">'
+                f'<div><strong>{html.escape(title)}</strong><div class="adm-muted">{html.escape(desc)}</div></div>'
+                f'{act}</div>'
+            )
+        alerts_box = f'<div class="adm-alert-list">{"".join(items_html)}</div>'
+
+    unit_map = _unit_states()
+    unit_rows = []
+    for unit_name, desc in CORE_UNITS:
+        ust = unit_map.get(unit_name, "unknown")
+        chip_cls = "ok" if ust == "active" else ("warn" if ust in ("activating", "reloading") else "err")
+        unit_rows.append(
+            f'<div class="adm-kv">'
+            f'<div><span class="mono" style="font-weight:600">{html.escape(unit_name)}</span>'
+            f'<span class="td-sub">{html.escape(desc)}</span></div>'
+            f'<span class="chip {chip_cls}"><span class="dot {chip_cls}"></span>{html.escape(ust)}</span></div>'
+        )
+
+    loan_opts = "".join(
+        f'<option value="{k}"{" selected" if loan_code == k else ""}>{lbl}</option>'
+        for k, lbl in (
+            ("off", "关闭借用超分配"),
+            ("lv1", "启用 · 单卡最多借 1 片 (4 GiB)"),
+            ("lv2", "启用 · 单卡最多借 2 片 (8 GiB)"),
+        )
+    )
+    hook_opts = "".join(
+        f'<option value="{k}"{" selected" if hook_code == k else ""}>{lbl}</option>'
+        for k, lbl in (
+            ("warn", "仅终端提示 (warn)"),
+            ("enforce", "强制阻断裸跑 (enforce)"),
+            ("off", "关闭提示 (off)"),
+        )
+    )
+
+    return f"""
+    <div class="panel">
+      <div class="panel-head">
+        <h3 class="panel-title">集群异常与风险实时巡检</h3>
+        <span class="panel-meta">{len(findings)} 项待关注</span>
+      </div>
+      <div class="panel-body">{alerts_box}</div>
+    </div>
+    <div class="adm-grid-2">
+      <div class="panel">
+        <div class="panel-head">
+          <h3 class="panel-title">全局调度策略与维护开关</h3>
+          <span class="panel-meta">即时生效 · 自动记录审计</span>
+        </div>
+        <div class="panel-body">
+          <div class="adm-kv">
+            <div>
+              <div style="font-weight:600">MPS 显存受控借用超分配</div>
+              <div class="adm-muted">允许排队满 60s 的 Auto MPS 作业借用同卡闲置分片（剩 100 MiB 自动优雅回收）</div>
+            </div>
+            <form class="adm-inline-form" method="post" action="{ROUTE}">
+              <input type="hidden" name="csrf" value="{csrf}">
+              <input type="hidden" name="action" value="set_vram_loan">
+              <select class="adm-input-sm" name="loan_tier">{loan_opts}</select>
+              <button class="btn btn-primary adm-btn-sm" type="submit">应用</button>
+            </form>
+          </div>
+          <div class="adm-kv">
+            <div>
+              <div style="font-weight:600">本机非 Slurm 裸跑 CUDA 拦截策略</div>
+              <div class="adm-muted">控制 <code>liblab_cuda_hook.so</code> 对未通过 <code>lab-submit</code> 启动的 GPU 进程行为</div>
+            </div>
+            <form class="adm-inline-form" method="post" action="{ROUTE}">
+              <input type="hidden" name="csrf" value="{csrf}">
+              <input type="hidden" name="action" value="set_cuda_hook">
+              <select class="adm-input-sm" name="hook_mode">{hook_opts}</select>
+              <button class="btn btn-secondary adm-btn-sm" type="submit">切换</button>
+            </form>
+          </div>
+          <div class="adm-kv">
+            <div>
+              <div style="font-weight:600">GitHub Release 自动分发同步</div>
+              <div class="adm-muted">当前状态：{'已暂停（存在 /var/lib/lab-release/paused）' if rel_paused else '正常每 15 分钟轮询验签'}</div>
+            </div>
+            <form class="adm-inline-form" method="post" action="{ROUTE}">
+              <input type="hidden" name="csrf" value="{csrf}">
+              <input type="hidden" name="action" value="toggle_release_pause">
+              <input type="hidden" name="pause" value="{'0' if rel_paused else '1'}">
+              <button class="btn {'btn-primary' if rel_paused else 'btn-danger'} adm-btn-sm" type="submit">{'恢复自动更新' if rel_paused else '暂停自动更新'}</button>
+            </form>
+          </div>
+          <div class="adm-kv">
+            <div>
+              <div style="font-weight:600">联合共享存储池（/shared）路由重均衡</div>
+              <div class="adm-muted">立即调用 v2 <code>lab-pool-balancer.py</code> 重新评估三池余量与写入亲和链接</div>
+            </div>
+            <form class="adm-inline-form" method="post" action="{ROUTE}">
+              <input type="hidden" name="csrf" value="{csrf}">
+              <input type="hidden" name="action" value="run_pool_balancer">
+              <button class="btn btn-secondary adm-btn-sm" type="submit">立即重均衡</button>
+            </form>
+          </div>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <h3 class="panel-title">本机控制平面守护服务状态</h3>
+          <span class="panel-meta">systemd 实时探测</span>
+        </div>
+        <div class="panel-body">{"".join(unit_rows)}</div>
+      </div>
+    </div>
+    """
+
+
+def _render_nodes_tab(
+    ctx, csrf, now, nodes_order, node_ips, node_hw, slurm_nodes, node_states, fs_nodes, gpu_holds
+):
+    fmt_bytes = ctx["fmt_bytes"]
+    shards_map = ctx["get_shards_per_gpu_map"]()
+    rows_html = []
+    for n in nodes_order:
+        sn = slurm_nodes.get(n, {})
+        nd = node_states.get(n, {})
+        nf = fs_nodes.get(n) or {}
+        st_raw = str(sn.get("state", "UNKNOWN"))
+        rsn = str(sn.get("reason", "") or "")
+        is_drained = "DRAIN" in st_raw.upper() or "DRNG" in st_raw.upper()
+
+        max_sh = shards_map.get(n, 2)
+        gpus = nd.get("gpus", [])
+        used_sh = 0
+        tot_sh = max(1, len(gpus) * max_sh)
+        for g in gpus:
+            al = g.get("slurm_alloc") or {}
+            used_sh += max_sh if (al.get("exclusive") or g.get("legacy_pids")) else int(al.get("used_shards", 0))
+        sh_pct = min(100, int(round(used_sh * 100.0 / tot_sh))) if gpus else 0
+
+        real_mem = int(sn.get("real_mem_mib", 0))
+        alloc_mem = int(sn.get("alloc_mem_mib", 0))
+        mem_str = f"{round(alloc_mem / 1024, 1)} / {round(real_mem / 1024, 1)} GiB" if real_mem else "—"
+
+        sys_fs = nf.get("sys") or {}
+        dat_fs = nf.get("data") or {}
+        disk_str = (
+            f"系统余 {fmt_bytes(int(sys_fs['avail_bytes'])) if sys_fs.get('avail_bytes') is not None else '—'}"
+            f" · 数据余 {fmt_bytes(int(dat_fs['avail_bytes'])) if dat_fs.get('avail_bytes') is not None else '—'}"
+        )
+        hb_ok = nd.get("telemetry_healthy", False)
+        hb_badge = (
+            f'<span class="chip ok"><span class="dot ok"></span>{_fmt_age(nd.get("timestamp", 0), now)}</span>'
+            if hb_ok
+            else f'<span class="chip warn"><span class="dot warn"></span>{_fmt_age(nd.get("timestamp", 0), now)}</span>'
+        )
+
+        hold_block = ""
+        if n in gpu_holds:
+            hold_block = (
+                f'<div style="margin-top:6px">'
+                f'<form class="adm-inline-form" method="post" action="{ROUTE}" '
+                f'data-adm-confirm="确认硬件已恢复并清除节点 {html.escape(n)} 的 GPU Xid 隔离记录吗？">'
+                f'<input type="hidden" name="csrf" value="{csrf}">'
+                f'<input type="hidden" name="tab" value="nodes">'
+                f'<input type="hidden" name="action" value="clear_gpu_hold">'
+                f'<input type="hidden" name="node" value="{html.escape(n)}">'
+                f'<span class="chip err"><span class="dot err"></span>Xid 隔离生效中</span>'
+                f'<button class="btn btn-danger adm-btn-sm" type="submit">清除 Xid 隔离</button></form></div>'
+            )
+
+        default_mode = "resume" if is_drained else "drain"
+        rsn_html = f"<span class='td-sub'>{html.escape(rsn)}</span>" if rsn else ""
+        rows_html.append(
+            f"<tr>"
+            f"<td><strong class='mono'>{html.escape(n)}</strong>"
+            f"<span class='td-sub'>{html.escape(node_hw.get(n, ''))} · <span class='mono'>{html.escape(node_ips.get(n, ''))}</span></span></td>"
+            f"<td>{_state_chip(st_raw)}"
+            f"{rsn_html}{hold_block}</td>"
+            f"<td class='meter-cell'><div class='meter-top'><span>{used_sh}/{len(gpus) * max_sh} 片 ({len(gpus)} 卡)</span><span>{sh_pct}%</span></div>"
+            f"<div class='meter-track'><div class='meter-fill info' style='width:{sh_pct}%'></div></div></td>"
+            f"<td class='num'><span class='mono'>{html.escape(str(sn.get('cpus', '—')))}</span>"
+            f"<span class='td-sub'>RAM {html.escape(mem_str)}</span></td>"
+            f"<td>{hb_badge}<span class='td-sub'>{html.escape(disk_str)}</span></td>"
+            f"<td>"
+            f"<form class='adm-inline-form' method='post' action='{ROUTE}'>"
+            f"<input type='hidden' name='csrf' value='{csrf}'>"
+            f"<input type='hidden' name='tab' value='nodes'>"
+            f"<input type='hidden' name='action' value='node_state'>"
+            f"<input type='hidden' name='node' value='{html.escape(n)}'>"
+            f"<select class='adm-input-sm' name='state_mode'>"
+            f"<option value='resume'{' selected' if default_mode == 'resume' else ''}>恢复上线 (RESUME)</option>"
+            f"<option value='drain'{' selected' if default_mode == 'drain' else ''}>维护排空 (DRAIN)</option>"
+            f"<option value='upgrade'>无损升级排空 (UPGRADE-DRAIN)</option>"
+            f"<option value='reboot'>计划重启排空 (REBOOT-DRAIN)</option>"
+            f"</select>"
+            f"<input class='adm-input-sm' type='text' name='reason' placeholder='排空备注（选填）' style='width:135px' maxlength='80'>"
+            f"<button class='btn {'btn-primary' if is_drained else 'btn-secondary'} adm-btn-sm' type='submit'>执行</button>"
+            f"</form></td></tr>"
+        )
+
+    return f"""
+    <div class="panel">
+      <div class="panel-head">
+        <h3 class="panel-title">计算节点调度状态、水位与排空管控</h3>
+        <span class="panel-meta">排空不会打断已在跑训练；REBOOT-DRAIN 会同步禁止从该节点发起新提交</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>节点 / 规格</th>
+              <th>Slurm 状态与原因</th>
+              <th>GPU 分片负载</th>
+              <th>CPU (A/I/O/T) · 内存</th>
+              <th>探针心跳 · 磁盘余量</th>
+              <th>节点调度操作</th>
+            </tr>
+          </thead>
+          <tbody>{"".join(rows_html)}</tbody>
+        </table>
+      </div>
+    </div>
+    """
+
+
+def _render_jobs_tab(csrf, qs, jobs):
+    state_f = str((qs.get("state") or ["all"])[0]).strip().lower()
+    q_kw = str((qs.get("q") or [""])[0]).strip().lower()
+
+    filtered = []
+    for j in jobs:
+        st_c = str(j.get("state", "")).upper()
+        rsn = str(j.get("reason", ""))
+        if state_f == "r" and st_c != "R":
+            continue
+        if state_f == "pd" and st_c != "PD":
+            continue
+        if state_f == "held" and not (st_c in ("ST", "S") or "Held" in rsn):
+            continue
+        if q_kw:
+            hay = f"{j.get('id','')} {j.get('user','')} {j.get('name','')} {j.get('node','')} {j.get('partition','')}".lower()
+            if q_kw not in hay:
+                continue
+        filtered.append(j)
+
+    trs = []
+    for j in filtered[:200]:
+        jid = str(j.get("id", ""))
+        jname = str(j.get("name", ""))
+        is_sys_hold = jname.startswith("legacy-gpu-hold-")
+        st_c = str(j.get("state", "")).upper()
+        rsn = str(j.get("reason", ""))
+        is_held = "Held" in rsn
+        prio_cur = int(j.get("priority") or 0)
+        node_disp = j.get("node") or j.get("req_node") or j.get("partition") or "—"
+
+        if is_sys_hold:
+            ops_html = '<span class="adm-muted">整卡保护占位（自动托管）</span>'
+        else:
+            hold_btn = ""
+            if st_c == "PD":
+                act_h = "job_release" if is_held else "job_hold"
+                lbl_h = "放行" if is_held else "挂起"
+                hold_btn = (
+                    f"<form class='adm-inline-form' method='post' action='{ROUTE}'>"
+                    f"<input type='hidden' name='csrf' value='{csrf}'>"
+                    f"<input type='hidden' name='tab' value='jobs'>"
+                    f"<input type='hidden' name='action' value='{act_h}'>"
+                    f"<input type='hidden' name='job_id' value='{html.escape(jid)}'><input type='hidden' name='job_stamp' value='{_job_stamp(j)}'>"
+                    f"<button class='btn btn-secondary adm-btn-sm' type='submit'>{lbl_h}</button></form>"
+                )
+            upd_form = (
+                f"<form class='adm-inline-form' method='post' action='{ROUTE}'>"
+                f"<input type='hidden' name='csrf' value='{csrf}'>"
+                f"<input type='hidden' name='tab' value='jobs'>"
+                f"<input type='hidden' name='action' value='job_update'>"
+                f"<input type='hidden' name='job_id' value='{html.escape(jid)}'><input type='hidden' name='job_stamp' value='{_job_stamp(j)}'>"
+                + (
+                    f"<input class='adm-input-sm mono' type='number' name='priority' placeholder='优先级({prio_cur})' style='width:98px' min='0' max='1000000'>"
+                    if st_c == "PD"
+                    else ""
+                )
+                + "<input class='adm-input-sm mono' type='text' name='time_limit' placeholder='新时限 HH:MM:SS' style='width:112px'>"
+                + "<button class='btn btn-secondary adm-btn-sm' type='submit'>改参</button></form>"
+            )
+            cancel_form = (
+                f"<form class='adm-inline-form' method='post' action='{ROUTE}' "
+                f"data-adm-confirm=\"确认强制终止用户 {html.escape(str(j.get('user','')))} 的作业 #{html.escape(jid)} 吗？\">"
+                f"<input type='hidden' name='csrf' value='{csrf}'>"
+                f"<input type='hidden' name='tab' value='jobs'>"
+                f"<input type='hidden' name='action' value='job_cancel'>"
+                f"<input type='hidden' name='job_id' value='{html.escape(jid)}'><input type='hidden' name='job_stamp' value='{_job_stamp(j)}'>"
+                f"<button class='btn btn-danger adm-btn-sm' type='submit'>终止</button></form>"
+            )
+            ops_html = f"<div style='display:flex;align-items:center;gap:6px;flex-wrap:wrap'>{hold_btn}{upd_form}{cancel_form}</div>"
+
+        trs.append(
+            f"<tr>"
+            f"<td class='mono'><strong>#{html.escape(jid)}</strong>"
+            f"<span class='td-sub'>Prio {int(j.get('priority') or 0)}</span></td>"
+            f"<td><strong class='mono'>{html.escape(str(j.get('user', '?')))}</strong>"
+            f"<span class='td-sub'>{html.escape(jname[:42])}</span></td>"
+            f"<td>{_job_chip(st_c, rsn)}"
+            f"<span class='td-sub'>{html.escape(rsn[:48])}</span></td>"
+            f"<td class='mono'>{html.escape(str(node_disp))}"
+            f"<span class='td-sub'>{html.escape(str(j.get('time', '0:00')))}</span></td>"
+            f"<td class='mono' style='font-size:11.5px'>{html.escape(str(j.get('tres', '—')))}</td>"
+            f"<td>{ops_html}</td></tr>"
+        )
+
+    if not trs:
+        trs.append("<tr><td colspan='6' style='text-align:center;color:var(--text-muted);padding:24px'>当前筛选条件下无匹配作业</td></tr>")
+
+    f_pills = "".join(
+        f'<a class="seg-btn{" active" if state_f == k else ""}" href="{ROUTE}?tab=jobs&state={k}&q={quote(q_kw)}">{lbl}</a>'
+        for k, lbl in (("all", "全部"), ("r", "运行中 R"), ("pd", "排队 PD"), ("held", "暂停/挂起"))
+    )
+
+    return f"""
+    <div class="panel">
+      <div class="panel-head">
+        <h3 class="panel-title">全集群作业干预与队列治理</h3>
+        <span class="panel-meta">支持排队挂起/放行、紧急提权、在线延时与强制终止</span>
+      </div>
+      <div class="adm-filter-bar">
+        <div class="seg-ctrl">{f_pills}</div>
+        <form class="adm-inline-form" method="get" action="{ROUTE}">
+          <input type="hidden" name="tab" value="jobs">
+          <input type="hidden" name="state" value="{html.escape(state_f)}">
+          <input class="adm-input-sm" type="search" name="q" value="{html.escape(q_kw)}" placeholder="搜索用户 / 作业号 / 作业名 / 节点" style="width:230px">
+          <button class="btn btn-secondary adm-btn-sm" type="submit">筛选</button>
+        </form>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>JobID / 优先级</th>
+              <th>属主 / 作业名</th>
+              <th>状态 / 原因</th>
+              <th>节点 / 已运行</th>
+              <th>分配资源 (TRES)</th>
+              <th>运维干预操作</th>
+            </tr>
+          </thead>
+          <tbody>{"".join(trs)}</tbody>
+        </table>
+      </div>
+    </div>
+    """
+
+
+def _render_accounts_tab(ctx, csrf, bindings, real_jobs):
+    slurm_accts = _query_slurm_accounts(ctx["SLURM_BIN"])
+    nodes_order = list(ctx["NODE_NAMES"])
+
+    job_counts = {}
+    for j in real_jobs:
+        u = str(j.get("user", "")).lower()
+        c = job_counts.setdefault(u, [0, 0])
+        if j.get("state") == "R":
+            c[0] += 1
+        elif j.get("state") == "PD":
+            c[1] += 1
+
+    all_users = sorted(
+        set(bindings.keys()) | {a[2:] for a in slurm_accts if a.startswith("u_")}
+    )
+    trs = []
+    for u in all_users:
+        bmap = bindings.get(u, {}) if isinstance(bindings.get(u), dict) else {}
+        acct_key = f"u_{u.lower()}"
+        ainfo = slurm_accts.get(acct_key, {"share": "1", "max_jobs": "", "max_submit": "", "frozen": False})
+        frozen = bool(ainfo.get("frozen"))
+        r_cnt, p_cnt = job_counts.get(u.lower(), [0, 0])
+        share_cur = html.escape(str(ainfo.get("share") or "1"))
+
+        node_tags = []
+        for n in nodes_order:
+            nd_u = bmap.get(n)
+            if isinstance(nd_u, dict) and nd_u.get("user"):
+                node_tags.append(
+                    f"<span class='tag-mono'>{html.escape(n)}:{html.escape(str(nd_u['user']))}({nd_u.get('uid','?')})</span>"
+                )
+        bind_html = " ".join(node_tags) if node_tags else '<span class="adm-muted">无跨机绑定记录</span>'
+
+        status_badge = (
+            '<span class="chip err"><span class="dot err"></span>已冻结提交</span>'
+            if frozen
+            else '<span class="chip ok"><span class="dot ok"></span>正常</span>'
+        )
+        freeze_act = "acct_unfreeze" if frozen else "acct_freeze"
+        freeze_lbl = "解除冻结" if frozen else "冻结提交"
+        freeze_cls = "btn-primary" if frozen else "btn-danger"
+
+        trs.append(
+            f"<tr>"
+            f"<td><strong class='mono'>{html.escape(u)}</strong>"
+            f"<span class='td-sub mono'>{html.escape(acct_key)}</span></td>"
+            f"<td style='max-width:340px;white-space:normal;line-height:1.8'>{bind_html}</td>"
+            f"<td class='num'>{status_badge}<span class='td-sub'>{r_cnt} 运行 · {p_cnt} 排队</span></td>"
+            f"<td class='mono'>Share={html.escape(str(ainfo.get('share') or '1'))}"
+            f"<span class='td-sub'>MaxJobs={html.escape(str(ainfo.get('max_jobs') or '不限'))} · MaxSub={html.escape(str(ainfo.get('max_submit') or '不限'))}</span></td>"
+            f"<td><div style='display:flex;align-items:center;gap:6px;flex-wrap:wrap'>"
+            f"<form class='adm-inline-form' method='post' action='{ROUTE}'>"
+            f"<input type='hidden' name='csrf' value='{csrf}'>"
+            f"<input type='hidden' name='tab' value='accounts'>"
+            f"<input type='hidden' name='action' value='acct_quota'>"
+            f"<input type='hidden' name='primary_user' value='{html.escape(u)}'>"
+            f"<input class='adm-input-sm mono' type='number' name='fairshare' placeholder='权重({share_cur})' style='width:86px' min='1' max='1000'>"
+            f"<input class='adm-input-sm mono' type='number' name='max_jobs' placeholder='并发上限(-1不限)' style='width:118px' min='-1' max='999'>"
+            f"<button class='btn btn-secondary adm-btn-sm' type='submit'>保存配额</button></form>"
+            f"<form class='adm-inline-form' method='post' action='{ROUTE}' "
+            f"data-adm-confirm=\"确认对账号 {html.escape(u)} 执行【{freeze_lbl}】操作吗？\">"
+            f"<input type='hidden' name='csrf' value='{csrf}'>"
+            f"<input type='hidden' name='tab' value='accounts'>"
+            f"<input type='hidden' name='action' value='{freeze_act}'>"
+            f"<input type='hidden' name='primary_user' value='{html.escape(u)}'>"
+            f"<button class='btn {freeze_cls} adm-btn-sm' type='submit'>{freeze_lbl}</button></form>"
+            f"</div></td></tr>"
+        )
+
+    if not trs:
+        trs.append("<tr><td colspan='5' style='text-align:center;color:var(--text-muted);padding:24px'>暂无已绑定或已注册的集群用户记录</td></tr>")
+
+    return f"""
+    <div class="panel">
+      <div class="panel-head">
+        <h3 class="panel-title">集群账号绑定审计、Fair-Share 权重与离组冻结管理</h3>
+        <span class="panel-meta">冻结提交将设置 MaxSubmitJobs=0，阻止新任务入队但保留全部历史账单</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>主账号 / 计费组</th>
+              <th>各服务器跨机绑定明细 (node:user(uid))</th>
+              <th>状态 / 活跃作业</th>
+              <th>当前配额参数</th>
+              <th>配额调整与冻结操作</th>
+            </tr>
+          </thead>
+          <tbody>{"".join(trs)}</tbody>
+        </table>
+      </div>
+    </div>
+    """
+
+
+def _read_diag_json(fname, max_chars=2400):
+    p = AUTO_DIR / fname
+    if not p.is_file():
+        return "（当前无活动记录或文件未生成）"
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        pretty = json.dumps(obj, ensure_ascii=False, indent=2)
+        return pretty[:max_chars] + ("\n... (已截断)" if len(pretty) > max_chars else "")
+    except Exception:
+        return "（读取或解析失败）"
+
+
+def _render_system_tab(now):
+    entries = read_audit_entries(limit=60)
+    trs = []
+    for e in entries:
+        ok = bool(e.get("ok"))
+        badge = (
+            '<span class="chip ok"><span class="dot ok"></span>成功</span>'
+            if ok
+            else '<span class="chip err"><span class="dot err"></span>失败</span>'
+        )
+        trs.append(
+            f"<tr>"
+            f"<td class='mono num'>{html.escape(_fmt_ts(e.get('ts', 0)))}"
+            f"<span class='td-sub'>{html.escape(_fmt_age(e.get('ts', 0), now))}</span></td>"
+            f"<td class='mono'>{html.escape(str(e.get('actor', '?')))}"
+            f"<span class='td-sub'>{html.escape(str(e.get('ip', '')))}</span></td>"
+            f"<td class='mono'>{html.escape(str(e.get('action', '')))}"
+            f"<span class='td-sub'>目标：{html.escape(str(e.get('target', '')))}</span></td>"
+            f"<td>{badge}</td>"
+            f"<td>{html.escape(str(e.get('detail', '')))}</td></tr>"
+        )
+    if not trs:
+        trs.append("<tr><td colspan='5' style='text-align:center;color:var(--text-muted);padding:24px'>暂无 Web 运维操作记录</td></tr>")
+
+    whole_txt = html.escape(_read_diag_json("whole.json"))
+    aged_txt = html.escape(_read_diag_json("aged.json"))
+
+    return f"""
+    <div class="panel">
+      <div class="panel-head">
+        <h3 class="panel-title">Web 运维管理操作审计台账</h3>
+        <span class="panel-meta">持久化于 /var/lib/slurm/lab_admin_audit.jsonl 并同步写入 syslog(authpriv)</span>
+      </div>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>管理员 / 来源 IP</th>
+              <th>操作类型 / 目标</th>
+              <th>结果</th>
+              <th>执行详情</th>
+            </tr>
+          </thead>
+          <tbody>{"".join(trs)}</tbody>
+        </table>
+      </div>
+    </div>
+    <div class="adm-grid-2">
+      <div class="panel">
+        <div class="panel-head">
+          <h3 class="panel-title">整卡排队 30 分钟留卡保护快照</h3>
+          <span class="panel-meta">/var/lib/lab-auto/whole.json</span>
+        </div>
+        <div class="panel-body"><pre class="adm-code-box">{whole_txt}</pre></div>
+      </div>
+      <div class="panel">
+        <div class="panel-head">
+          <h3 class="panel-title">长排队 2 小时队首分片预留快照</h3>
+          <span class="panel-meta">/var/lib/lab-auto/aged.json</span>
+        </div>
+        <div class="panel-body"><pre class="adm-code-box">{aged_txt}</pre></div>
+      </div>
+    </div>
+    """

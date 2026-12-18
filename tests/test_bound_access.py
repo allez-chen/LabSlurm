@@ -1,5 +1,6 @@
 """Exercise ACL transformations without using real cluster credentials."""
 
+import importlib.util
 from pathlib import Path
 import ast
 import os
@@ -98,3 +99,12 @@ class Bound(unittest.TestCase):
                 guarded_ids('fixture', -1, {2301, 2302})
             with self.assertRaisesRegex(ValueError, 'invalid bound'):
                 guarded_ids('fixture', -1, {2301, 2303})
+
+    def test_mps_local_delegates_and_skips_shared_paths(self):
+        spec = importlib.util.spec_from_file_location('lab_mps_local_test', SRC / 'lab-mps-local.py')
+        local_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(local_mod)
+        self.assertTrue(local_mod.shared('/shared/users/alice/envs/py/bin/python'))
+        self.assertTrue(local_mod.shared('/data/slurm_shared_pool/users/alice'))
+        self.assertFalse(local_mod.shared('/tmp/local_venv/bin/python'))
+        local_mod.prepare('/bin/bash', False)

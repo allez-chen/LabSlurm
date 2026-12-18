@@ -71,8 +71,11 @@ def unpack(key, ctx, token):
     return box(key, ctx).decrypt(token.encode()).decode()
 
 
+# Explicit ML hub/experiment keys sealed inside the Fernet job envelope.
+ML_AUTH_KEYS = frozenset({'WANDB_API_KEY', 'HF_TOKEN', 'HUGGING_FACE_HUB_TOKEN'})
+
 # Preserve application settings, never import submit-side identity, GPU assignment,
-# SSH state, shell initialization, credentials or scheduler control variables.
+# SSH state, shell initialization, system credentials or scheduler control variables.
 _EXACT = {
     'PATH',
     'LD_LIBRARY_PATH',
@@ -100,6 +103,7 @@ _EXACT = {
     'WANDB_MODE',
     'WANDB_DIR',
     'LAB_FAST_LOGS',
+    'LAB_PTY_TICKET',
     'WANDB_PROJECT',
     'WANDB_ENTITY',
     'WANDB_BASE_URL',
@@ -113,10 +117,11 @@ _EXACT = {
     'HF_HOME',
     'HF_HUB_CACHE',
     'HF_HUB_OFFLINE',
+    'HF_ENDPOINT',
+    'TORCH_HOME',
     'TRANSFORMERS_CACHE',
     'TOKENIZERS_PARALLELISM',
     'XDG_CACHE_HOME',
-    'MPLCONFIGDIR',
     'NUMEXPR_NUM_THREADS',
     'MUJOCO_GL',
     'DISPLAY',
@@ -134,6 +139,7 @@ _EXACT = {
     'HTTP_PROXY',
     'HTTPS_PROXY',
     'NO_PROXY',
+    *ML_AUTH_KEYS,
 }
 _PREFIX = (
     'OMP_',
@@ -160,6 +166,10 @@ _PREFIX = (
     'PYTHONWARNINGS',
     'PYTHONDONTWRITEBYTECODE',
 )
+_RE_VAR_NAME = re.compile(r'[A-Za-z_][A-Za-z_0-9]*')
+_RE_SECRET_NAME = re.compile(
+    r'PASSWORD|PASSWD|SECRET|TOKEN_|_TOKEN|CREDENTIAL|API_KEY|PRIVATE_KEY', re.I
+)
 
 
 def cache_root(job, fallback=None):
@@ -180,11 +190,16 @@ def cache_root(job, fallback=None):
 def local_caches(env, root, mps_home=None):
     """After dropping privileges, keep generated files private to this launch."""
     paths = {
-        'CUDA_CACHE_PATH': 'cuda', 'PYTHONPYCACHEPREFIX': 'pycache',
-        'WARP_CACHE_PATH': 'warp', 'TORCHINDUCTOR_CACHE_DIR': 'inductor',
-        'TRITON_CACHE_DIR': 'triton', 'MPLCONFIGDIR': 'mpl',
-        'TORCH_EXTENSIONS_DIR': 'extensions', 'NUMBA_CACHE_DIR': 'numba',
-        'CUPY_CACHE_DIR': 'cupy', '__GL_SHADER_DISK_CACHE_PATH': 'shader',
+        'CUDA_CACHE_PATH': 'cuda',
+        'PYTHONPYCACHEPREFIX': 'pycache',
+        'WARP_CACHE_PATH': 'warp',
+        'TORCHINDUCTOR_CACHE_DIR': 'inductor',
+        'TRITON_CACHE_DIR': 'triton',
+        'MPLCONFIGDIR': 'mpl',
+        'TORCH_EXTENSIONS_DIR': 'extensions',
+        'NUMBA_CACHE_DIR': 'numba',
+        'CUPY_CACHE_DIR': 'cupy',
+        '__GL_SHADER_DISK_CACHE_PATH': 'shader',
         'MESA_SHADER_CACHE_DIR': 'mesa',
     }
     if mps_home:
@@ -192,7 +207,7 @@ def local_caches(env, root, mps_home=None):
     updates = {}
     for key, leaf in paths.items():
         if not env.get(key):
-            parent = mps_home if mps_home and leaf in ("tmp", "xdg") else root
+            parent = mps_home if mps_home and leaf in ('tmp', 'xdg') else root
             folder = parent / leaf
             folder.mkdir(mode=0o700)
             updates[key] = str(folder)
@@ -200,17 +215,28 @@ def local_caches(env, root, mps_home=None):
     if mps_home:
         for key in ('TEMP', 'TMP'):
             env.setdefault(key, env['TMPDIR'])
-    env["LAB_JOB_CACHE_DIR"] = str(mps_home or root)
+    env['LAB_JOB_CACHE_DIR'] = str(mps_home or root)
+
+
+def submission_environment(source, *, forward_ml_auth=False, shared=False):
+    result = environment(source)
+    if shared or not forward_ml_auth:
+        for key in ML_AUTH_KEYS:
+            result.pop(key, None)
+    return result
 
 
 def environment(source):
     out = {}
     for k, v in source.items():
-        if not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', k) or not isinstance(v, str) or '\x00' in v:
+        if not _RE_VAR_NAME.fullmatch(k) or not isinstance(v, str) or '\x00' in v:
             continue
         if k not in _EXACT and not k.startswith(_PREFIX):
             continue
-        if re.search('PASSWORD|PASSWD|SECRET|TOKEN_|_TOKEN|CREDENTIAL|API_KEY|PRIVATE_KEY', k, re.I):
+        if k in ML_AUTH_KEYS:
+            if not (0 < len(v.encode('utf-8')) <= 512) or '\n' in v or '\r' in v:
+                continue
+        elif _RE_SECRET_NAME.search(k):
             continue
         if '://' in v and '@' in v:
             continue

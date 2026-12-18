@@ -1,10 +1,12 @@
 #!/usr/bin/python3
-"""Local disk policy. No changes without --apply. Units are decimal GB."""
+"""Local disk policy and orphaned job-cache janitor. No changes without --apply. Units are decimal GB."""
 import argparse
 import json
 import os
 from pathlib import Path
 import re
+import shutil
+import stat
 import subprocess
 import time
 
@@ -12,9 +14,17 @@ GB = 10**9
 POOL_HOSTS = frozenset(("@@HEAD@@", "@@STANDBY@@", "@@WORKER@@"))
 MIGRATE_GB = 100
 NODES = @@DISKS@@
+USER_ROOTS = @@USER_ROOTS@@
+MPS_UID = @@MPS_UID@@
 SCTL = "/opt/lab-slurm/25.11.9/bin/scontrol"
+LOG_CACHE_BIN = "/usr/libexec/lab-fast-logs/lab_log_cache.py"
 REPORT = Path("/run/lab-storage-guard/status.json")
 TAG = "lab_storage_low_"
+ORPHAN_GRACE_SECONDS = 900
+_RE_JOB_CGROUP = re.compile(r"^job_([1-9][0-9]{0,8})$")
+_RE_LOG_SPOOL = re.compile(r"^lab-log-([1-9][0-9]{0,8})-[a-z0-9_]+$")
+_RE_TMP_CACHE = re.compile(r"^lab-cache-([1-9][0-9]{0,8})-[A-Za-z0-9_]+$")
+_RE_MPS_HOME = re.compile(r"^home-([1-9][0-9]{0,8})-[A-Za-z0-9_]+$")
 
 
 def policy(node):
@@ -49,6 +59,132 @@ def measure(node):
             rec.update(level="unknown", error=str(e))
         disks[label] = rec
     return dict(node=node, timestamp=time.time(), disks=disks)
+
+
+def active_local_jobs(cg_root=Path("/sys/fs/cgroup")):
+    if not cg_root.is_dir():
+        return None
+    active = set()
+    for pat in (
+        "system.slice/slurmstepd.scope/job_*",
+        "system.slice/slurmd.service/job_*",
+        "memory/slurm/uid_*/job_*",
+        "slurm/uid_*/job_*",
+    ):
+        for entry in cg_root.glob(pat):
+            m = _RE_JOB_CGROUP.fullmatch(entry.name)
+            if m:
+                active.add(m.group(1))
+    return active
+
+
+def _valid_cache_owner(uid):
+    return uid == MPS_UID or 1000 <= uid < 60000
+
+
+def _run_as_owner(uid, gid, fn):
+    if os.geteuid() != 0:
+        if os.geteuid() == uid:
+            fn()
+            return True
+        return False
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.setgroups([])
+            os.setresgid(gid, gid, gid)
+            os.setresuid(uid, uid, uid)
+            if os.getuid() != uid or os.geteuid() != uid:
+                os._exit(1)
+            fn()
+            os._exit(0)
+        except BaseException:
+            os._exit(1)
+    _, status = os.waitpid(pid, 0)
+    return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+
+
+def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, recover_fn=None):
+    """Recover stranded fast-log tails and remove dead per-job cache directories as their owner UID."""
+    now = time.time() if now is None else now
+    active = active_local_jobs(cg_root)
+    if active is None:
+        return {"logs_recovered": 0, "caches_removed": 0}
+    if roots is None:
+        user_root = USER_ROOTS.get(node, NODES[node][1])
+        roots = (
+            Path("/var/tmp"),
+            Path("/tmp"),
+            Path("/var/tmp/labmps_cache"),
+            Path(user_root) / ".labmps_cache",
+        )
+    var_tmp, tmp_dir, *mps_bases = roots
+    recovered = 0
+    removed = 0
+
+    if var_tmp.is_dir() and not var_tmp.is_symlink():
+        for entry in var_tmp.iterdir():
+            m = _RE_LOG_SPOOL.fullmatch(entry.name)
+            if not m or m.group(1) in active:
+                continue
+            try:
+                st = entry.lstat()
+            except OSError:
+                continue
+            if (
+                not stat.S_ISDIR(st.st_mode)
+                or not _valid_cache_owner(st.st_uid)
+                or st.st_mode & 0o077
+                or now - st.st_mtime < ORPHAN_GRACE_SECONDS
+            ):
+                continue
+
+            def _do_recover(target=entry):
+                if recover_fn is not None:
+                    recover_fn(target)
+                else:
+                    subprocess.run(
+                        ["/usr/bin/python3", "-ISB", LOG_CACHE_BIN, "--recover", str(target)],
+                        check=True,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=30,
+                    )
+
+            if _run_as_owner(st.st_uid, st.st_gid, _do_recover):
+                recovered += 1
+
+    candidates = []
+    if tmp_dir.is_dir() and not tmp_dir.is_symlink():
+        for entry in tmp_dir.iterdir():
+            m = _RE_TMP_CACHE.fullmatch(entry.name)
+            if m and m.group(1) not in active:
+                candidates.append(entry)
+    for mps_base in mps_bases:
+        if not mps_base.is_dir() or mps_base.is_symlink():
+            continue
+        for user_dir in mps_base.iterdir():
+            if user_dir.is_symlink() or not user_dir.is_dir():
+                continue
+            for entry in user_dir.iterdir():
+                m = _RE_MPS_HOME.fullmatch(entry.name)
+                if m and m.group(1) not in active:
+                    candidates.append(entry)
+
+    for entry in candidates:
+        try:
+            st = entry.lstat()
+        except OSError:
+            continue
+        if (
+            not stat.S_ISDIR(st.st_mode)
+            or not _valid_cache_owner(st.st_uid)
+            or now - st.st_mtime < ORPHAN_GRACE_SECONDS
+        ):
+            continue
+        if _run_as_owner(st.st_uid, st.st_gid, lambda p=entry: shutil.rmtree(p)):
+            removed += 1
+    return {"logs_recovered": recovered, "caches_removed": removed}
 
 
 def ctl(*args):
@@ -86,6 +222,10 @@ def action(disks, state, reason):
 
 def apply(report):
     node = report["node"]
+    try:
+        cleanup_orphans(node)
+    except Exception:
+        pass
     disks = report["disks"]
     try:
         prev = json.loads(REPORT.read_text())["disks"]

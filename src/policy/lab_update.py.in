@@ -44,7 +44,7 @@ def snapshot(j, owner):
         row['id'] != j
         or row['uid'] != '@@DISPATCH_UID@@'
         or identity.dispatch_owner('--comment=' + row['tag']) != owner
-        or row['account'] not in identity.accounts('u_' + owner.lower())
+        or row['account'] not in (*identity.accounts('u_' + owner.lower()), 'lab')
         or 'LEGACY_HOLD=' in row['tag']
     ):
         raise Refused('Not your managed job')
@@ -61,7 +61,7 @@ def snapshot(j, owner):
         raise Refused('Unsupported partition or node constraint')
     accrue = re.search(r'\bAccrueTime=(\S+)', detail)
     row['accrue'] = pending.epoch(accrue[1]) if accrue else 0
-    sites = set(run('sprio','-h','-j',j,'-o','%S').split())
+    sites = set(run('sprio', '-h', '-j', j, '-o', '%S').split())
     if len(sites) != 1 or not next(iter(sites)).isdigit():
         raise Refused('No consistent pending priority')
     row['site'] = int(sites.pop())
@@ -109,7 +109,7 @@ def envelope(row, secret, owner):
         placement = plan.decode(lines[1] + b'\n', row['tag'], secret)
         if not placement:
             raise Refused('Invalid initial plan')
-    if row['site'] and not old.get('plan',{}).get('age_anchor'):
+    if row['site'] and not old.get('plan', {}).get('age_anchor'):
         raise Refused('Custom site priority cannot be replaced')
     return body, m[2].decode(), placement or {}, allowed
 
@@ -172,8 +172,8 @@ def resource_plan(row, opts, body, signature, old, allowed, secret):
     now = int(time.time())
     tag = dict(kv.split('=', 1) for kv in row['tag'].split(';') if kv)
     vram = opts.vram if opts.vram is not None else int(tag['LAB_VRAM'])
-    if not 1 <= vram <= 96:
-        raise Refused('VRAM must be in 1..96 GiB')
+    if not 1 <= vram <= 192:
+        raise Refused('VRAM must be in 1..192 GiB')
     auto_cpu, cpu_key = lab_cpu.verify(
         row['extra'], secret, row['account'], tag['LAB_KEY'], int(row['cpus'])
     )
@@ -183,14 +183,25 @@ def resource_plan(row, opts, body, signature, old, allowed, secret):
     index = lab_auto.load_index()
     if opts.cpus is not None:
         auto_cpu = opts.cpus == 'auto'
-        if not auto_cpu and not re.fullmatch('[1-9][0-9]?', opts.cpus):
+        if not auto_cpu and not re.fullmatch('[1-9][0-9]{0,2}', opts.cpus):
             raise Refused('Expected a positive CPU count or auto')
         cpus = lab_cpu.suggestion(index, cpu_key)[0] if auto_cpu else int(opts.cpus)
-    if not 1 <= cpus <= 64:
+    if not 1 <= cpus <= 256:
         raise Refused('CPU count out of range')
+    has_mps = bool(edit.unwrap(body['cmd'])[1])
+    gpu_match = re.fullmatch(r'(?:gres/)?gpu:([1-9][0-9]?)', row['gres'])
+    cur_gpus = int(gpu_match[1]) if gpu_match else int(tag.get('LAB_GPUS', '1'))
+    gpus = opts.gpus if opts.gpus is not None else cur_gpus
+    if not 1 <= gpus <= plan.MAX_GPUS:
+        raise Refused(f'GPU count must be in 1..{plan.MAX_GPUS}')
+    exclusive = bool(gpu_match) and not has_mps
+    if gpus > 1 and not exclusive:
+        raise Refused('A shared MPS job cannot be converted to multi-GPU in place')
+    if exclusive and opts.vram is not None and vram != int(tag['LAB_VRAM']):
+        raise Refused('A full GPU cannot be converted to a shared client in place')
     profile = tag['LAB_KEY']
-    if cpus != int(row['cpus']) or vram != int(tag['LAB_VRAM']):
-        profile = hashlib.sha256(f'edit1:{profile}:{cpus}:{vram}'.encode()).hexdigest()[:32]
+    if cpus != int(row['cpus']) or vram != int(tag['LAB_VRAM']) or gpus != cur_gpus:
+        profile = hashlib.sha256(f'edit1:{profile}:{cpus}:{vram}:{gpus}'.encode()).hexdigest()[:32]
     pinned = tag['LAB_MODE'] == 'pin'
     preferred = old.get('prefer', '')
     wait = old.get('wait', 0)
@@ -210,15 +221,13 @@ def resource_plan(row, opts, body, signature, old, allowed, secret):
         n in body['targets'] and body['targets'][n] != allowed[n] for n in nodes
     ):
         raise Refused('Destination identity changed')
-    exclusive = row['gres'] in ('gpu:1', 'gres/gpu:1') and not edit.unwrap(body['cmd'])[1]
-    if exclusive and opts.vram is not None and vram != int(tag['LAB_VRAM']):
-        raise Refused('A full GPU cannot be converted to a shared client in place')
     heavy = tag.get('LAB_TIER') == '2'
-    has_mps = bool(edit.unwrap(body['cmd'])[1])
     widths = {
         n: (plan.HARDWARE[n][0] // 4 if exclusive else plan.expected(n, 4, vram, heavy))
         for n in nodes
-        if vram <= plan.HARDWARE[n][0] and cpus <= plan.HARDWARE[n][3]
+        if vram <= plan.HARDWARE[n][0]
+        and cpus <= plan.HARDWARE[n][3]
+        and (gpus == 1 or plan.NODE_GPUS.get(n, 1) >= gpus)
     }
     if not widths:
         raise Refused('No matching hardware')
@@ -257,6 +266,8 @@ def resource_plan(row, opts, body, signature, old, allowed, secret):
         profile=profile,
         cpus=cpus,
     )
+    if gpus > 1:
+        info['gpus'] = gpus
     info['age_anchor'] = old.get('age_anchor') or row.get('accrue', 0)
     parts, width = plan.select(info, now, now - pending.epoch(row['submitted']))
     tag.update(
@@ -266,6 +277,17 @@ def resource_plan(row, opts, body, signature, old, allowed, secret):
         LAB_MPS=str(int(info['mps'])),
         LAB_KEY=profile,
     )
+    if gpus > 1:
+        ordered_tag = {}
+        for k, val in tag.items():
+            if k == 'LAB_GPUS':
+                continue
+            ordered_tag[k] = val
+            if k == 'LAB_VRAM':
+                ordered_tag['LAB_GPUS'] = str(gpus)
+        tag = ordered_tag
+    else:
+        tag.pop('LAB_GPUS', None)
     comment = ''.join(f'{k}={v};' for k, v in tag.items())
     if identity.dispatch_owner('--comment=' + comment) != body['primary_user']:
         raise Refused('Invalid owner label')
@@ -286,7 +308,7 @@ def resource_plan(row, opts, body, signature, old, allowed, secret):
         parts=','.join(plan.PART[n] for n in parts),
         reqnodes=passed[0] if pinned else '',
         tag=comment,
-        gres='gres/gpu:1' if whole else 'gres/shard:' + str(width),
+        gres=f'gres/gpu:{gpus}' if whole else 'gres/shard:' + str(width),
         extra=lab_cpu.tag(secret, row['account'], profile, cpu_key, cpus, auto_cpu),
         admin=edit.encode(secret, record),
     )
@@ -295,7 +317,7 @@ def resource_plan(row, opts, body, signature, old, allowed, secret):
     costs = {}
     for n, w in widths.items():
         weight = WEIGHTS[plan.PART[n]]
-        gpu = weight['gpu'] if w * 4 == plan.HARDWARE[n][0] else w * weight['shard']
+        gpu = gpus * weight['gpu'] if w * 4 == plan.HARDWARE[n][0] else w * weight['shard']
         costs[n] = round(max(gpu, cpus * weight['cpu'], mem / 1024 * weight['mem']) / 100, 5)
     return result, costs
 
@@ -323,7 +345,7 @@ def spec(row):
         'Comment=' + row['tag'],
         'Extra=' + row['extra'],
         'AdminComment=' + admin,
-        'SiteFactor=' + str(row.get('site',0)),
+        'SiteFactor=' + str(row.get('site', 0)),
     ]
 
 
@@ -338,7 +360,9 @@ def transact(owner, before, after, audit):
     if not same(snapshot(j, owner), before):
         raise Refused('Job changed during checks. Run --dry-run again.')
     try:
-        changes = [v for old,v in zip(spec(before),spec(after)) if v != old or v.startswith('Gres=')]
+        changes = [
+            v for old, v in zip(spec(before), spec(after)) if v != old or v.startswith('Gres=')
+        ]
         run('scontrol', 'update', 'JobId=' + j, *changes)
     except (OSError, subprocess.SubprocessError):
         # A timed-out RPC might have committed. Inspect state before rollback.
@@ -384,9 +408,13 @@ def progress_status(job, owner):
     if len(fields) != 7:
         raise Refused('No unique active job')
     j, uid, account, state, node, started, tag = fields
-    if (j != job or uid != '@@DISPATCH_UID@@' or 'LEGACY_HOLD=' in tag
-            or account not in identity.accounts('u_' + owner.lower())
-            or identity.dispatch_owner('--comment=' + tag) != owner):
+    if (
+        j != job
+        or uid != '@@DISPATCH_UID@@'
+        or 'LEGACY_HOLD=' in tag
+        or account not in (*identity.accounts('u_' + owner.lower()), 'lab')
+        or identity.dispatch_owner('--comment=' + tag) != owner
+    ):
         raise Refused('Not your managed job')
     result = dict(job=j, state=state, status='not_running')
     if state != 'R':
@@ -403,9 +431,13 @@ def progress_status(job, owner):
         points = feed['items']['_progress'].get(j, [])
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return result
-    if not isinstance(points,list) or any(
-        not isinstance(p,list) or len(p)!=3 or not all(type(v) is int for v in p)
-        or not 0 <= p[1] <= p[2] <= 10**15 or not p[2] for p in points
+    if not isinstance(points, list) or any(
+        not isinstance(p, list)
+        or len(p) != 3
+        or not all(type(v) is int for v in p)
+        or not 0 <= p[1] <= p[2] <= 10**15
+        or not p[2]
+        for p in points
     ):
         return result
     rows = [p for p in points if start <= p[0] <= now]
@@ -419,8 +451,14 @@ def progress_status(job, owner):
             t, prev, target = rows[-2]
             if target == total and prev < current and 0 < stamp - t <= 180:
                 status = 'advancing'
-        result.update(status=status, current=current, total=total, last_epoch=stamp,
-                      age_s=now-stamp, eta_s=progress(rows,start,now))
+        result.update(
+            status=status,
+            current=current,
+            total=total,
+            last_epoch=stamp,
+            age_s=now - stamp,
+            eta_s=progress(rows, start, now),
+        )
     return result
 
 

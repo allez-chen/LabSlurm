@@ -59,10 +59,13 @@ def setup(cache, argv):
         raise PermissionError('MPS account required')
     uid = int(os.environ['LAB_REAL_UID'])
     user = os.environ['LAB_REAL_USER']
-    if uid < 1000 or pwd.getpwuid(uid).pw_name != user:
+    caller_pw = pwd.getpwuid(uid)
+    if uid < 1000 or caller_pw.pw_name != user:
         raise PermissionError('MPS caller mismatch')
+    real_home = Path(caller_pw.pw_dir)
     primary, targets = route.resolve(route.local(), user, uid)
-    allowed = lambda p: owned(p, uid, primary, {t['uid'] for t in targets.values()})
+    alias_uids = {t['uid'] for t in targets.values()}
+    allowed = lambda p: owned(p, uid, primary, alias_uids)
     inputs = [Path.cwd()]
     inputs.extend(x for x in os.environ.get('LAB_MPS_EXTRA_DIRS', '').split(':') if x)
     inputs.extend(x for x in os.environ.get('LAB_MPS_SHARED_READ', '').split(':') if x)
@@ -98,8 +101,16 @@ def setup(cache, argv):
             route.local_caches(os.environ, home, mps_home=home)
     xdg = home / '.config'
     xdg.mkdir(mode=0o700)
+    # Per-job directories do not isolate secrets from a shared Unix UID.
+    for key in route.ML_AUTH_KEYS:
+        os.environ.pop(key, None)
     conf = str(home / '.gitconfig')
-    os.environ.update(HOME=str(home), XDG_CONFIG_HOME=str(xdg), GIT_CONFIG_GLOBAL=conf)
+    os.environ.update(
+        HOME=str(home),
+        LAB_REAL_HOME=str(real_home),
+        XDG_CONFIG_HOME=str(xdg),
+        GIT_CONFIG_GLOBAL=conf,
+    )
     # An empty entry resets inherited trust. Only verified, canonical paths follow.
     for value in ['', *sorted(trusted)]:
         subprocess.run(
