@@ -178,6 +178,32 @@ class Release(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'changed target identity'):
                 maintain.inspect(policy, bad_evidence, api)
 
+    def test_variant_to_fixed_requires_exact_pin(self):
+        import release_maintain as maintain
+        from unittest.mock import patch
+        from types import SimpleNamespace
+        name = '/test/probe.py'
+        sha = agent.digest(b'probe')
+        policy = dict(repo='demo/test', values=dict(LOCAL_NODE='gpuc'), tag='v1.0',
+                      manual={}, targets={name:dict(source='variants/worker/src/probe.py',mode=0o644)})
+        evidence = dict(repo='demo/test',node='gpuc',installed='v1.0',tag='v1.1',commit='b'*40,
+                        revision='c'*40,targets={},manual={'src/probe.py':sha},fixed={})
+        api = dict(vars(agent),check_installed=lambda *a,**k: None)
+        for fixed in ({}, {name:[sha,0o755]}, {name:['a'*64,0o644]}):
+            with self.assertRaisesRegex(ValueError, 'removed targets'):
+                maintain.inspect(policy,dict(evidence,fixed=fixed),api)
+        evidence['fixed'][name] = [sha,0o644]
+        meta = SimpleNamespace(st_mode=0o100644,st_uid=0,st_gid=0)
+        with patch.object(Path,'lstat',return_value=meta), patch.object(Path,'read_bytes',return_value=b'probe'):
+            updated, changes = maintain.inspect(policy,evidence,api)
+            self.assertFalse(updated['targets'])
+            self.assertIn(name,policy['targets'])
+            self.assertEqual(updated['manual']['src/probe.py'],sha)
+            self.assertFalse(changes)
+            meta.st_uid = 1000
+            with self.assertRaisesRegex(ValueError,'unverified maintenance'):
+                maintain.inspect(policy,evidence,api)
+
     def test_prepublished_template_only_accepts_exact_previous_render(self):
         source = b'@@RELEASE_VERSION@@ @@LOCAL_NODE@@'
         values = dict(RELEASE_VERSION='V1.0.0', LOCAL_NODE='test')

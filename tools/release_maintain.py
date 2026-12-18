@@ -71,7 +71,16 @@ def inspect(policy, evidence, api):
     require(evidence['installed'] == policy['tag'] and
             api['version'](evidence['tag']) >= api['version'](policy['tag']), 'wrong installed tag')
     require(policy['tag'] != evidence['tag'] or policy['commit'] == evidence['commit'], 'retagged release')
-    require(set(policy['targets']) <= set(evidence['targets']), 'removed targets need manual review')
+    # A former variant can become a manually pinned, byte-identical
+    # source when its canonical file is also installed at a protected path.
+    promoted = set(policy['targets']) - set(evidence['targets'])
+    for path in promoted:
+        old = policy['targets'][path]
+        source = _canonical_source(old['source'])
+        sha = evidence['manual'].get(source)
+        require(old['source'].startswith('variants/') and source.endswith('.py') and sha
+                and evidence['fixed'].get(path) == [sha, old['mode']],
+                'removed targets need manual review')
     require(
         all(
             k in evidence['manual']
@@ -91,6 +100,9 @@ def inspect(policy, evidence, api):
         require(stat.S_ISREG(meta.st_mode) and meta.st_uid == meta.st_gid == 0
                 and stat.S_IMODE(meta.st_mode) == mode and digest(p.read_bytes()) == sha,
                 'unverified maintenance target ' + name)
+    # The fixed-file loop above has verified ownership, type, mode and bytes.
+    for name in promoted:
+        del updated['targets'][name]
     for name, item in evidence['targets'].items():
         spec = item.copy()
         prior = spec.pop('previous_render')
