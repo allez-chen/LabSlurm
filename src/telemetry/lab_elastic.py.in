@@ -599,7 +599,22 @@ def emergency(inv):
         total, avail, some, full = pressure()
         return avail >= HARD_KILL_AVAIL and classify(total, avail, some, full) == 'critical'
 
-    if terminate_user(j, x, anchors[j], verify, grace_ok=grace_ok):
+    def confirm_and_clean():
+        if not verify():
+            return False
+        # This job has now been selected for eviction. Match the batch
+        # scope of the pinned cgroup, never signal other steps or the server.
+        try:
+            subprocess.run(
+                ['/usr/bin/timeout', '-k', '1', '2', '/usr/bin/python3', '-ISB',
+                 '/usr/libexec/lab-mps-exit.py', j, 'batch', str(x['start']), 'host_oom'],
+                check=True, timeout=4, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            log('host OOM MPS cleanup unconfirmed', j)
+        root, step, _ = locate(j, x)
+        return identity(root, step) == anchors[j]
+
+    if terminate_user(j, x, anchors[j], confirm_and_clean, grace_ok=grace_ok):
         last_action = (j, anchors[j], time.monotonic())
         log('host OOM terminated', json.dumps(marker, sort_keys=True))
         save(LEDGER / (j + '-' + str(x['start']) + '.json'), marker)

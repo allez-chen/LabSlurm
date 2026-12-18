@@ -4,7 +4,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import signal
 import subprocess
 import time
 
@@ -362,7 +361,6 @@ def protect(
     measure=None,
     *,
     slot=None,
-    graceful_signal=None,
 ):
     if free_bytes() > HARD_FREE:
         return
@@ -422,20 +420,13 @@ def protect(
     if snapshot().get(j) != candidates[j] or free_bytes() > HARD_FREE or client_job(int(pid)) != j:
         return
     logging.warning('VRAM pressure <=100 MiB: reclaim loan JobId=%s retry=%s', j, retry)
-    client_exited = False
-    if graceful_signal is not None:
-        try:
-            graceful_signal(int(pid), j)
-            for _ in range(4):
-                time.sleep(0.25)
-                if free_bytes() > HARD_FREE or pid not in ctl(uuid, 'get_client_list ' + server):
-                    client_exited = True
-                    break
-        except Exception:
-            client_exited = False
+    # Never signal a CPU process with outstanding MPS work. Slurm's
+    # pre-termination hook handles the remaining clients and retries.
+    if pid not in ctl(uuid, 'get_client_list ' + server) or client_job(int(pid)) != j:
+        return
     try:
-        if not client_exited:
-            ctl(uuid, 'terminate_client ' + server + ' ' + pid)
+        if ctl(uuid, 'terminate_client ' + server + ' ' + pid) != ['0']:
+            logging.warning('MPS cleanup unconfirmed for job %s, deferring to slurmd', j)
     finally:
         latest = snapshot().get(j)
         if latest == candidates[j]:
@@ -491,15 +482,11 @@ def watch(node):
             raise ValueError('missing NVML memory sample')
         return mem.free
 
-    def _send_sigterm(pid_num, jid):
-        if pid_num > 1 and job(pid_num) == jid:
-            os.kill(pid_num, signal.SIGTERM)
-
     cooldown = {}
     while True:
         slots = _uuid_slots(node)
         for uuid, handle in handles.items():
-            if time.monotonic() < cooldown.get(uuid, 0):
+            if uuid not in slots or time.monotonic() < cooldown.get(uuid, 0):
                 continue
             try:
                 free = lambda: read_free(handle)
@@ -519,8 +506,7 @@ def watch(node):
                         free,
                         job,
                         measure=measure,
-                        slot=slots.get(uuid),
-                        graceful_signal=_send_sigterm,
+                        slot=slots[uuid],
                     )
             except (ValueError, OSError, subprocess.SubprocessError):
                 logging.exception('VRAM pressure check unavailable')

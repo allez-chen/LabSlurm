@@ -387,7 +387,28 @@ while True:
         self.assertEqual(elastic.victim(jobs), '20')
         self.assertEqual(elastic.victim({'10': jobs['10']}), '10')
 
-    def test_p1_7_vram_loan_slot_attribution_ranking_and_graceful_reclaim(self):
+    def test_host_pressure_rechecks_identity_after_mps_cleanup(self):
+        e = load_module('t_oom_order', SRC / 'lab_elastic.py')
+        row = dict(state='R', uid='1001', submit=1, start=2, account='u_test', req=1, used=3, hard=4)
+        inv = (time.time(), None, {'77':row}, {'77':(8,9)})
+        order = []
+        def signal_job(j, x, anchor, verify, **kwargs):
+            if verify():
+                order.append('cpu')
+            return False
+        e.inventory = inv
+        with patch.object(e,'candidates',return_value=inv[2]), patch.object(e,'log'), \
+                patch.object(e,'pressure',return_value=(10,0,0,0)), \
+                patch.object(e,'classify',return_value='critical'), \
+                patch.object(e,'terminate_user',side_effect=signal_job), \
+                patch.object(e,'locate',return_value=(None,None,False)), \
+                patch.object(e,'identity',side_effect=[(8,9),(8,10)]), \
+                patch.object(e.subprocess,'run',side_effect=lambda cmd,**kw: order.append(cmd[-4:])):
+            e.emergency(inv)
+            e.emergency(inv)
+        self.assertEqual(order, [['77','batch','2','host_oom'], 'cpu', ['77','batch','2','host_oom']])
+
+    def test_p1_7_vram_loan_slot_attribution_and_mps_first_reclaim(self):
         loan = load_module('t_lab_vram_loan', SRC / 'lab_vram_loan.py')
         node = 'gpua'
         snap = {
@@ -405,8 +426,9 @@ while True:
             if cmd.startswith('get_client_list'):
                 return ['9001', '9002', '9003']
             if cmd.startswith('terminate_client'):
+                self.assertFalse(rpc_calls)
                 terminated.append(cmd)
-                return ['OK']
+                return ['0']
             return []
 
         def fake_rpc(*args):
@@ -414,13 +436,6 @@ while True:
             return ''
 
         free_state = [40 * 1024 * 1024]
-        signaled = []
-
-        def fake_grace(pid, _jid):
-            signaled.append(pid)
-            free_state[0] = 512 * 1024 * 1024
-            return True
-
         loan.protect(
             node,
             'UUID-SLOT0',
@@ -431,10 +446,8 @@ while True:
             rpc=fake_rpc,
             measure=lambda: {'302': [1700000200, 1700000300, 4096], '303': [1700000600, 1700000700, 24576]},
             slot=0,
-            graceful_signal=fake_grace,
         )
-        self.assertEqual(signaled, [9003])
-        self.assertEqual(terminated, [])
+        self.assertEqual(terminated, ['terminate_client 700 9003'])
         self.assertTrue(any('303' in c for c in rpc_calls))
 
     def test_p1_8_standby_pool_balancer_unification(self):
