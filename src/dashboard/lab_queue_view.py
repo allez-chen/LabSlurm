@@ -179,8 +179,11 @@ def forecasts(now):
 def remaining(job, start, now, estimates):
     row = estimates.get(str(job['id']))
     if (not start or start > now or not isinstance(row, dict)
-            or row.get('start') != start or row.get('node') != job.get('node')
-            or row.get('capped') is not False or type(row.get('eta')) is not int
+            or row.get('start') != start or row.get('node') != job.get('node')):
+        return '<span class="td-sub">暂无估计</span>'
+    if row.get('paused') is True:
+        return '<span class="td-sub">进度已暂停更新</span>'
+    if (row.get('capped') is not False or type(row.get('eta')) is not int
             or row['eta'] <= now):
         return '<span class="td-sub">暂无估计</span>'
     seconds = row['eta'] - now
@@ -192,7 +195,7 @@ def remaining(job, start, now, estimates):
         parts.append(f'{minutes} 分钟')
     text = ' '.join(parts) if seconds >= 60 else '不足 1 分钟'
     hint = ''
-    if row.get('has_progress') is True or row.get('method') == 'progress':
+    if row.get('method') == 'progress' and row.get('low_confidence') is not False:
         hint = '<span class="td-sub eta-warning">中偏差</span>'
     elif row.get('low_confidence') is not False:
         hint = '<span class="td-sub eta-warning">高偏差</span>'
