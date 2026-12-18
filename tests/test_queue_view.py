@@ -92,12 +92,18 @@ class Queue(unittest.TestCase):
             data['1'].update(low_confidence=True, eta=NOW+15)
             self.assertIn('不足 1 分钟', show())
             self.assertIn('高偏差', show())
-            for weak in (True, False):
-                for flags in (dict(method='progress'), dict(method='exact', has_progress=True)):
-                    data['1'] = dict(entry, **flags)
-                    data['1']['low_confidence'] = weak
-                    self.assertIn('中偏差', show())
-                    self.assertNotIn('高偏差', show())
+            for method,weak,label in [('progress',False,''), ('progress',True,'中偏差'),
+                                      ('pool',True,'高偏差'), ('exact',False,'')]:
+                data['1'] = dict(entry, method=method, has_progress=True, low_confidence=weak)
+                if label:
+                    self.assertIn(label, show())
+                else:
+                    self.assertNotIn('偏差', show())
+            data['1'] = dict(entry, paused=True)
+            self.assertIn('进度已暂停更新', show())
+            self.assertNotIn('小时', show())
+            data['1']['start'] -= 1
+            self.assertIn('暂无估计', show())
             for bad in [dict(start=NOW-200), dict(node=B), dict(eta=NOW), dict(capped=True)]:
                 data['1'] = dict(entry, **bad)
                 self.assertIn('暂无估计', show())

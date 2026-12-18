@@ -136,6 +136,51 @@ class Forecast(unittest.TestCase):
         live['1']['st'] = 'ST'
         self.assertFalse(tick(220))
 
+    def test_gaps_and_resumes(self):
+        rows = [[100,500,1000],[160,560,1000],[220,620,1000]]
+        self.assertEqual(f.progress(rows,100,220),380)
+        live = {'7':dict(st='R',node='x',start=100)}
+        old = {'7':dict(node='x',start=100,points=rows)}
+        merged = f.track(old,live,{'x':dict(ts=460,items={'_progress':{'7':[[460,680,1000]]}})},460)
+        current = merged['7']['points']
+        self.assertEqual(current[:-1],rows)
+        self.assertTrue(f._progress_signal(current,100,460)[1])
+        self.assertGreater(f.progress(current,100,460),320)
+        self.assertIsNone(f.progress(current,100,581))
+        self.assertFalse(f.track(old,{'7':dict(st='R',node='x',start=401)}, {}, 500))
+        self.assertEqual(f.merge_points(rows,[[250,10,1000]],100,250),[[250,10,1000]])
+        self.assertEqual(f.merge_points(rows,[[250,650,1200]],100,250),[[250,650,1200]])
+
+    def test_window_weights_and_retention(self):
+        rows = [[i,500+i,30000] for i in range(0,14401,60)]
+        points = f.merge_points([],rows,0,14400)
+        self.assertEqual(len(points),122)
+        self.assertEqual(points[0],rows[0])
+        self.assertEqual(f.progress(points,0,14400),15100)
+        points[-1][1] += 60
+        costs = [w/(w+60) for w in (300,900,1800,7200,14400)]
+        expected = sum(a*b for a,b in zip(costs,[.10,.20,.25,.25,.20]))
+        self.assertEqual(f.progress(points,0,14400),f.math.ceil(15040*expected))
+
+    def test_accuracy(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d)/'test.db'
+            live = {'1':dict(st='R',start=100,node='a',perf='opaque')}
+            entry = dict(start=100,node='a',eta=220,capped=False,method='progress',low_confidence=False)
+            f.record_accuracy(db,live,{},{},110)
+            f.record_accuracy(db,live,{'1':entry},{},120)
+            f.record_accuracy(db,live,{'1':dict(entry,eta=200)},{},125)
+            f.record_accuracy(db,{}, {},{'1.100':dict(state='COMPLETED',finished_at=200)},210)
+            live['1']['start'] = 300
+            f.record_accuracy(db,live,{'1':dict(entry,start=300,eta=480)},{},330)
+            f.record_accuracy(db,{}, {},{'1.300':dict(state='FAILED')},500)
+            with sqlite3.connect(db) as conn:
+                self.assertEqual(conn.execute('SELECT count(*) FROM samples').fetchone(),(1,))
+                self.assertEqual(conn.execute('SELECT over_pct,under_pct FROM run_summary').fetchone(),(100,0))
+                self.assertEqual(conn.execute('SELECT mae_s,mape_pct,over,under FROM summary').fetchone(),
+                                 (20,25,1,0))
+
     def test_shard_dependence_and_grants(self):
         p = [0.5] * len(f.HORIZONS)
         curve = f.release_curve(8, [(4, p), (4, p)], [], NOW)
