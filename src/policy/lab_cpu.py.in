@@ -209,30 +209,58 @@ def pair_advice(records):
     return out
 
 
-def follow_cpuset(job, host):
-    """Opt out of Slurm's implicit task affinity on launch; never widen an explicit pin."""
+def host_info(node, now):
+    d = read(node, now)
+    return {
+        k: d[k]
+        for k in ('capacity', 'borrowed', 'available', 'busy', 'pressure', 'gate', 'ts')
+        if k in d
+    }
+
+
+def render_info(row):
+    if not row:
+        return ''
+    own = row.get('mode') == 'auto'
+    title = 'Auto' if own else '固定'
+    used = row.get('mean')
+    if not all(isinstance(v, (int, float)) for v in (used, row.get('base'), row.get('p95'))):
+        return ''
+    return f"{title} · 基础 {int(row['base'])} · 实际使用 {used:.1f} · P95 {row['p95']:.1f} 核"
+
+
+def follow_cpuset(job, node):
+    """Only the unprivileged launch process, before any application threads exist."""
     import os
 
-    if not job.isdigit():
+    if os.geteuid() < 1000 or os.getuid() != os.geteuid() or not job.isdigit() or node not in CAPACITY:
         return False
-    v1 = not Path('/sys/fs/cgroup/cgroup.controllers').exists()
-    p = (
-        Path('/sys/fs/cgroup/cpuset/slurm') / f'uid_{os.getuid()}' / f'job_{job}/step_batch'
+    root = Path('/sys/fs/cgroup')
+    v1 = not (root / 'cgroup.controllers').exists()
+    path = (
+        f'/slurm/uid_@@DISPATCH_UID@@/job_{job}/step_batch/task_0'
         if v1
-        else Path('/sys/fs/cgroup/system.slice/slurmstepd.scope') / f'job_{job}/step_batch/user'
+        else f'/system.slice/slurmstepd.scope/job_{job}/step_batch/user/task_0'
     )
-    leaf = 'cpuset.effective_cpus' if v1 else 'cpuset.cpus.effective'
-    try:
-        raw = (p / leaf).read_text().strip()
-        cpus = set()
-        for part in raw.split(','):
-            if part:
-                lo, _, hi = part.partition('-')
-                cpus.update(range(int(lo), int(hi or lo) + 1))
-        if not cpus or len(cpus) > CAPACITY[host]:
-            return False
-        if os.sched_getaffinity(0) != cpus:
-            return False
-        return True
-    except (OSError, ValueError, KeyError):
+    prefix = ':cpuset:' if v1 else '0::'
+    if not any(
+        line.endswith(prefix + path) for line in Path('/proc/self/cgroup').read_text().splitlines()
+    ):
         return False
+    f = (
+        (root / 'cpuset' if v1 else root)
+        / path[1:]
+        / ('cpuset.effective_cpus' if v1 else 'cpuset.cpus.effective')
+    )
+    allowed = set()
+    for token in f.read_text().strip().split(','):
+        a, _, b = token.partition('-')
+        allowed.update(range(int(a), int(b or a) + 1))
+    possible = set(range(CAPACITY[node]))
+    if not allowed or not allowed <= possible or os.sched_getaffinity(0) != allowed:
+        return False
+    os.sched_setaffinity(0, possible)
+    if os.sched_getaffinity(0) != allowed:
+        os.sched_setaffinity(0, allowed)
+        return False
+    return True

@@ -11,6 +11,13 @@ from test_plan import dry, broker
 
 
 class CPUPolicy(unittest.TestCase):
+    def test_dashboard_cpu_contract(self):
+        with patch.object(c, 'read', return_value={'capacity':32, 'jobs':{'private':1}}):
+            self.assertEqual(c.host_info('gpua', 10), {'capacity':32})
+        self.assertIn('Auto', c.render_info(dict(mode='auto',base=2,mean=1.2,p95=1.5)))
+        self.assertEqual(c.render_info(dict(mean=1.2)), '')
+
+
     def test_auto_manual(self):
         for args, auto, n in (
             ([], True, 2),
