@@ -132,6 +132,45 @@ class Whole(unittest.TestCase):
         self.alloc['gpub', 0]['user_jobs'].append(dict(id='5'))
         self.assertEqual(self.choose()['gpub']['index'], 1)
 
+    def test_joint_release_and_unified_priority(self):
+        cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
+        # The first node has the earliest single card but loses on the second.
+        for key, delay in [(('gpua',0),0),(('gpua',1),500),(('gpub',0),300),(('gpub',1),100)]:
+            cards[key]['release'] = NOW + delay
+        gang = dict(self.job,gpus=2,nodes=['gpua','gpub'],start=NOW-9000)
+        shard = dict(gang,id='43',width=4,gpus=1,nodes=['gpub'],priority=10)
+        groups, aged = pending.joint_targets([shard,gang],NOW,cards)
+        self.assertEqual(list(groups),['gpub'])
+        self.assertEqual(groups['gpub']['eta'],NOW+300)
+        self.assertEqual(groups['gpub']['indices'],[1,0])
+        self.assertEqual(groups['gpub']['devices'],[0,1])
+        self.assertFalse(aged)
+        groups,aged = pending.joint_targets([gang,dict(shard,priority=901)],NOW,cards)
+        self.assertEqual(list(groups),['gpua'])
+        self.assertEqual(aged['43']['node'],'gpub')
+        # No partial group reservation across different nodes.
+        partial = {k:v for k,v in cards.items() if k[1]==0}
+        self.assertEqual(pending.joint_targets([gang],NOW,partial),({},{}))
+        self.assertEqual(pending.joint_targets([gang],NOW,cards,accruing=set()),({},{}))
+
+    def test_group_wire_and_no_collisions(self):
+        cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
+        gang = dict(self.job,gpus=2)
+        groups, _ = pending.joint_targets([gang],NOW,cards)
+        with tempfile.TemporaryDirectory() as d, patch.object(pending,'ROOT',Path(d)), \
+                patch.object(lab_plan,'HOME',Path(d)):
+            pending.publish_whole(groups,NOW)
+            self.assertEqual(Path(d,'whole.gpub').read_text(),f'v2 {NOW}\n42 {NOW-1800} 2 3\n')
+            self.assertEqual(lab_plan.fence_indices(groups['gpub'], True),{0,1})
+            pending.publish_whole({},NOW+1)
+            self.assertEqual(Path(d,'whole.gpub').read_text().strip(),'none')
+        singles = [dict(self.job, id=str(j)) for j in (42,43,44)]
+        groups,_ = pending.joint_targets(singles,NOW,cards)
+        self.assertEqual(len(groups['gpub']['others']),1)
+        self.assertEqual(lab_plan.fence_indices(groups['gpub'], True),{0,1})
+        groups,_ = pending.joint_targets([dict(j,billing_owner='one') for j in singles],NOW,cards)
+        self.assertFalse(groups['gpub'].get('others'))
+
     def test_stages_and_release(self):
         self.assertEqual(self.choose()['gpub']['index'], 1)
         self.assertEqual(self.choose()['gpub']['physical'], 0)
@@ -378,6 +417,10 @@ static int lab_read(const char *p,char *out,size_t n) {
 }
 static job_record_t *find_job_record(unsigned id){return id==owner.job_id?&owner:id==waiter.job_id?&waiter:NULL;}
 #define lab_allowed_cards(j,n) (~0U)
+#define lab_allowed_cards_for(j,n,d) (~0U)
+#define NO_VAL 0xfffffffeU
+static unsigned fake_demand=1;
+#define lab_whole_request(j,d) ((d)==fake_demand)
 #define IS_JOB_PENDING(x) ((x)->pending)
 #define IS_JOB_COMPLETING(x) false
 #define lab_present(a,b) true
@@ -408,12 +451,40 @@ int main(void) {
     gres_node_state_t ns={2,allocated,capacity,NULL};
     gres_job_state_t js={1};
     gres gs={&ns}, req={&js};sock_gres_t sg={&gs,&req};
-    #define pick(j,whole) lab_choose(&sg,j,"gpub",whole,0)
+    #define pick(j,whole) lab_choose(&sg,j,"gpub",whole,0,NULL)
     #define feed(count,unused,external) snprintf(slots,sizeof(slots), \
       "v1 %ld %ld %d\n0 0 0 0 %d 10 300 0 1 10 0 0 1 2 97887 0 0 1 0 100000 90000 0 1 -1 %d\n" \
       "1 1 1 1 2000 70 300 25 1 70 25 1 1 2 97887 0 1 1 1 100000 90000 0 1 25 0\n", \
       now,now,count,unused,external)
     #define guard() snprintf(fence,sizeof(fence),"v1 %ld 42 %ld 0",now,a.submit_time)
+    /* Two protected slots: all-or-nothing, owner bypass, bounded backfill. */
+    unsigned eligible=0;
+    fake_demand=2;
+    js.gres_per_node=2;
+    allocated[1]=0;
+    snprintf(slots,sizeof(slots),
+      "v1 %ld %ld 2\n0 0 0 0 95000 10 300 0 1 10 0 0 1 2 97887 0 1 1 0 100000 90000 0 1 -1 0\n"
+      "1 0 0 0 95000 10 300 0 1 10 0 0 1 2 97887 0 0 1 0 100000 90000 0 1 -1 0\n",now,now);
+    snprintf(fence,sizeof(fence),"v2 %ld\n42 %ld 2 3\n",now,a.submit_time);
+    assert(lab_choose(&sg,&owner,"gpub",true,0,&eligible)>=0 && eligible==3);
+    assert(lab_choose(&sg,&job,"gpub",true,0,&eligible)<0 && !eligible);
+    js.gres_per_node=1;
+    assert(pick(&job,false)==-1);
+    a.begin_time=now+4600;
+    assert(pick(&job,false)==-1);
+    owner.state_reason=WAIT_TIME;
+    job.time_limit=60;
+    assert(pick(&job,false)>=0);
+    assert(pick(&job,true)>=0);
+    a.begin_time=now+4000;
+    assert(pick(&job,false)<0);
+    a.begin_time=0;owner.state_reason=WAIT_RESOURCES;
+    fake_demand=1;
+    assert(pick(&job,false)>=0);
+    fake_demand=2;
+    snprintf(fence,sizeof(fence),"v2 %ld\n42 %ld 2 1\n",now,a.submit_time);
+    assert(pick(&job,false)>=0);
+    fake_demand=1;job.time_limit=10;allocated[1]=1;fence[0]=0;
     feed(1,95000,0);
     assert(pick(&owner,true)==0);
     feed(1,95000,1); assert(pick(&owner,true)==-1);
@@ -457,8 +528,9 @@ int main(void) {
      * Simulate another card as the target so both are equally off-target. */
     snprintf(fence,sizeof(fence),"v1 %ld 42 %ld 2",now,a.submit_time);
     snprintf(slots,sizeof(slots),
-      "v1 %ld %ld 2\n0 3 1 1 91000 118 300 45 1 118 45 1 1 2 97887 0 0 1 1 100000 90000 0 1 45 0\n"
-      "1 13 2 1 61000 119 300 58 1 119 58 1 1 2 97887 0 1 1 1 100000 90000 0 1 58 0\n",now,now);
+      "v1 %ld %ld 3\n0 3 1 1 91000 118 300 45 1 118 45 1 1 2 97887 0 0 1 1 100000 90000 0 1 45 0\n"
+      "1 13 2 1 61000 119 300 58 1 119 58 1 1 2 97887 0 1 1 1 100000 90000 0 1 58 0\n"
+      "2 0 0 -1 0 0 300 0\n",now,now);
     allocated[0]=3;allocated[1]=13;assert(pick(&job,false)==1);
     allocated[0]=0;allocated[1]=1;feed(2,95000,0);
     a.submit_time=now-601;guard();assert(pick(&job,false)==1);
@@ -497,7 +569,9 @@ int main(void) {
     owner.state_reason=WAIT_TIME;assert(pick(&job,false)==0);
     slurm_conf.over_time_limit=5;assert(pick(&job,false)==-1);
     slurm_conf.over_time_limit=0;
-    job.time_limit=31;assert(pick(&job,false)==-1);
+    job.time_limit=31;assert(pick(&job,false)==0);
+    job.time_limit=49;assert(pick(&job,false)==-1);
+    job.time_limit=NO_VAL;assert(pick(&job,false)==-1);
     job.time_limit=0;assert(pick(&job,false)==-1);
     job.time_limit=10;a.begin_time=now+620;assert(pick(&job,false)==-1);
     a.begin_time=0;snprintf(fence,sizeof(fence),"v1 %ld 42 %ld 0",now-40,a.submit_time);

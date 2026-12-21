@@ -138,6 +138,12 @@ def read_json(path):
         return {}
 
 
+def fence_indices(record, hard_only=False):
+    return {idx for group in (record, *record.get('others', []))
+            if not hard_only or group.get('phase') == 2
+            for idx in group.get('indices', [group.get('index')]) if type(idx) is int}
+
+
 def read_fit(n, width, unit, mps, now, *, index=None):
     """Advisory only. Slurm repeats all admission, quota and GRES checks."""
     try:
@@ -153,11 +159,11 @@ def read_fit(n, width, unit, mps, now, *, index=None):
         full = width * unit == HARDWARE[n][0]
         # Hints never grant backfill. Only the controller knows the live BeginTime.
         guard = read_json(HOME / 'whole.json')
-        protected = None
+        protected = set()
         if isinstance(guard, dict) and 0 <= now - guard.get('ts', 0) <= 35:
             record = guard.get('nodes', {}).get(n, {})
-            if record.get('phase') == 2:
-                protected = record.get('index')
+            if index is None:
+                protected = fence_indices(record, hard_only=True)
         # The planner calls with an index to evaluate a new set of claims,
         # so it must not subtract the previous tick's reservations again.
         reserved = defaultdict(int)
@@ -173,7 +179,7 @@ def read_fit(n, width, unit, mps, now, *, index=None):
             if index is not None and index != i:
                 continue
             if (
-                i == protected
+                i in protected
                 or mode < 0
                 or (used + reserved[i] + width) * unit > HARDWARE[n][0]
                 or cap < 1

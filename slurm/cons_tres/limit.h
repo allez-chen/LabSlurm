@@ -120,3 +120,20 @@ static unsigned lab_allowed_cards(job_record_t *job,const char *node)
 {
     return lab_allowed_cards_for(job,node,1);
 }
+
+/* Reject a stale reservation immediately after an in-place GRES edit. */
+static bool lab_whole_request(job_record_t *owner, unsigned count)
+{
+    if (!owner->gres_list_req) return false;
+    list_itr_t *it=list_iterator_create(owner->gres_list_req);
+    gres_state_t *gs;
+    bool match=false;
+    while ((gs=list_next(it))) {
+        if (!gs->gres_name || strcmp(gs->gres_name,"gpu")) continue;
+        gres_job_state_t *req=gs->gres_data;
+        match=req && req->gres_per_node==count;
+        break;
+    }
+    list_iterator_destroy(it);
+    return match;
+}

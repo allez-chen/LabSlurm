@@ -201,10 +201,12 @@ def capacity(job, node, status, telemetry, now):
             return None
         free = [g["colocate"]["free_shards"] for g in gpus]
         req = job.get("colocate") or {}
-        if req.get("req_gpu") == 1 and all(
-            g["colocate"]["free_shards"] < g["colocate"]["max_shards"] for g in gpus
-        ):
-            return "whole_busy", f"{node} · 暂无空闲整卡"
+        need = req.get("req_gpu", 0)
+        if need:
+            empty = sum(g["colocate"]["free_shards"] == g["colocate"]["max_shards"] for g in gpus)
+            if empty < need:
+                detail = "暂无空闲整卡" if need == 1 else f"需要同机 {need} 张整卡，当前空闲 {empty} 张"
+                return "whole_busy", f"{node} · {detail}"
         count = req.get("req_shards", 0)
         if count > max(free):
             return "short", f"{node} · 需要同卡 {count} 片，当前单卡最多余 {max(free)} 片"
@@ -312,22 +314,28 @@ def explanation(job, history, nodes, devices=None, now=0):
 def whole_note(job, targets_by_node, now=None):
     if now is None:
         now = time.time()
-    if (job.get("colocate") or {}).get("req_gpu") != 1:
+    need = (job.get("colocate") or {}).get("req_gpu")
+    if not need:
         return None
     try:
         submitted = int(datetime.datetime.fromisoformat(job["submitted"]).timestamp())
         for n in targets(job):
-            row = targets_by_node.get(n, {})
-            if str(job["id"]) != row.get("id") or submitted != row.get("submitted"):
-                continue
-            if row["phase"] == 1:
-                return f"{n} · 优先合并可共享作业，等待整卡"
-            if row["phase"] == 2 and type(row["physical"]) is int:
-                note = f"{n} · 正在为此作业留出 GPU {row['physical']}，不抢占运行中的任务"
-                until = row.get("retry_until", 0)
-                if type(until) is int and until > now:
-                    note += "。同卡失败重试预留至 " + time.strftime("%H:%M:%S", time.localtime(until))
-                return note
+            first = targets_by_node.get(n, {})
+            for row in (first, *first.get("others", [])):
+                if str(job["id"]) != row.get("id") or submitted != row.get("submitted"):
+                    continue
+                devices = row.get("devices", [row.get("physical")])
+                if len(devices) != need or any(type(x) is not int for x in devices):
+                    continue
+                if row["phase"] == 1:
+                    return f"{n} · 优先合并可共享作业，等待 {need} 张整卡"
+                if row["phase"] == 2:
+                    ids = "、".join(map(str, sorted(devices)))
+                    note = f"{n} · 正在为此作业留出 GPU {ids}，不抢占运行中的任务"
+                    until = row.get("retry_until", 0)
+                    if type(until) is int and until > now:
+                        note += "。同卡失败重试预留至 " + time.strftime("%H:%M:%S", time.localtime(until))
+                    return note
     except (AttributeError, KeyError, TypeError, ValueError, OSError, OverflowError):
         return None
 

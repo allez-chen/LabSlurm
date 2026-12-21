@@ -67,6 +67,10 @@ class Reasons(unittest.TestCase):
         entry["retry_until"] = NOW+120
         self.assertIn("失败重试预留至", w.whole_note(job, {"gpub":entry}, NOW))
         self.assertNotIn("失败重试预留至", w.whole_note(job, {"gpub":entry}, NOW+120))
+        multi = dict(job, colocate=dict(req_gpu=2))
+        group = dict(entry, devices=[3, 0])
+        self.assertIn("GPU 0、3", w.whole_note(multi, {"gpub":{"others":[group]}}, NOW))
+        self.assertIsNone(w.whole_note(job, {"gpub":group}, NOW))
         entry["submitted"] -= 1
         self.assertIsNone(w.whole_note(job, {"gpub":entry}))
 

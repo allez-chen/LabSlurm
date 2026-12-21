@@ -123,36 +123,61 @@ static double lab_idle_bonus(lab_pressure_t q, const job_record_t *job, time_t n
  * controller check. A recycled ID, completed job or hold cannot keep a fence. */
 typedef struct {
     uint32_t id;
-    int index, stage;
+    int stage;
     time_t not_before;
 } lab_fence_t;
 
-static lab_fence_t lab_whole_fence(const char *node, time_t now)
+typedef struct {
+    lab_fence_t slot[32];
+    unsigned mask;
+} lab_fences_t;
+
+static lab_fences_t lab_whole_fences(const char *node, time_t now, int slots)
 {
-    char path[160], data[160];
-    lab_fence_t none = {0}, f = {0};
+    char path[160], data[2048], *save=NULL, *row, tail;
+    lab_fences_t result = {0}, empty = {0};
     long ts, submit;
+    unsigned id, count, mask, index;
     if (snprintf(path, sizeof(path), "/run/lab-auto/whole.%s", node) >= sizeof(path) ||
-        !lab_read(path, data, sizeof(data)) ||
-        sscanf(data, "v1 %ld %u %ld %d", &ts, &f.id, &submit, &f.index) != 4 ||
-        !f.id || f.index < 0 || f.index >= 32 || ts > now + 3 || now - ts > 35 ||
-        submit <= 0 || submit > now)
-        return none;
-    job_record_t *owner = find_job_record(f.id);
-    if (!owner || !IS_JOB_PENDING(owner) || IS_JOB_COMPLETING(owner) ||
-        !owner->details || owner->details->submit_time != submit ||
-        owner->user_id != @@DISPATCH_UID@@ || !owner->priority ||
-        (owner->state_reason != WAIT_RESOURCES && owner->state_reason != WAIT_PRIORITY &&
-         owner->state_reason != WAIT_NO_REASON && owner->state_reason != WAIT_TIME &&
-         owner->state_reason != WAIT_NODE_NOT_AVAIL) ||
-        !(lab_allowed_cards(owner, node) & (1U << f.index)))
-        return none;
-    f.stage = now - submit >= 1800 ? 2 : 1;
-    /* Only an independent job begin constraint is a lower bound. In particular
-     * squeue %S, an occupant's EndTime and historical runtime are NOT bounds. */
-    if (owner->state_reason == WAIT_TIME)
-        f.not_before = owner->details->begin_time;
-    return f;
+        !lab_read(path, data, sizeof(data))) return empty;
+    row=strtok_r(data,"\n",&save);
+    if (!row) return empty;
+    bool single=sscanf(row,"v1 %ld %u %ld %u%c",&ts,&id,&submit,&index,&tail)==4;
+    if (single) {
+        if (index>=32) return empty;
+        count=1;
+        mask=1U<<index;
+    } else {
+        if (sscanf(row,"v2 %ld%c",&ts,&tail)!=1) return empty;
+        row=strtok_r(NULL,"\n",&save);
+    }
+    if (ts>now+3 || ts<now-35) return empty;
+    unsigned seen=0;
+    for (;row;row=strtok_r(NULL,"\n",&save)) {
+        if (!single && sscanf(row,"%u %ld %u %u%c",&id,&submit,&count,&mask,&tail)!=4)
+            return empty;
+        if (!id || !count || count>16 || __builtin_popcount(mask)!=count ||
+            (slots<32 && (mask>>slots)) || (seen&mask) || submit<=0 || submit>now)
+            return empty;
+        seen |= mask;
+        job_record_t *owner=find_job_record(id);
+        if (!owner || !IS_JOB_PENDING(owner) || IS_JOB_COMPLETING(owner) ||
+            !owner->details || owner->details->submit_time!=submit ||
+            owner->user_id!=@@DISPATCH_UID@@ || !owner->priority ||
+            (owner->state_reason!=WAIT_RESOURCES && owner->state_reason!=WAIT_PRIORITY &&
+             owner->state_reason!=WAIT_NO_REASON && owner->state_reason!=WAIT_TIME &&
+             owner->state_reason!=WAIT_NODE_NOT_AVAIL) ||
+            !lab_whole_request(owner,count) ||
+            !lab_allowed_cards_for(owner,node,count)) continue;
+        lab_fence_t f={.id=id,.stage=now-submit>=1800 ? 2 : 1};
+        /* Never infer a lower bound from a predicted ETA or occupant deadline. */
+        if (owner->state_reason==WAIT_TIME)
+            f.not_before=owner->details->begin_time;
+        for (int i=0;i<slots;i++)
+            if (mask & (1U<<i)) result.slot[i]=f;
+        result.mask |= mask;
+    }
+    return result;
 }
 
 static bool lab_can_fill(lab_fence_t f, time_t now, const job_record_t *job)
@@ -162,7 +187,7 @@ static bool lab_can_fill(lab_fence_t f, time_t now, const job_record_t *job)
     if (over == NO_VAL16) over = slurm_conf.over_time_limit;
     if (over != 0 || slurm_conf.kill_wait > 90) return false;
     /* Budget for cleanup and the longest possible ordinary failure hold. */
-    return minutes > 0 && minutes <= 30 &&
+    return minutes > 0 && minutes < NO_VAL &&
            f.not_before > now + (time_t)minutes * 60 + 90 + LAB_RETRY_SECONDS;
 }
 
@@ -227,7 +252,7 @@ static const lab_hw_t lab_node_hw[] = {
     {NULL, 0, 0}
 };
 
-static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool whole, uint64_t allocated)
+static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool whole, uint64_t allocated, unsigned *eligible)
 {
     const lab_hw_t *hw = lab_node_hw;
     if (!node) return -1;
@@ -272,12 +297,13 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
        lid!=job->job_id || job->details->submit_time!=lsubmit || strcmp(lnode,node) ||
        expires<now || expires>now+25 || li>=32 || lwidth<=borrowed || lwidth>LAB_MAX_SHARDS ||
        js->gres_per_node!=lwidth-borrowed || (vram+3)/4!=lwidth))return -1;
-    unsigned allowed=lab_allowed_cards(job,node);
+    unsigned allowed=lab_allowed_cards_for(job,node,whole ? js->gres_per_node : 1);
+    if (eligible) *eligible=0;
     retry_grant grants[LAB_RETRIES],who={0};
     int length=lab_load_grants(grants);
     if(length && !lab_identity(job,&who))who.job=0;
     lab_pressure_t queue = lab_pressure(node,now);
-    lab_fence_t fence = lab_whole_fence(node, now);
+    lab_fences_t fences = lab_whole_fences(node, now, slots);
     lab_aged_t aged = lab_aged_shares(node, now, job);
     int best=-1; double score=-1.0; bool best_mixed=false;
     char logbuf[2048]={0};
@@ -299,13 +325,14 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
         /* The fence and a retry can coexist. Only an authenticated claim
          * on this very card can consume its own reserved allocation. A
          * zero-unit grant denotes the whole device, never zero shards. */
-        bool protected_card = fence.stage==2 && t==fence.index;
+        lab_fence_t fence=fences.slot[t];
+        bool protected_card = fence.stage==2;
         if(protected_card && claim>=0){
             int units=grants[claim].units;
             if(units && (whole || js->gres_per_node>(uint64_t)units))
                 LAB_DENY("retry_width")
         }else if(protected_card && job->job_id!=fence.id &&
-                 (whole || !lab_can_fill(fence, now, job))){
+                 !lab_can_fill(fence, now, job)){
             LAB_DENY("whole_drain")
         }
         unsigned held=0;
@@ -342,7 +369,7 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
         int nominal=hw->vram_gib;
         if(full_width && (n || shards || mode!=0)) LAB_DENY("full_busy")
         if(loan && (t!=li || mode!=1 || !n || external || sig!=lsig || !sig ||
-           held || waiting || claim>=0 || (fence.stage && fence.index==t) ||
+           held || waiting || claim>=0 || fence.stage ||
            ns->topo_gres_cnt_avail[t]!=shards+lwidth-borrowed ||
            observed>now || now-observed>20 || free_mb<(int)(lwidth+1)*4096))
             LAB_DENY("vram_loan")
@@ -397,6 +424,7 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
                 if(manual==2 && eff*blend/(1+(mps?0.25:0.35)*n)<22.0) LAB_DENY("manual_efficiency")
             }
         }
+        if (eligible) *eligible |= 1U<<t;
         double cap=whole?1.0:(double)ns->topo_gres_cnt_avail[t];
         double space=whole?1.0:1.0-(shards+held)/cap;
         double free_ratio=(double)free_mb/(total>0?total:nominal*1024);
@@ -424,15 +452,15 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
         /* Never let packing incentives promote mixing. In the last tier prefer
          * lower sustained load and fewer incumbents, retaining retry precedence. */
         if(mixed)rank-=40000.0+bonus+10.0*mixed_gpu+100.0*n;
-        bool pack=fence.stage && !whole && !mixed && n>0 &&
+        bool pack=fences.mask && !whole && !mixed && n>0 &&
                   job->job_id!=fence.id && claim<0 && !beneficiary;
         /* Prefer a compatible occupied card even for a job ahead of the
          * whole request. Keep the earliest release as the last packing choice. */
         /* The old flat bonus tied all occupied devices, so the 300*space
          * term spread work. Reward committed density only among eligible
          * homogeneous placements. The normal load checks have already run. */
-        if (pack) rank+=8000.0+(t!=fence.index ? 4500.0 : 0.0)+2400.0*shards/cap;
-        if (whole && job->job_id==fence.id && t==fence.index) rank+=6000.0;
+        if (pack) rank+=8000.0+(!fence.stage ? 4500.0 : 0.0)+2400.0*shards/cap;
+        if (whole && job->job_id==fence.id) rank+=6000.0;
         LAB_TRACE(" %d/%d:score=%.2f,free=%.3f,W=%d/%d,sm=%d,bw=%d,src=%d,cpu=%d,low=%d,retry=%d,mix=%d",t,physical,rank,space,w,limit,sm,bw,src,cpu,low,claim>=0,mixed)
         /* Mixed cards form the last tier even if packing or retry points
          * are large. Still rank by least contention within that tier. */
@@ -487,24 +515,27 @@ static bool lab_filter(list_t *socks,job_record_t *job,const char *node,uint64_t
         if(!name || !js || !js->gres_per_node || js->gres_per_node==NO_VAL64) continue;
         bool whole=!strcmp(name,"gpu");
         if(!whole && strcmp(name,"shard")) continue;
-        if(whole && js->gres_per_node!=1){
-            if(lab_reserved_mask(node) || lab_allowed_cards_for(job,node,js->gres_per_node)!=~0U){ok=false;break;}
-            lab_fence_t guard = lab_whole_fence(node, time(NULL));
-            lab_aged_t aged = lab_aged_shares(node, time(NULL), job);
-            for (int idx = 0; idx < 32; idx++) {
-                if (!aged.held[idx] && !(guard.stage==2 && guard.index==idx)) continue;
-                if (sg->bits_any_sock && idx < bit_size(sg->bits_any_sock))
-                    bit_clear(sg->bits_any_sock, idx);
-                for (int s = 0; sg->bits_by_sock && s < sg->sock_cnt; s++) {
-                    bitstr_t *bits = sg->bits_by_sock[s];
-                    if (bits && idx < bit_size(bits)) bit_clear(bits, idx);
+        if (whole && js->gres_per_node>1) {
+            /* Apply the same admission, fault holds and fences per slot as
+             * single-card placement. Keep Slurm's topology choice within
+             * the eligible set, never partially grant a gang. */
+            unsigned eligible=0;
+            if (lab_choose(sg,job,node,true,allocated,&eligible)<0 ||
+                __builtin_popcount(eligible)<js->gres_per_node) {ok=false;break;}
+            for (int idx=0; idx<32; idx++) {
+                if (eligible & (1U<<idx)) continue;
+                if (sg->bits_any_sock && idx<bit_size(sg->bits_any_sock))
+                    bit_clear(sg->bits_any_sock,idx);
+                for (int s=0;sg->bits_by_sock && s<sg->sock_cnt;s++) {
+                    bitstr_t *bits=sg->bits_by_sock[s];
+                    if (bits && idx<bit_size(bits)) bit_clear(bits,idx);
                 }
             }
             continue;
         }
         if(whole && ((job->name && !strncmp(job->name,"legacy-gpu-hold-",16) &&
            (job->user_id==0 || (job->user_id==@@DISPATCH_UID@@ && job->comment && strstr(job->comment,"LEGACY_HOLD=1;")))))) continue;
-        int best=lab_choose(sg,job,node,whole,allocated);
+        int best=lab_choose(sg,job,node,whole,allocated,NULL);
         debug2("lab-filter job=%u node=%s result=%d",job->job_id,node,best);
         if(best<0){ok=false;break;}
         lab_restrict(sg->bits_any_sock,best);
