@@ -1280,6 +1280,130 @@ def query_user_history(user, limit=30, login_node=None, login_uid=None):
     return rows[:limit] if limit else rows
 
 
+def storage_banners(sess, now=None):
+    """Use fresh guard snapshots regardless of page, job filter or login."""
+    now = time.time() if now is None else now
+    labels = {'system': '系统盘', 'data': '数据盘', 'shared': '共享存储'}
+    alerts = []
+    for node in NODES:
+        report = (read_node_state_json(node) or {}).get('storage')
+        if not isinstance(report, dict):
+            continue
+        stamp = report.get('timestamp')
+        if not isinstance(stamp, (int, float)) or not -5 <= now - stamp <= 120:
+            alerts.append((2, node, '', 'stale', None))
+            continue
+        disks = report.get('disks')
+        if not isinstance(disks, dict):
+            continue
+        for label in labels:
+            info = disks.get(label)
+            if not isinstance(info, dict) or info.get('level') == 'ok':
+                continue
+            level, avail = info.get('level'), info.get('available_bytes')
+            if level not in ('warn', 'block'):
+                level = 'unknown'
+            alerts.append((0 if level == 'block' else 1, node, label, level, avail))
+    rows = []
+    seen_shared = False
+    for _, node, label, level, avail in sorted(alerts):
+        if label == 'shared' and level in ('warn', 'block'):
+            if seen_shared:
+                continue
+            seen_shared = True
+        critical = level == 'block'
+        title = ('共享存储 /shared' if label == 'shared' else
+                 f'{node} {labels.get(label, "")}'.strip())
+        action = personal = hide = ''
+        if level in ('warn', 'block'):
+            text = '容量严重不足' if critical else '容量过低'
+            if type(avail) in (int, float) and avail >= 0:
+                text += '，剩余 ' + fmt_bytes(avail)
+            if critical:
+                text += '，已暂停派发新任务'
+            personal, action = storage_action(sess, node, label)
+            if not critical:
+                hide = ('<button type="button" class="btn btn-secondary" data-storage-ignore '
+                        'title="在此浏览器暂时忽略 7 天">暂时忽略</button>')
+        else:
+            text = '磁盘监测数据已过期' if level == 'stale' else '无法读取容量'
+        key = 'shared' if label == 'shared' else node + '-' + label
+        tone = 'err' if critical else 'warn'
+        rows.append(
+            f'<div class="notice storage-{tone}" data-storage-key="{html.escape(key, quote=True)}" '
+            f'data-level="{level}" role="{"alert" if critical else "status"}">'
+            f'<div class="storage-message"><strong>{html.escape(title)}</strong>'
+            f'<span>{html.escape(text)}</span>{personal}</div>'
+            f'<div class="storage-actions">{action}{hide}</div></div>'
+        )
+    return ''.join(rows)
+
+
+def storage_header(sess, *, assets=True):
+    scope = 'guest'
+    if sess:
+        scope = hashlib.sha256(str((sess.get('login_node'), sess.get('uid'),
+                                    sess.get('login_user'))).encode()).hexdigest()[:24]
+    return (f'<div id="lab-storage" data-scope="{scope}" aria-live="polite">'
+            + storage_banners(sess) + '</div>' + (STORAGE_UI if assets else ''))
+
+
+STORAGE_UI = """
+<style>
+#lab-storage{max-width:1360px;margin:auto;padding:0 24px}
+#lab-storage .notice{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;margin:12px 0 0;
+  color:var(--warn-fg);background:var(--warn-bg);border-color:var(--warn-dot)}
+#lab-storage .storage-err{background:var(--err-bg);color:var(--err-fg);border-color:var(--err-dot)}
+#lab-storage .storage-message{flex:1 1 320px;min-width:0;display:flex;flex-wrap:wrap;gap:4px 10px;
+  overflow-wrap:anywhere;line-height:1.6;font-size:13px}
+#lab-storage .storage-actions{display:flex;flex-wrap:wrap;gap:8px;margin-left:auto}
+#lab-storage .btn{font-family:inherit;font-size:12.5px;min-height:34px;text-decoration:none}
+@media(max-width:760px){#lab-storage{padding:0 12px}#lab-storage .notice{padding:10px 12px}
+#lab-storage .storage-message{flex-direction:column}#lab-storage .btn{min-height:38px}}
+</style>
+<script>
+(function(){
+  const root=()=>document.getElementById('lab-storage');
+  const key=row=>'lab:storage:v1:'+root().dataset.scope+':'+row.dataset.storageKey;
+  const apply=()=>{
+    for(const row of root().querySelectorAll('[data-level="warn"]')){
+      try{if(Number(localStorage.getItem(key(row)))>Date.now())row.remove();}catch(_){}
+    }
+  };
+  apply();
+  if(window.labStorageRefresh)return;
+  window.labStorageRefresh=function(doc){
+    const dst=root(), src=doc.getElementById('lab-storage');
+    if(!dst||!src)return;
+    if(dst.dataset.scope!==src.dataset.scope){dst.replaceChildren();return;}
+    if(dst.innerHTML!==src.innerHTML)dst.innerHTML=src.innerHTML;
+    apply();
+  };
+  document.addEventListener('click',e=>{
+    const row=e.target.closest?.('[data-storage-ignore]')?.closest('#lab-storage [data-level="warn"]');
+    if(!row)return;
+    try{localStorage.setItem(key(row),String(Date.now()+7*86400000));}catch(_){}
+    row.remove();
+  });
+  if(location.pathname==='/'||location.pathname==='/jobs')return;
+  let pending=false;
+  async function refresh(){
+    if(pending||document.hidden||!root())return;
+    pending=true;
+    const c=new AbortController(), timer=setTimeout(()=>c.abort(),8000);
+    try{
+      const r=await fetch('/api/storage-alerts',{credentials:'same-origin',cache:'no-store',headers:{'X-Lab-Session':window.labReadSid?.() || ''},
+        redirect:'error',signal:c.signal});
+      if(r.ok)window.labStorageRefresh(new DOMParser().parseFromString(await r.text(),'text/html'));
+    }catch(_){}finally{clearTimeout(timer);pending=false;}
+  }
+  setInterval(refresh,30000);
+  document.addEventListener('visibilitychange',refresh);
+})();
+</script>
+"""
+
+
 def render_nav(active="", sess=None, current_path="/"):
     items = [
         ("/", "集群总览", active == "home"),
@@ -1354,7 +1478,7 @@ def render_nav(active="", sess=None, current_path="/"):
         f'<nav class="app-nav" aria-label="主导航">{"".join(tabs)}</nav>'
         f'<div class="header-right">{repo_btn}{theme_btn}{right_user}</div>'
         '</div></header>'
-    ) + lab_notices.render(sess, current_path, globals())
+    ) + storage_header(sess) + lab_notices.render(sess, current_path, globals())
 
 
 TABLE_SCROLL_JS = r'''
@@ -1498,39 +1622,13 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
             if is_upgrade_drain
             else ""
         )
-        # lab-storage-guard v1
-        storage = nd.get("storage") or {}
+        # Disk pressure has a site-wide banner; retain other drain reasons.
         if str(reason_code).startswith("lab_storage_low_"):
             reason_zh = "可用存储空间过低，恢复后自动解除本项限制"
             waiting_txt = ""
-        if storage and time.time() - storage.get("timestamp", 0) > 120:
-            drain_banners.append(
-                f'<div class="notice"><div class="notice-head"><span class="notice-title">'
-                f'<span class="chip warn"><span class="dot warn"></span>STORAGE</span>'
-                f'<span class="mono">{html.escape(n)}</span><span>磁盘监测数据已过期</span></span></div></div>'
-            )
-        elif storage:
-            labels = {"system": "系统盘", "data": "数据盘", "shared": "共享存储"}
-            for label, info in storage.get("disks", {}).items():
-                if info.get("level") == "ok":
-                    continue
-                message = "无法读取容量"
-                if info.get("level") in ("warn", "block") and info.get("available_bytes") is not None:
-                    message = f'容量过低，剩余 {fmt_bytes(info["available_bytes"])}'
-                txt = f'{labels.get(label,label)} {info.get("path","")} · {message}'
-                n_cls = "notice err" if info.get("level") == "block" else "notice"
-                c_cls = "err" if info.get("level") == "block" else "warn"
-                personal, button = (
-                    storage_action(sess, n, label)
-                    if info.get("level") in ("warn", "block")
-                    else ("", "")
-                )
-                drain_banners.append(
-                    f'<div class="{n_cls}"><div class="notice-head storage-alert"><span class="notice-title">'
-                    f'<span class="chip {c_cls}"><span class="dot {c_cls}"></span>STORAGE</span>'
-                    f'<span class="mono">{html.escape(n)}</span><span>{html.escape(txt)}</span>{personal}</span>{button}</div></div>'
-                )
-        if is_draining:
+        blocked_disk = any(isinstance(x, dict) and x.get('level') == 'block'
+                           for x in ((nd.get('storage') or {}).get('disks') or {}).values())
+        if is_draining and not (blocked_disk and str(reason_code).startswith("lab_storage_low_")):
             rc_html = (
                 f'<span class="mono" style="font-size:11.5px;color:var(--text-muted)">{html.escape(reason_code)}</span>'
                 if reason_code
@@ -1845,6 +1943,7 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
         if (currentWrap && updated) {{
           document.getElementById('lab-guest')?.close();
           currentWrap.innerHTML=updated.innerHTML;
+          window.labStorageRefresh?.(doc);
           document.title=doc.title;
           window.refreshLabMobile();
           window.syncThemeBtn();
@@ -1852,6 +1951,7 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
           return;
         }}
       }}
+      window.labStorageRefresh?.(doc);
       window.labRefreshNotices?.(doc);
       const openedRefs=new Set(Array.from(document.querySelectorAll('details[data-ref][open]'),el=>el.dataset.ref));
       const offsets = tableOffsets();
@@ -2164,6 +2264,7 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
         if (currentWrap && updated) {{
           document.getElementById('lab-guest')?.close();
           currentWrap.innerHTML=updated.innerHTML;
+          window.labStorageRefresh?.(doc);
           document.title=doc.title;
           window.refreshLabMobile();
           window.syncThemeBtn();
@@ -2171,6 +2272,7 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
           return;
         }}
       }}
+      window.labStorageRefresh?.(doc);
       window.labRefreshNotices?.(doc);
       const openedRefs=new Set(Array.from(document.querySelectorAll('details[data-ref][open]'),el=>el.dataset.ref));
       const offsets = tableOffsets();
@@ -4286,6 +4388,11 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        if path == "/api/storage-alerts":
+            sess = get_web_session(self.headers)
+            self._send(200, storage_header(sess, assets=False).encode('utf-8'),
+                       'text/html; charset=utf-8')
+            return
         if path == "/metrics":
             self._send(
                 200,

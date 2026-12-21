@@ -153,5 +153,52 @@ class WarningTests(unittest.TestCase):
         self.assertFalse(self.check())
 
 
+
+class StorageWarnings(unittest.TestCase):
+    def setUp(self):
+        import ast, html, hashlib
+        from types import SimpleNamespace
+        tree = ast.parse((root / 'source/server.py').read_text())
+        body = [n for n in tree.body if
+                (isinstance(n, ast.FunctionDef) and n.name in ('storage_banners', 'storage_header', 'storage_action'))
+                or (isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'STORAGE_UI')]
+        self.data = {}
+        api = dict(html=html, hashlib=hashlib, time=SimpleNamespace(time=lambda:NOW),
+                   NODES=(A,B), read_node_state_json=self.data.get, fmt_bytes=lambda x: str(x)+' GB',
+                   disk_notice_usage=lambda *_:'您的占用为 1 GB')
+        exec(compile(ast.Module(body=body,type_ignores=[]),'storage','exec'),api)
+        self.render = api['storage_header']
+
+    def put(self, node, key, level, ts=NOW):
+        self.data[node] = dict(storage=dict(timestamp=ts,disks={key:dict(level=level,available_bytes=2)}))
+
+    def test_guest_and_member(self):
+        self.put(A,'system','warn')
+        guest = self.render(None,assets=False)
+        self.assertIn('系统盘',guest)
+        self.assertIn('暂时忽略',guest)
+        self.assertIn('/login?',guest)
+        self.assertNotIn('您的占用',guest)
+        member = self.render(dict(is_personal=True),assets=False)
+        self.assertIn('您的占用为 1 GB',member)
+        self.assertIn('/account/disk#disk-'+A,member)
+
+    def test_shared_block_precedes_warning_and_cannot_hide(self):
+        self.put(A,'shared','warn')
+        self.put(B,'shared','block')
+        html = self.render(None,assets=False)
+        self.assertEqual(html.count('共享存储'),1)
+        self.assertIn('已暂停派发新任务',html)
+        self.assertNotIn('暂时忽略',html)
+
+    def test_recovery_and_staleness(self):
+        self.put(A,'data','block',NOW-121)
+        html = self.render(None,assets=False)
+        self.assertIn('数据已过期',html)
+        self.assertNotIn('剩余',html)
+        self.put(A,'data','ok')
+        self.assertNotIn('data-storage-key',self.render(None,assets=False))
+
+
 if __name__ == '__main__':
     unittest.main()
