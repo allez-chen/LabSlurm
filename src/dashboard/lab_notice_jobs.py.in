@@ -2,7 +2,6 @@
 
 import collections
 import json
-import math
 import re
 import threading
 import time
@@ -253,45 +252,39 @@ def _alert(x, group, title, text, kind='warn'):
 def _memory(x, meta, ram, now, api):
     if not ram or not -5 <= now - ram['ts'] <= _MAX_AGE or ram['ts'] < x['start']:
         return
-    limit = api['lab_ram'].memory(meta[2], 1)
-    _, peak, hits = ram['items'][x['j']]
-    if not peak or not limit or not 0 < peak / _GIB < 65536:
+    items = ram['items']
+    memory = api['lab_ram']
+    oom = memory.oom_note(items, x['j'])
+    if oom:
+        return _alert(x, 'ram-oom', oom, '请检查作业状态和内存记录。', 'error')
+    limit = memory.memory(meta[2], 1)
+    current, _, _ = items[x['j']]
+    if not limit:
         return
-    peak /= _GIB
-    waiting = False
-    if meta[5]:
-        elastic = ram['items'].get('_elastic', {})
-        grant = elastic.get('jobs', {}).get(x['j'], {})
-        if (
-            grant.get('start') == x['start']
-            and grant.get('account') == x['acct']
-            and elastic.get('node') == x['node']
-            and -5 <= now - elastic.get('ts', 0) <= _MAX_AGE
-        ):
-            waiting = grant.get('waiting', False)
-        if waiting:
+    elastic = items.get('_elastic', {})
+    grant = elastic.get('jobs', {}).get(x['j'], {})
+    valid = (
+        grant.get('start') == x['start'] and grant.get('account') == x['acct']
+        and elastic.get('node') == x['node']
+        and -5 <= now - elastic.get('ts', 0) <= _MAX_AGE
+    )
+    if meta[5] == 'auto':
+        if valid and memory.sustained_wait(elastic, grant, now):
             return _alert(
-                x,
-                'ram-wait',
-                '正在等待内存扩容',
-                f'主机内存申请 {limit:g} GiB，峰值 {peak:.1f} GiB。请留意节点可用内存。',
+                x, 'ram-wait', '主机内存扩容已等待至少 60 秒',
+                f"节点可用内存偏低，当前上限 {grant['hard']/_GIB:.1f} GiB。",
             )
-        if meta[5] == 'auto' and not hits:
-            return
-    if hits:
-        return _alert(
-            x,
-            'ram-limit',
-            '曾触及主机内存限制',
-            f'已记录峰值 {peak:.1f} GiB。请核对内存用量及扩容记录。',
-        )
-    if peak / limit < 0.90:
+        return
+    # A manual elastic job may have outgrown an earlier intermediate cap.
+    # Its final allowance is 120% of the request. Strict jobs have no margin.
+    ceiling = limit * (1.2 if meta[5] == 'manual' else 1)
+    if valid and grant.get('waiting'):
+        return _alert(x, 'ram-wait', '正在等待内存扩容', '请留意节点可用内存。')
+    if not current or current < ceiling * _GIB * 0.9:
         return
     return _alert(
-        x,
-        'ram-high',
-        '主机内存接近申请量' if peak < limit else '已使用弹性内存',
-        f'申请 {limit:g} GiB，迄今峰值 {peak:.1f} GiB。下次可考虑 {math.ceil(max(peak*1.3,peak+2))} GiB。',
+        x, 'ram-high', '主机内存接近硬上限',
+        f'当前使用 {current/_GIB:.1f} GiB，最大允许 {ceiling:.1f} GiB。请检查内存余量。',
     )
 
 

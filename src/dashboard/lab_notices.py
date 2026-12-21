@@ -76,7 +76,7 @@ def concise(scope, csrf, rows):
         resources.append(f'{reviews} 个已完成任务可复核主机内存预留')
     title = '，'.join(parts) if parts else '，'.join(resources)
     tone = (
-        'error' if counts['failed'] else 'warn' if resources else 'info' if counts['cancel'] else 'ok'
+        'error' if counts['failed'] or counts['ram-oom'] else 'warn' if resources else 'info' if counts['cancel'] else 'ok'
     )
     cards.append(
         dict(

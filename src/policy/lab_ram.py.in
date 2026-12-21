@@ -31,7 +31,7 @@ _CPU_REPORT_KEYS = frozenset(
 )
 
 
-def stats(path, legacy=False):
+def stats(path, legacy=False, oom=None):
     def number(k):
         return int((path / k).read_text().strip())
 
@@ -39,11 +39,23 @@ def stats(path, legacy=False):
         current = number('memory.usage_in_bytes')
         peak = number('memory.max_usage_in_bytes')
         hits = number('memory.failcnt')
+        events = {}
+        if oom is not None:
+            try:
+                events = dict(line.split() for line in (path / 'memory.oom_control').read_text().splitlines())
+            except (OSError, ValueError):
+                pass
     else:
         current = number('memory.current')
         peak = number('memory.peak') if (path / 'memory.peak').exists() else None
         events = dict(line.split() for line in (path / 'memory.events').read_text().splitlines())
         hits = sum(int(events.get(k, 0)) for k in ('oom', 'oom_kill', 'max'))
+    # Keep cumulative limit hits separate from confirmed OOM evidence.
+    if oom is not None:
+        for key in ('oom', 'oom_kill', 'under_oom'):
+            value = events.get(key, '0')
+            if value.isdigit() and int(value):
+                oom[key] = int(value)
     return [current, peak, hits]
 
 
@@ -61,7 +73,10 @@ def sample(node=None):
             jid = d.name[4:]
             groups[jid] = d
             try:
-                out[jid] = stats(d, old)
+                oom = {}
+                out[jid] = stats(d, old, oom)
+                if oom:
+                    out.setdefault('_ram_oom', {})[jid] = oom
             except (OSError, ValueError):
                 continue
     now = time.time()
@@ -277,9 +292,24 @@ def auto_note(comment, node, peak, hits, limit, index):
         ),
     )
     note = 'Auto 自动管理'
-    if hits:
-        note += ' · 曾触及上限'
-    return ('warn' if hits else 'ok'), note + f' · 同机型下次预计 {target} GiB'
+    return 'ok', note + f' · 同机型下次预计 {target} GiB'
+
+
+def sustained_wait(elastic, grant, now):
+    since = grant.get('wait_since')
+    ts = grant.get('seen', 0)
+    return (grant.get('waiting') is True and type(since) in (int, float) and
+            elastic.get('level') in ('warn', 'block', 'critical') and
+            -5 <= now - ts <= 60 and ts - since >= 60)
+
+
+def oom_note(items, job):
+    evidence = items.get('_ram_oom', {}).get(job, {})
+    if evidence.get('oom_kill'):
+        return '主机内存 OOM，已有进程被终止'
+    if evidence.get('oom') or evidence.get('under_oom'):
+        return '主机内存发生 OOM'
+    return ''
 
 
 def rows_for(sess, nodes, bindings, states, lines, now):
@@ -312,22 +342,26 @@ def rows_for(sess, nodes, bindings, states, lines, now):
             current, peak, hits = data[n]['items'][j]
             peak = peak / G if peak else 0
             auto = comment.endswith(';LAB_RAM=E2;')
-            style, note = (
-                auto_note(comment, n, peak, hits, limit, index)
-                if auto
-                else advice(limit, peak, hits, now - t0)
-            )
+            if auto:
+                style, note = auto_note(comment, n, peak, hits, limit, index)
+            else:
+                ceiling = limit * (1.2 if comment.endswith(';LAB_RAM=E1;') else 1)
+                style, note = advice(ceiling, current / G, 0, now - t0)
             if comment.endswith((';LAB_RAM=E1;', ';LAB_RAM=E2;')):
                 x = data[n]['items'].get('_elastic', {}).get('jobs', {}).get(j, {})
                 if x.get('start') == t0 and x.get('account') == a:
                     if not auto:
                         note += " · 手动弹性 +20% 上限"
-                    if x.get("waiting"):
+                    if x.get("waiting") and (not auto or sustained_wait(
+                            data[n]['items']['_elastic'], x, now)):
                         style = "warn"
                         note += " · 等待扩容"
                     note += f" · 弹性硬上限 {x['hard']/G:.2f} GiB"
                 else:
                     note += " · 弹性待确认"
+            oom = oom_note(data[n]['items'], j)
+            if oom:
+                style, note = 'err', oom
             used = f'{current/G:.2f}'
             maxval = f'{peak:.2f}' if peak else '—'
             pct = f'{peak/limit:.1%}' if limit and peak else '—'

@@ -365,6 +365,75 @@ while True:
             self.assertIsNotNone(decoded)
             self.assertEqual(decoded['vram'], 8)
 
+
+    def test_memory_alerts_separate_pressure_and_oom(self):
+        ram = load_module('t_ram', SRC/'lab_ram.py')
+        notices = load_module('t_notice', SRC/'lab_notice_jobs.py')
+        x = dict(j='2576',start=50,sub=40,restart=0,node='gpu',acct='u_demo')
+        row = dict(start=50,account='u_demo',waiting=False,seen=200,hard=12*ram.G)
+        e = dict(ts=200,node='gpu',level='ok',jobs={'2576':row})
+        items = {'2576':[9.7*ram.G,9.9*ram.G,3426],'_elastic':e}
+        def check(mode='auto'):
+            return notices._memory(x, ('','', '4G','',False,mode), dict(items=items,ts=200),
+                                   200,dict(lab_ram=ram))
+        self.assertIsNone(check())
+        row.update(waiting=True,wait_since=141)
+        e['level']='critical'
+        self.assertIsNone(check())
+        row['wait_since']=140
+        self.assertEqual(check()['group'],'ram-wait')
+        e['level']='ok'
+        self.assertIsNone(check())
+        row.update(waiting=False)
+        self.assertIsNone(check())
+        items['_ram_oom']={'2576':dict(oom_kill=1)}
+        self.assertEqual(check()['kind'],'error')
+        del items['_ram_oom']
+        items['2576']=[4*ram.G,4*ram.G,500]
+        self.assertIsNone(check('manual'))
+        self.assertEqual(check('')['group'],'ram-high')
+        items['2576'][0]=4.4*ram.G
+        self.assertEqual(check('manual')['group'],'ram-high')
+
+    def test_cgroup_oom_evidence(self):
+        ram = load_module('t_ram', SRC/'lab_ram.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            for k in ('memory.current','memory.peak','memory.usage_in_bytes',
+                      'memory.max_usage_in_bytes','memory.failcnt'):
+                (root/k).write_text('3426')
+            for legacy, file, indicator in [(True,'memory.oom_control','under_oom'),
+                                            (False,'memory.events','oom')]:
+                for val in (0,1):
+                    (root/file).write_text(f'max 3426\n{indicator} {val}\noom_kill 0\n')
+                    evidence={}
+                    self.assertGreater(ram.stats(root,legacy,evidence)[2],0)
+                    self.assertEqual(bool(evidence),bool(val))
+
+    def test_burst_growth_and_continuous_wait(self):
+        e=load_module('t_elastic',SRC/'lab_elastic.py')
+        G=e.G
+        x=dict(start=10,submit=5,account='u_demo',stage=True,req=4*G,state='R',uid='988')
+        prev=dict(x,seen=99,used=G,hard=4*G)
+        with patch.object(e,'locate',return_value=(None,None,False)), \
+                patch.object(e,'read_cap',return_value=4*G),patch.object(e,'values',return_value=3*G) as use, \
+                patch.object(e,'install_cap') as apply:
+            def run(now,prior,level='ok'):
+                return e.account(now,128*G,64*G,level,{'7':('988',4*G)},{'7':x},{'7':prior},False)['jobs']['7']
+            result=run(100,prev)
+            self.assertEqual(result['hard'],7*G)
+            self.assertEqual([c.args[3] for c in apply.call_args_list],[5*G,6*G,7*G])
+            self.assertEqual(run(100,prev,'warn')['hard'],5*G)
+            self.assertEqual(run(100,dict(prev,seen=85))['hard'],4*G)
+            use.return_value=4*G
+            w=run(100,prev,'critical')
+            self.assertEqual(w['wait_since'],100)
+            self.assertEqual(run(101,w,'critical')['wait_since'],100)
+            self.assertEqual(run(109,w,'critical')['wait_since'],109)
+            self.assertNotIn('wait_since',run(101,w))
+            x['stage']=False
+            self.assertEqual(run(100,prev)['hard'],e.manual_limit(4*G))
+
     def test_p1_6_elastic_cold_start_protection_ranking(self):
         elastic = load_module('t_lab_elastic', SRC / 'lab_elastic.py')
         g = 1024 ** 3

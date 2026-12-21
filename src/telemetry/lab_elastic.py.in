@@ -216,6 +216,20 @@ def install_cap(j, x, old, new, apply, v1=None):
             (d / hi).write_text(soft_str)
 
 
+def growth_steps(row, cap, slope, level):
+    """Pre-grow Auto only on healthy hosts, at most three checked GiB writes."""
+    used = row['used']
+    normal = used * 5 >= cap * 4 or (used * 5 >= cap * 3 and used + slope >= cap)
+    if not row['stage'] or level != 'ok' or slope < 128 * M:
+        return int(normal)
+    # Bound a single noisy derivative. Never compound a previous projection.
+    projected = used + min(slope, 2 * G)
+    steps = 0
+    while steps < 3 and projected * 5 >= (cap + steps * G) * 4:
+        steps += 1
+    return max(steps, int(normal))
+
+
 def account(now, total, avail, level, reservations, eligible, prior, apply):
     allocated = sum(v[1] for v in reservations.values()) // M
     v1 = _is_v1()
@@ -243,31 +257,35 @@ def account(now, total, avail, level, reservations, eligible, prior, apply):
         if same(x, prev) and 0.05 <= now - prev.get('seen', 0) <= 4:
             slope = max(0, (use - prev['used']) / (now - prev['seen']))
         fast |= now - x['start'] < 120 or use * 5 >= cap * 3 or slope >= 128 * M
-        # Guard a fast burst during the next second as well as the 80% crossing.
-        need = use * 5 >= cap * 4 or (use * 5 >= cap * 3 and use + slope >= cap)
-        queue.append((not need, -use / cap, j))
+        steps = growth_steps(jobs[j], cap, slope, level)
+        queue.append((not steps, -use / cap, j, steps))
     waiting = False
-    for idle, _, j in sorted(queue):
+    for _, _, j, steps in sorted(queue):
         row = jobs[j]
         cap = row['hard']
-        new = cap
-        if not idle:
-            target = next_cap(cap, row)
-            if target <= cap:
-                pass
-            elif level != 'critical' and target <= total:
-                new = target
-            else:
-                waiting = True
-                row['waiting'] = True
         try:
-            install_cap(j, row, cap, new, apply, v1)
-            row.update(hard=new, soft=(new * 9 // 10) // PAGE * PAGE)
-            if new > cap and apply:
-                log('RAM growth', j, cap // M, '->', new // M, 'MiB')
+            for _ in range(max(1, steps)):
+                target = next_cap(cap, row) if steps else cap
+                if target > cap and (level == 'critical' or target > total):
+                    row['waiting'] = True
+                    target = cap
+                # Parent and batch limits are read back before the next step.
+                install_cap(j, row, cap, target, apply, v1)
+                if target == cap:
+                    break
+                if apply:
+                    log('RAM growth', j, cap // M, '->', target // M, 'MiB')
+                cap = target
+                row.update(hard=cap, soft=(cap * 9 // 10) // PAGE * PAGE)
         except (ValueError, OSError):
-            waiting = True
             row['waiting'] = True
+        if row.get('waiting'):
+            waiting = True
+            if level in ('warn', 'block', 'critical') and steps:
+                prev = prior.get(j, {})
+                continuous = (same(row, prev) and prev.get('waiting') and
+                              0 <= now - prev.get('seen', 0) <= 4 and prev.get('hard') == cap)
+                row['wait_since'] = prev.get('wait_since', now) if continuous else now
     admit = admission_mib(REAL_MIB, allocated, level)
     return dict(
         ts=now, jobs=jobs, free_mib=admit, allocated_mib=allocated, fast=bool(fast), waiting=waiting
