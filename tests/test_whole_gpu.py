@@ -171,6 +171,36 @@ class Whole(unittest.TestCase):
         groups,_ = pending.joint_targets([dict(j,billing_owner='one') for j in singles],NOW,cards)
         self.assertFalse(groups['gpub'].get('others'))
 
+    def test_stable_whole_and_audit(self):
+        import sqlite3
+        cards=pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
+        cards['gpub',0]['release']=NOW+610
+        cards['gpub',1]['release']=NOW+590
+        old={('42',self.job['start']):('gpub',[0])}
+        groups,_=pending.joint_targets([self.job],NOW,cards,previous=old)
+        self.assertEqual(groups['gpub']['index'],0)
+        cards['gpub',1]['release']=NOW
+        fresh,_=pending.joint_targets([self.job],NOW,cards,previous=old)
+        self.assertEqual(fresh['gpub']['index'],1)
+        with tempfile.TemporaryDirectory() as d,patch.object(lab_plan,'HOME',Path(d)),patch.object(
+                pending.subprocess,'run',return_value=types.SimpleNamespace(returncode=0,stdout='',stderr='')):
+            for i,x in enumerate((groups,groups,fresh,{})):
+                pending.audit_plan(NOW+i,[self.job] if x else [],x,{},set(),cards)
+            with sqlite3.connect(Path(d)/'placement.sqlite3') as db:
+                self.assertEqual(db.execute('select reason from changes order by t').fetchall(),
+                                 [('new',),('reselect',),('left_queue',)])
+
+    def test_group_retry_not_split(self):
+        import lab_job_events as je
+        rec=f'G 18 {NOW-40} gpub 0 0 0 u_guest guest 1 2 {NOW+1500} 0 5'
+        with patch.object(Path,'read_text',return_value=rec):
+            grant=je.gpu_retries(NOW)['18']
+            self.assertEqual(grant['indices'],[0,2])
+            self.assertFalse(je.gpu_retries(NOW+600))
+            self.assertIn('2 张整卡',je.gpu_note(dict(grant,deadline=0)))
+        with patch.object(Path,'read_text',return_value=rec[:-1]+'1'):
+            self.assertFalse(je.gpu_retries(NOW))
+
     def test_stages_and_release(self):
         self.assertEqual(self.choose()['gpub']['index'], 1)
         self.assertEqual(self.choose()['gpub']['physical'], 0)
@@ -451,6 +481,17 @@ int main(void) {
     gres_node_state_t ns={2,allocated,capacity,NULL};
     gres_job_state_t js={1};
     gres gs={&ns}, req={&js};sock_gres_t sg={&gs,&req};
+    /* Original 0+2 grant cannot be split into two claims or mixed with 1. */
+    retry_grant group_hold={.mask=5,.job=8,.index=0,.end=now-80,.label=999,.account="u_a",.owner="a",.node="gpub"};
+    retry_grant who={.job=17,.label=999,.account="u_a",.owner="a"};
+    assert(lab_pick_grant(&group_hold,1,&who,&job,"gpub",0)==-1);
+    assert(lab_group(&group_hold,1,&who,&job,"gpub",1)==-1);
+    assert(lab_group(&group_hold,1,&who,&job,"gpub",2)==0);
+    assert(lab_group_fit(7,5)==5);
+    assert(lab_group_fit(3,5)==2);
+    assert(lab_group_fit(10,5)==10);
+    group_hold.end=now-700;
+    assert(lab_group(&group_hold,1,&who,&job,"gpub",2)==-1);
     #define pick(j,whole) lab_choose(&sg,j,"gpub",whole,0,NULL)
     #define feed(count,unused,external) snprintf(slots,sizeof(slots), \
       "v1 %ld %ld %d\n0 0 0 0 %d 10 300 0 1 10 0 0 1 2 97887 0 0 1 0 100000 90000 0 1 -1 %d\n" \

@@ -6,11 +6,8 @@ from pathlib import Path
 NODES = @@HOST_ALIASES@@
 NODE = NODES.get(socket.gethostname().split('.')[0])
 SOCK = '/run/lab-failure-events.sock'
-# A one-boot migration listener lets the original collector finish its open descriptors.
-if Path('/run/lab-failure-v2.sock').is_socket():
-    SOCK = '/run/lab-failure-v2.sock'
-if Path('/run/lab-failure-v3.sock').is_socket():
-    SOCK = '/run/lab-failure-v3.sock'
+# Existing one-boot listeners drain their descriptors; new submissions
+# go to the persistent, socket-activated collector only.
 DATA = Path('/var/lib/lab-failure-labels')
 LIMIT = 65536
 RULES = [
@@ -73,12 +70,28 @@ RULES = [
         'storage',
         r'No space left on device|Disk quota exceeded|Stale file handle|Read-only file system|Input/output error',
     ),
+    ('gpu_mapping', r'\[lab-gpu-check\] mapping|invalid device ordinal|duplicate GPU detected'),
+    ('driver_init', r'\[lab-gpu-check\] cuda|cuInit failed|CUDA driver initialization failed|No CUDA GPUs are available'),
+    ('nccl', r'\[lab-gpu-check\] nccl|DistBackendError:|NCCL (?:error|WARN)|nccl(?:UnhandledCudaError|SystemError|RemoteError)'),
+    ('rendezvous', r'DistNetworkError:|RendezvousTimeoutError|EADDRINUSE|address already in use|TCPStore.*timed out'),
+    ('arguments', r'(?:^|: )error: (?:unrecognized arguments|required arguments|argument .*invalid|the following arguments are required)|^argparse.ArgumentError:'),
+    ('config', r'(?:ConfigCompositionException|MissingConfigException|ConfigKeyError|yaml.parser.ParserError|JSONDecodeError):'),
+    ('syntax', r'^(?:SyntaxError|IndentationError|TabError):'),
     ('missing', r'^FileNotFoundError:|No such file or directory|: command not found'),
     ('access', r'PermissionError:|Permission denied|\[Errno 13\]'),
     ('assert', r'^\s*AssertionError(?:$|:)'),
     ('alloc', r'^MemoryError(?:$|:)|std::bad_alloc|Cannot allocate memory'),
 ]
 LABELS = {
+    'gpu_mapping': ('GPU 映射异常', '请核对分配数量与 CUDA 可见设备'),
+    'driver_init': ('CUDA 初始化失败', '请核对驱动和设备可见性'),
+    'nccl': ('分布式通信异常', '请检查 torchrun、NCCL 和各进程状态'),
+    'rendezvous': ('分布式建联失败', '请检查端口及进程连接'),
+    'arguments': ('启动参数错误', '参数缺失或格式不匹配'),
+    'config': ('配置加载失败', '配置文件缺失或无法解析'),
+    'syntax': ('脚本语法错误', '请核对脚本及解释器版本'),
+    'worker_exit': ('子进程异常退出', '启动器收到非零退出码，根因待确认'),
+    'runtime': ('运行时异常', '检测到未分类运行时异常，根因待确认'),
     'acl_busy': ('存储文件暂忙', '授权访问遇到临时冲突，未确认是权限拒绝'),
     'acl_denied': ('文件访问被拒绝', '检查目录遍历权限和文件读取权限'),
     'acl_policy': ('授权操作不允许', '检查文件归属、ACL 和存储策略'),
@@ -152,6 +165,10 @@ def classify(data, prefix=b''):
             return 'mps_output'
         if re.search(rule, summary, re.I | re.M):
             return key
+    if re.search(r'(ChildFailedError|CalledProcessError|ProcessRaisedException):',summary):
+        return 'worker_exit'
+    if re.search(r'^(?:RuntimeError|TypeError|ValueError|KeyError):',summary,re.M):
+        return 'runtime'
     return None
 
 

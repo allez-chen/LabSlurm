@@ -850,7 +850,8 @@ def _read_status():
         alloc_by_node.setdefault(a_name, []).append(a_slot)
     retries_by_slot = {}
     for r in retry_state.values():
-        retries_by_slot.setdefault((r["node"], r["index"]), []).append(r)
+        for idx in r.get("indices", [r["index"]]):
+            retries_by_slot.setdefault((r["node"], idx), []).append(r)
 
     # Pre-index per-(node, jid) GPU placement, active processes, and co-located peers in O(G).
     node_job_gpus = {}

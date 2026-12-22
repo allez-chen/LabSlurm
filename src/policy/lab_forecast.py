@@ -265,7 +265,7 @@ def forecast(job, start, now, deadline, groups, pools, points=(), matched=None):
     )
 
 
-def prepare(live, allocations, ram, past, now, rows, parse_limit, record_key, tracked=None):
+def prepare(live, allocations, ram, past, now, rows, parse_limit, record_key, tracked=None, factors_by_method=None):
     pools = index(rows)
     known = {(j, start): groups for j, start, _, _, groups in rows}
     factors = sharing(past.values())
@@ -297,6 +297,8 @@ def prepare(live, allocations, ram, past, now, rows, parse_limit, record_key, tr
                 factors.get((key, len(jobs))),
             )
             if estimate:
+                if not paused:
+                    adjust_history(estimate, now, v['start'] + limit, factors_by_method or {}, now-v['start'])
                 result[j] = dict(estimate, start=v['start'], node=node, paused=paused)
             elif paused:
                 result[j] = dict(start=v['start'], node=node, paused=True, capped=True)
@@ -328,6 +330,75 @@ def benefit(card, need):
         return 0
     return round(sum(p * w for p, w in zip(curves[need], WEIGHTS)), 2)
 
+def cohort(method, age):
+    return method + (':early' if age < 900 else ':middle' if age < 3600 else ':long')
+
+
+def calibrate(path, now):
+    """Fit on earlier completions. Validate on the following day, with one vote per run."""
+    from contextlib import closing
+    import sqlite3
+    if not path.exists():
+        return dict(ts=now, factors={})
+    groups = defaultdict(lambda: (defaultdict(list),defaultdict(list)))
+    split = now - 86400
+    with closing(sqlite3.connect('file:' + str(path) + '?mode=ro',uri=True,timeout=.5)) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='samples'").fetchone():
+            return dict(ts=now, factors={})
+        raw = 'coalesce(raw_eta,eta)' if any(r[1]=='raw_eta' for r in db.execute(
+            'pragma table_info(samples)')) else 'eta'
+        for method,j,start,obs,pred,finish in db.execute(
+            'SELECT method,job,start,observed,' + raw + ',finish FROM samples '
+            "WHERE finish BETWEEN ? AND ? AND method NOT IN ('progress','missing') "
+            'AND weak=1 AND observed < finish AND eta IS NOT NULL', (now-30*86400,now-1)):
+            if pred and pred > obs and (finish < split or obs >= split):
+                groups[cohort(method,obs-start)][int(obs>=split)][j,start].append(
+                    (finish-obs,pred-obs))
+    factors,validation = {},{}
+    def loss(rows, scale):
+        return sum(sum(abs(t-scale*p) for t,p in v)/len(v) for v in rows.values())/len(rows)
+    for key,(train,test) in groups.items():
+        if len(train)<10 or len(test)<5:
+            continue
+        factor = min((1,.95,1.05,.85,1.15,.75,1.25,.67,1.5), key=lambda k: loss(train,k))
+        baseline,trial = loss(test,1),loss(test,factor)
+        validation[key] = dict(train=len(train), test=len(test), candidate=factor,
+                               original_mae=round(baseline,2), test_mae=round(trial,2))
+        if trial < baseline*.95 and loss(train,factor) < loss(train,1)*.99:
+            factors[key] = factor
+    return dict(ts=now, factors=factors, validation=validation)
+
+
+def adjust_history(row, now, deadline, factors, age):
+    if row['method']=='progress' or row['capped'] or not row['low_confidence']:
+        return
+    factor = factors.get(cohort(row['method'],age), 1)
+    if factor == 1 or not .67 <= factor <= 1.5:
+        return
+    row['raw_eta'] = row['eta']
+    row['calibration'] = factor
+    corrected = now + max(1, round((row['eta']-now)*factor))
+    row.update(eta=min(deadline,corrected), capped=corrected>=deadline)
+    old = row['prob']
+    row['prob'] = [1.0 if now+h>=deadline else max(
+        (p for t,p in zip(HORIZONS,old) if t*factor<=h and now+t<deadline), default=0.0)
+        for h in HORIZONS]
+
+
+def reconcile(path, records):
+    """Backfill a previously recorded forecast only on an exact sacct attempt."""
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(path, timeout=2)) as db, db:
+        for job,start,node,finish in records:
+            if finish <= start:
+                continue
+            db.execute('UPDATE samples SET finish=? WHERE job=? AND start=? AND node=? '
+                       'AND finish IS NULL AND observed>=start AND observed<?',
+                       (finish, job, start, node, finish))
+        return db.total_changes
+
+
 def record_accuracy(path, live, estimates, completed, now):
     """One observation per five-minute age bucket, never feed outcomes back into ranking."""
     import sqlite3
@@ -338,6 +409,8 @@ def record_accuracy(path, live, estimates, completed, now):
             job TEXT, start INTEGER, bucket INTEGER, node TEXT, profile TEXT,
             observed INTEGER, method TEXT, weak INTEGER, eta INTEGER, finish INTEGER,
             PRIMARY KEY(job,start,bucket))""")
+        if not any(x[1]=='raw_eta' for x in db.execute('pragma table_info(samples)')):
+            db.execute('ALTER TABLE samples ADD COLUMN raw_eta INTEGER')
         db.execute("""CREATE VIEW IF NOT EXISTS errors AS
             SELECT *, eta-finish AS signed_s, abs(eta-finish) AS absolute_s,
               100.0*abs(eta-finish)/(finish-observed) AS relative_pct,
@@ -372,13 +445,13 @@ def record_accuracy(path, live, estimates, completed, now):
             e = estimates.get(j) or {}
             valid = (e.get('node') == v['node'] and e.get('start') == v['start']
                      and e.get('capped') is False and e.get('eta',0) > now and not e.get('paused'))
-            db.execute("""INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,NULL)
+            db.execute("""INSERT INTO samples (job,start,bucket,node,profile,observed,method,weak,eta,finish,raw_eta) VALUES (?,?,?,?,?,?,?,?,?,NULL,?)
                 ON CONFLICT(job,start,bucket) DO UPDATE SET observed=excluded.observed,
-                method=excluded.method,weak=excluded.weak,eta=excluded.eta
+                method=excluded.method,weak=excluded.weak,eta=excluded.eta,raw_eta=excluded.raw_eta
                 WHERE samples.eta IS NULL AND excluded.eta IS NOT NULL AND samples.finish IS NULL""",
                 (j,v['start'],(now-v['start'])//300,v['node'],v['perf'],now,
                  e.get('method') if valid else 'missing',e.get('low_confidence') if valid else None,
-                 e.get('eta') if valid else None))
+                 e.get('eta') if valid else None,e.get('raw_eta') if valid else None))
         if now // 3600 != db.execute('PRAGMA user_version').fetchone()[0]:
             db.execute('DELETE FROM samples WHERE observed<?',(now-30*86400,))
             db.execute('PRAGMA user_version=%d' % (now//3600))

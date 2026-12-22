@@ -129,8 +129,8 @@ def commitments():
             if hold['node'] not in result:
                 continue
             _, total, indices = result[hold['node']]
-            idx = hold['index']
-            indices[idx] = indices.get(idx, 0) + (hold['shards'] or total)
+            for idx in hold.get('indices', [hold['index']]):
+                indices[idx] = indices.get(idx, 0) + (hold['shards'] or total)
     except (
         KeyError,
         TypeError,

@@ -257,7 +257,8 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
     retries = defaultdict(list)
     for grant in holds:
         if grant['until'] > now:
-            retries[grant['node'], grant['index']].append(grant)
+            for idx in grant.get('indices', [grant['index']]):
+                retries[grant['node'], idx].append(grant)
 
     cards = {}
     for node, state in devices.items():
@@ -352,7 +353,7 @@ def whole_targets(jobs, now, live, devices, allocations, holds, disabled, profil
     )
 
 
-def _group(row, now, cards, occupied):
+def _group(row, now, cards, occupied, prior=None):
     """Select N distinct devices on ONE host. Minimize the last release first."""
     count = row.get('gpus', 1)
     if not 1 <= count <= plan.MAX_GPUS:
@@ -374,6 +375,18 @@ def _group(row, now, cards, occupied):
     if not choices:
         return None
     times, group, node = min(choices)
+    # Keep a valid set through small ETA fluctuations, never hold a job
+    # off an immediate fit. Earlier queue claims override an old assignment.
+    if prior and times[0] > now:
+        old_node,old_ids = prior
+        keys = [(old_node,i) for i in old_ids]
+        if (old_node in row['nodes'] and len(set(old_ids))==len(old_ids)==count
+                and all(k in cards and k not in occupied for k in keys)
+                and len({cards[k]['physical'] for k in keys})==count):
+            old = sorted((cards[k]['release'],cards[k]['physical'],k[1]) for k in keys)
+            grace = min(1800,max(120,(times[0]-now)//10))
+            if old[-1][0] <= times[0]+grace and old[-1][0] > now:
+                node,group,times = old_node,old,(old[-1][0],)
     indices = [x[-1] for x in group]
     physical = [x[-2] for x in group]
     selected = [cards[node, idx] for idx in indices]
@@ -505,7 +518,7 @@ def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None, l
     return placements
 
 
-def joint_targets(jobs, now, cards, unit=4, fit=None, *, accruing=None):
+def joint_targets(jobs, now, cards, unit=4, fit=None, *, accruing=None, previous=None):
     """One priority walk for both classes. Hard claims never overlap."""
     groups, aged = {}, {}
     taken, reserved, modes = set(), defaultdict(int), {}
@@ -523,7 +536,8 @@ def joint_targets(jobs, now, cards, unit=4, fit=None, *, accruing=None):
         if not future:
             seen.add(owner)
         if whole:
-            pick = _group(row, now, cards, taken | set(reserved))
+            prior = (previous or {}).get((row['id'],row['start']))
+            pick = _group(row, now, cards, taken | set(reserved), prior)
             if not pick:
                 continue
             node, group = pick
@@ -685,6 +699,101 @@ def _amend(job, spec, secret, submitted_plan, retries):
     return 'not-updated'
 
 
+def previous_groups(now):
+    snapshot = obs.read(plan.HOME / 'whole.json')
+    if not 0 <= now - snapshot.get('ts', 0) <= 35:
+        return {}
+    return {(row['id'],row['submitted']):(node,tuple(row['indices']))
+            for node,first in snapshot.get('nodes',{}).items()
+            for row in (first,*first.get('others',[])) if row.get('indices')}
+
+
+def audit_plan(now, jobs, targets, aged, blocked, cards):
+    """Transition-only record; no users, commands or training output."""
+    import json
+    import sqlite3
+    from contextlib import closing
+
+    state = {}
+    for node,first in targets.items():
+        for g in (first,*first.get('others',[])):
+            key = f"{g['id']}.{g['submitted']}"
+            state[key] = [node, sorted(g['indices']), g['phase'], 0]
+    for j,r in aged.items():
+        state[f"{j}.{r['submitted']}"] = [r['node'],[r['index']],2,r['width']]
+    pending = {f"{r['id']}.{r['start']}":r for r in jobs}
+    with closing(sqlite3.connect(plan.HOME/'placement.sqlite3',timeout=.2)) as db, db:
+        db.execute('CREATE TABLE IF NOT EXISTS changes(t INTEGER, attempt TEXT, reason TEXT, detail TEXT)')
+        db.execute('CREATE TABLE IF NOT EXISTS last_plan(id INTEGER PRIMARY KEY, data TEXT)')
+        raw = db.execute('SELECT data FROM last_plan WHERE id=1').fetchone()
+        before = json.loads(raw[0]) if raw else {}
+        if before != state:
+            for key in sorted(set(before)|set(state)):
+                a,b = before.get(key),state.get(key)
+                if a == b:
+                    continue
+                reason = 'new' if not a else 'reselect'
+                if not b:
+                    reason = 'left_queue' if key not in pending else 'no_longer_selected'
+                elif a and a[:2]==b[:2]:
+                    reason = 'phase_or_width'
+                if a and a[0] in blocked:
+                    reason = 'node_disabled'
+                elif a and any((a[0],idx) not in cards for idx in a[1]) and key in pending:
+                    reason = 'inventory_unavailable'
+                detail = dict(old=a,new=b,priority=pending.get(key,{}).get('priority'),
+                              candidates=[[n,i,c['physical'],c['used'],c['release'],c['retry_until']]
+                                          for (n,i),c in cards.items() if n in
+                                          pending.get(key,{}).get('nodes',[])])
+                db.execute('INSERT INTO changes VALUES (?,?,?,?)',
+                           (now,key,reason,json.dumps(detail,separators=(',',':'))))
+            db.execute('INSERT OR REPLACE INTO last_plan VALUES (1,?)',(json.dumps(state),))
+        db.execute('CREATE TABLE IF NOT EXISTS events(us INTEGER, kind TEXT, detail TEXT, PRIMARY KEY(us,kind,detail))')
+        last = db.execute('PRAGMA user_version').fetchone()[0]
+        if now-last < 60:
+            return
+        # Timestamp overlap makes crash/restart idempotent. Persist only plugin fields.
+        since = max(now-3600,last-2)
+        proc = subprocess.run(['/usr/bin/journalctl','-q','-u','slurmctld','--no-pager',
+                               '--since=@'+str(since),'--until=@'+str(now),'-o','json',
+                               '--output-fields=MESSAGE','-n','3000','-g',
+                               'lab-allocated |lab-backfill |lab retry: |lab-placement job='],
+                              capture_output=True, text=True,timeout=2)
+        if proc.returncode not in (0,1) or (proc.returncode and proc.stderr):
+            return
+        seen = set()
+        for line in proc.stdout.splitlines():
+            event = json.loads(line)
+            text = event.get('MESSAGE','')
+            if not isinstance(text,str):
+                continue
+            m = re.search(r'select/cons_tres: \w+: (lab-allocated|lab-backfill|lab retry:|lab-placement) (.+)',text)
+            if not m:
+                continue
+            kind,body=m.groups()
+            fields = re.findall(r'\b(?:[Jj]ob(?:Id)?|submit|node|owner|slot|begin|limit|candidate|allocation|mask|gpu_index|shards|until|deadline|reject)=[a-zA-Z0-9_.-]+',body)
+            fields += re.findall(r'\b[0-9]+/[0-9]+:[a-z_]+\b',body)
+            detail = ' '.join(fields)[:900]
+            if not detail or (kind,detail) in seen:
+                continue
+            seen.add((kind,detail))
+            db.execute('INSERT OR IGNORE INTO events VALUES (?,?,?)',
+                       (int(event['__REALTIME_TIMESTAMP']),kind,detail))
+        for table,field,mult,limit in [('events','us',1000000,150000),('changes','t',1,15000)]:
+            db.execute(f'CREATE INDEX IF NOT EXISTS {table}_time ON {table}({field})')
+            db.execute(f'DELETE FROM {table} WHERE {field}<?',((now-30*86400)*mult,))
+            db.execute(f'DELETE FROM {table} WHERE rowid <= (SELECT rowid FROM {table} ORDER BY rowid DESC LIMIT 1 OFFSET {limit})')
+        db.execute('PRAGMA user_version=%d'%now)
+
+
+def audit_safe(*args):
+    try:
+        audit_plan(*args)
+    except Exception:
+        import logging
+        logging.exception('placement audit unavailable')
+
+
 def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
     jobs = query() if snapshot is None else list(pending(snapshot))
     press = pressure(jobs, unit, now)
@@ -706,6 +815,7 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
     if not jobs:
         publish_whole({}, now)
         publish_shards({}, now)
+        audit_safe(now, [], {}, {}, set(), {})
         return
     host = ENDPOINTS.get(socket.gethostname().split('.')[0])
     if not host or not lab_drain._leader(host):
@@ -724,7 +834,7 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
     last = obs.read(plan.HOME / 'decisions.json').get('last', {})
     last = {k: t for k, t in last.items() if now - t < 90}
     estimates = plan.read_json(plan.HOME / 'duration.json')
-    targets, aged = {}, {}
+    targets, aged, cards = {}, {}, {}
     has_aged_shard = any(now - j['start'] >= SHARD_WAIT for j in jobs)
     if resources and (has_aged_shard or any(j['width'] == 0 for j in jobs)):
         from lab_job_events import gpu_retries
@@ -733,10 +843,11 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
         profiles = estimates.get('profiles', {}) if 0 <= now - estimates.get('ts', 0) <= 900 else {}
         cards = card_inventory(now, *resources, held, disabled | excluded, profiles, unit, forecasts)
         targets, aged = joint_targets(
-            jobs, now, cards, unit, plan.read_fit, accruing=accruing_jobs(now)
+            jobs, now, cards, unit, plan.read_fit, accruing=accruing_jobs(now), previous=previous_groups(now)
         )
     publish_whole(targets, now)
     publish_shards(aged, now)
+    audit_safe(now, jobs, targets, aged, disabled | excluded, cards)
     markers = lab_edit.pending_markers()
     lab_edit.reconcile_age(markers, jobs, secret, now, epoch)
     for job in sorted(jobs, key=lambda r: (-r['priority'], r['start'])):

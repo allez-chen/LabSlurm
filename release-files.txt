@@ -39,6 +39,7 @@ slurm/cons_tres/ram_floor.h
 slurm/cons_tres/rank.h
 slurm/cons_tres/retry.h.in
 slurm/mps-exit.patch
+slurm/qos-runtime.patch
 src/commands/apply-4gb-shards.py.in
 src/commands/install-ai-rule.sh.in
 src/commands/lab-cancel.in

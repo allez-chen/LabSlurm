@@ -580,6 +580,12 @@ def gpu_retries(now, private=False):
         return result
     for line in lines:
         f = line.split()
+        group = f[:1] == ['G']
+        if group:
+            if len(f)!=14 or not f[-1].isdigit():
+                continue
+            mask = int(f[-1])
+            f = f[1:-1]
         if (
             len(f) not in (10, 11, 12)
             or f[2] not in NODES
@@ -598,6 +604,12 @@ def gpu_retries(now, private=False):
         result[f[0]] = dict(
             job=f[0], node=f[2], index=idx, shards=units, end=end, until=until, deadline=deadline
         )
+        if group:
+            indices = [i for i in range(32) if mask & (1 << i)]
+            if units or not 1 < len(indices) <= 16 or idx not in indices or mask >= 1 << 32:
+                del result[f[0]]
+                continue
+            result[f[0]]['indices'] = indices
         if private:
             result[f[0]].update(machine=len(f) == 12 and f[11] == '1', account=f[6], owner=f[7])
     return result
@@ -605,6 +617,8 @@ def gpu_retries(now, private=False):
 
 def gpu_note(r, events=None):
     amount = f"{r['shards']} 片" if r['shards'] else '整卡'
+    if r.get('indices'):
+        amount = f"{len(r['indices'])} 张整卡联合"
     note = f"#{r['job']} · {amount}保留至 {stamp(r['until'])}"
     if r.get("deadline"):
         if lab_retry_view is not None:

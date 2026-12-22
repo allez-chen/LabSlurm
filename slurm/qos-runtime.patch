@@ -1,0 +1,54 @@
+--- a/src/slurmctld/acct_policy.c
++++ b/src/slurmctld/acct_policy.c
+@@ -939,7 +939,10 @@
+ 		 */
+ 		if (job_ptr->qos_ptr &&
+ 		    (job_ptr->qos_ptr->usage_factor >= 0))
+-			time_limit_secs *= job_ptr->qos_ptr->usage_factor;
++			/* LabSlurm: mutable personal factors price usage, never remaining wall time. */
++			if (!job_ptr->qos_ptr->name || strncmp(job_ptr->qos_ptr->name, "q_", 2)) {
++				time_limit_secs *= job_ptr->qos_ptr->usage_factor;
++			}
+ 		for (i = 0; i < slurmctld_tres_cnt; i++) {
+ 			if (i == TRES_ARRAY_ENERGY)
+ 				continue;
+@@ -3004,8 +3007,11 @@
+ 
+ 	/* take into account usage factor */
+ 	if (job_ptr->qos_ptr && (job_ptr->qos_ptr->usage_factor >= 0)) {
+-		time_limit_secs *= job_ptr->qos_ptr->usage_factor;
+-		new_time_limit_secs *= job_ptr->qos_ptr->usage_factor;
++		/* LabSlurm: mutable personal factors price usage, never remaining wall time. */
++		if (!job_ptr->qos_ptr->name || strncmp(job_ptr->qos_ptr->name, "q_", 2)) {
++			time_limit_secs *= job_ptr->qos_ptr->usage_factor;
++			new_time_limit_secs *= job_ptr->qos_ptr->usage_factor;
++		}
+ 	}
+ 
+ 	/* clang needs these memset to avoid a warning */
+--- a/src/plugins/priority/multifactor/priority_multifactor.c
++++ b/src/plugins/priority/multifactor/priority_multifactor.c
+@@ -1046,7 +1046,10 @@
+ 		/* apply usage factor */
+ 		if (job_ptr->qos_ptr &&
+ 		    (job_ptr->qos_ptr->usage_factor >= 0))
+-			usage_factor = job_ptr->qos_ptr->usage_factor;
++			/* LabSlurm: mutable personal factors price usage, never remaining wall time. */
++			if (!job_ptr->qos_ptr->name || strncmp(job_ptr->qos_ptr->name, "q_", 2)) {
++				usage_factor = job_ptr->qos_ptr->usage_factor;
++			}
+ 		usage_factor *= (double)(last_ran - job_ptr->start_time);
+ 
+ 		for (i=0; i<slurmctld_tres_cnt; i++) {
+@@ -1187,7 +1190,10 @@
+ 		real_nodecay *= qos->usage_factor;
+ 		run_nodecay  *= qos->usage_factor;
+ 
+-		tres_time_delta *= qos->usage_factor;
++		/* LabSlurm: mutable personal factors price usage, never remaining wall time. */
++		if (!qos->name || strncmp(qos->name, "q_", 2)) {
++			tres_time_delta *= qos->usage_factor;
++		}
+ 	}
+ 	if (job_ptr->tres_alloc_cnt) {
+ 		for (i=0; i<slurmctld_tres_cnt; i++) {

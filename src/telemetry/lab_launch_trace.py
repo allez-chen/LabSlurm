@@ -3,6 +3,7 @@
 import os, re, socket, sys
 
 STAGES = {
+    'multigpu': '多卡预检',
     'dispatch': '派发参数校验',
     'signature': '签名校验',
     'payload': '派发数据解析',
@@ -24,6 +25,9 @@ STAGES = {
     'exec': '用户程序执行交接',
 }
 ERRORS = {
+    'mapping': '分配与可见 GPU 数量或设备映射不一致',
+    'cuda': 'CUDA 驱动初始化或设备枚举失败',
+    'nccl': 'torchrun 或 NCCL 集合通信预检失败',
     'ok': '',
     'reject': '校验未通过',
     'missing': '路径或程序不存在',
@@ -74,5 +78,95 @@ def mark(stage, kind='ok'):
         pass
 
 
+def device_check(count, env, driver, mapping=None):
+    # Slurm global IDs and container-local CUDA ordinals can differ. Compare
+    # cardinality and UUIDs, not the numbers in the two ordinal namespaces.
+    import ctypes
+    for name in ('SLURM_JOB_GPUS', 'CUDA_VISIBLE_DEVICES'):
+        raw = env.get(name)
+        if raw is None:
+            continue
+        ids = [v.strip() for v in raw.split(',')]
+        if len(ids) != count or len(set(ids)) != count or not all(ids):
+            return 'mapping'
+    n = ctypes.c_int()
+    if driver.cuInit(0) or driver.cuDeviceGetCount(ctypes.byref(n)):
+        return 'cuda'
+    if n.value != count:
+        return 'mapping'
+    uuids = set()
+    for i in range(count):
+        device, uuid = ctypes.c_int(), ctypes.create_string_buffer(16)
+        if driver.cuDeviceGet(ctypes.byref(device), i) or driver.cuDeviceGetUuid(uuid, device):
+            return 'cuda'
+        uuids.add(uuid.raw)
+    if len(uuids) != count:
+        return 'mapping'
+    slots = env.get('SLURM_JOB_GPUS', '').split(',')
+    if mapping and all(k.isdigit() for k in slots):
+        import uuid as uid
+        expected = {u.lower() for u,row in mapping.items() if str(row['slurm_idx']) in slots}
+        if len(expected) == count and expected != {'gpu-'+str(uid.UUID(bytes=u)) for u in uuids}:
+            return 'mapping'
+    return None
+
+
+def preflight(count, nccl=False):
+    """Run in a bounded child after switching to the target job identity."""
+    import subprocess
+    import signal
+    if not 2 <= count <= 16 or not os.getenv('SLURM_JOB_ID'):
+        return 'mapping'
+    stages = [(['/usr/bin/python3', '-IB', __file__, '--cuda', str(count)], 25, 'cuda')]
+    if nccl:
+        stages.append((['python', '-m', 'torch.distributed.run', '--standalone',
+                        '--nproc-per-node', str(count), __file__, '--collective'], 90, 'nccl'))
+    for cmd, seconds, error in stages:
+        try:
+            with subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.DEVNULL) as proc:
+                try:
+                    rc = proc.wait(timeout=seconds)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    return 'timeout'
+        except OSError:
+            return error
+        if rc:
+            return 'mapping' if error == 'cuda' and rc == 42 else error
+    return None
+
+
+def collective():
+    import datetime
+    import torch
+    import torch.distributed as dist
+    local = int(os.environ['LOCAL_RANK'])
+    torch.cuda.set_device(local)
+    dist.init_process_group('nccl', timeout=datetime.timedelta(seconds=45))
+    try:
+        value = torch.ones(1, device='cuda')
+        dist.all_reduce(value)
+        if value.item() != dist.get_world_size():
+            raise RuntimeError('NCCL all-reduce mismatch')
+    finally:
+        dist.destroy_process_group()
+
+
 if __name__ == '__main__':
-    mark(*sys.argv[1:])
+    if sys.argv[1:2] == ['--cuda']:
+        import ctypes
+        import json
+        from pathlib import Path
+        try:
+            mapping = json.loads(Path('/run/lab-slurmd-gres-map.json').read_text()).get('map')
+        except (ValueError, OSError, AttributeError):
+            mapping = None
+        status = device_check(int(sys.argv[2]), os.environ, ctypes.CDLL('libcuda.so.1'), mapping)
+        sys.exit(42 if status == 'mapping' else int(bool(status)))
+    elif sys.argv[1:] == ['--collective']:
+        collective()
+    else:
+        mark(*sys.argv[1:])

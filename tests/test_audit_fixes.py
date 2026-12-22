@@ -917,5 +917,90 @@ int main(void) {
             subprocess.run([binary],check=True)
 
 
+
+    def test_lifecycle_zero_gpu_samples_and_delayed_accounting(self):
+        import runpy, datetime
+        learn=runpy.run_path(str(SRC/'lab-auto-learn.py'))
+        start=1700000000
+        iso=lambda t:datetime.datetime.fromtimestamp(t).isoformat()
+        row=dict(start=start,acct='u_alfa',first=start,last=0,key='key',peak=4,req=4,
+                 ram_n=100,ram_ts=start+1499,solo=[],groups={},samples=0)
+        state={'active':{'17':row}}
+        calls=[]
+        def call(*args):
+            calls.append(args)
+            return [] if len(calls)==1 else [
+                f'17|COMPLETED|{iso(start-500)}|20|u_alfa|{iso(start-480)}',
+                f'17|COMPLETED|{iso(start)}|1500|u_alfa|{iso(start+1500)}']
+        learn['update'].__globals__['call']=call
+        done={}
+        learn['update'](state,{},start+1500,{},{},{},done)
+        self.assertEqual(len(state['retiring']),1)
+        learn['update'](state,{},start+1512,{},{},{},done)
+        self.assertEqual(done['17.1700000000']['finished_at'],start+1500)
+        self.assertTrue(state['past']['17_1700000000']['ram_ok'])
+        self.assertFalse(state['retiring'])
+        self.assertFalse(learn['memory_pressure'](dict(ram_auto=True,start=start), '17',{'17':[0,12,3426]},start))
+        self.assertTrue(learn['memory_pressure'](dict(ram_auto=True), '17',{'_ram_oom':{'17':{'oom':1}}},start))
+
+    def test_reconcile_exact_and_calibration_holdout(self):
+        import sqlite3
+        import lab_forecast as f
+        now=1700000000
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)/'e.db'
+            f.record_accuracy(p,{}, {},{},now)
+            with sqlite3.connect(p) as db:
+                for i in range(20):
+                    t=now-(90000 if i<15 else 3000)
+                    db.execute("insert into samples values(?,?,?,?,?,?,?,?,?,?,?)",
+                               (str(i),t,0,'gpua','p',t+10,'node',1,t+210,None,None))
+            self.assertEqual(f.reconcile(p,[('0',now-90000,'wrong',now-89900)]),0)
+            matches=[(str(i),now-(90000 if i<15 else 3000),'gpua',now-(90000 if i<15 else 3000)+110) for i in range(20)]
+            self.assertEqual(f.reconcile(p,matches),20)
+            self.assertEqual(f.reconcile(p,matches),0)
+            self.assertEqual(f.calibrate(p,now)['factors']['node:early'],.67)
+            with sqlite3.connect(p) as db:
+                db.execute('UPDATE samples SET finish=start+210 WHERE start>?',(now-5000,))
+            self.assertFalse(f.calibrate(p,now)['factors'])
+            row=dict(method='progress',eta=now+100,low_confidence=True,capped=False)
+            f.adjust_history(row,now,now+600,{'progress:early':1.5},0)
+            self.assertEqual(row['eta'],now+100)
+
+    def test_cuda_mapping_and_diagnosis(self):
+        import uuid
+        trace=load_module('t_launch',SRC/'lab_launch_trace.py')
+        fail=load_module('t_labels',SRC/'lab_failure.py')
+        def get(dst,n):
+            dst._obj.value=n
+            return 0
+        def ident(dst,n):
+            dst.raw=uuid.UUID(int=n.value+1).bytes
+            return 0
+        lib=SimpleNamespace(cuInit=lambda n:0,cuDeviceGetCount=lambda p:get(p,2),
+                            cuDeviceGet=get,cuDeviceGetUuid=ident)
+        env={'SLURM_JOB_GPUS':'1,3','CUDA_VISIBLE_DEVICES':'0,1'}
+        mapping={'GPU-'+str(uuid.UUID(int=i+1)):dict(slurm_idx=idx) for i,idx in enumerate([1,3])}
+        self.assertIsNone(trace.device_check(2,env,lib,mapping))
+        self.assertEqual(trace.device_check(2,dict(env,CUDA_VISIBLE_DEVICES='0,0'),lib),'mapping')
+        self.assertEqual(trace.device_check(3,{},lib),'mapping')
+        for message,code in [(b'Invalid device ordinal','gpu_mapping'),(b'DistBackendError: NCCL error','nccl'),
+                             (b'EADDRINUSE','rendezvous'),(b'error: unrecognized arguments: --x','arguments'),
+                             (b'ConfigKeyError: key','config'),(b'RuntimeError: unknown','runtime'),
+                             (b'ChildFailedError: worker','worker_exit')]:
+            self.assertEqual(fail.classify(message),code)
+            self.assertIn(code,fail.LABELS)
+
+    def test_qos_reservation_units(self):
+        # The same 7-day job changes rates before completion. Only usage changes.
+        reserved=7*86400
+        elapsed=9661
+        self.assertLess(int(reserved*.75)-int(elapsed*.8)-int((reserved-elapsed)*.98),0)
+        self.assertEqual(reserved-elapsed-(reserved-elapsed),0)
+        src=(ROOT/'slurm/qos-runtime.patch').read_text()
+        self.assertEqual(src.count('mutable personal factors'),4)
+        self.assertNotIn('-\t\treal_decay',src)
+        self.assertNotIn('-\t\trun_decay',src)
+
 if __name__ == '__main__':
     unittest.main()

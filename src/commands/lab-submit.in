@@ -255,6 +255,8 @@ def main():
         help="Reserve whole GPU(s) independently of the --vram budget; MPS off",
     )
     p.add_argument("--forward-ml-auth", action="store_true", help="Forward scoped HF/W&B environment tokens only to a non-MPS job")
+    p.add_argument("--check-nccl", action="store_true",
+                   help="Before multi-GPU training, test torchrun/NCCL using python on the job PATH")
     p.add_argument("--no-mps", action="store_true", help="Disable shared MPS wrapper even for type C")
     p.add_argument(
         "--input-file",
@@ -319,6 +321,8 @@ def main():
 
     if not 1 <= args.gpus <= MAX_GPUS:
         p.error(f"--gpus must be between 1 and {MAX_GPUS}")
+    if args.check_nccl and args.gpus < 2:
+        p.error("--check-nccl needs at least two GPUs")
     if args.gpus > 1 and not args.exclusive_gpu:
         args.exclusive_gpu = True
         print(
@@ -699,6 +703,7 @@ def main():
         "cmd": exec_cmd,
         "sched_mode": sched_mode,
         "use_mps": bool(use_mps),
+        "check_nccl": args.check_nccl,
         "profile_key": key,
         "auto_compute": auto_compute,
         "stepped_ram": stepped,

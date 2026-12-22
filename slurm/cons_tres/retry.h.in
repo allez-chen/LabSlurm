@@ -11,6 +11,7 @@ typedef struct {
     char node[72],account[80],owner[80];
     int index,units,mps,machine;
     uint64_t label,key;
+    uint32_t mask; /* Multi-GPU only. Zero preserves single-card v1 grants. */
 } retry_grant;
 #define LAB_CHAIN_SECONDS 1800
 #define LAB_RUNNING 192
@@ -74,6 +75,28 @@ static bool lab_matches(const retry_grant *r,const retry_grant *who,job_record_t
         (lab_machine_ticket(r,j) || ((!j->extra || strncmp(j->extra,"lab-recovery-",13)) && !r->machine &&
           ((who->label && who->label==r->label) || (who->key && who->key==r->key))));
 }
+static unsigned lab_mask(const retry_grant *r)
+{
+    return r->mask ? r->mask : (1U << r->index);
+}
+static int lab_group(const retry_grant *grants,int len,const retry_grant *who,
+                     job_record_t *job,const char *node,unsigned count)
+{
+    int choice=-1;
+    if(count<2 || count>16)return -1;
+    for(int i=0;i<len;i++){
+        const retry_grant *g=&grants[i];
+        if(!g->mask || __builtin_popcount(g->mask)!=count ||
+           (node && strcmp(node,g->node)) || !lab_matches(g,who,job))continue;
+        if(choice<0 || g->end<grants[choice].end)choice=i;
+    }
+    return choice;
+}
+/* Use an original group only as a unit. Otherwise fall back to unreserved devices. */
+static unsigned lab_group_fit(unsigned eligible,unsigned group)
+{
+    return group && (eligible & group)==group ? group : eligible & ~group;
+}
 static bool lab_grant_path(char *p,size_t len,const char *leaf)
 {
     return slurm_conf.state_save_location &&
@@ -97,10 +120,18 @@ static int lab_load_state(retry_grant *out,retry_runs *runs)
         }
         if(count>=LAB_RETRIES)continue;
         retry_grant r={0};
-        if(sscanf(row,"%u %ld %71s %d %d %d %79s %79s %"SCNu64" %"SCNu64" %ld %d",
+        if(row[0]=='G' && row[1]!=' ')continue;
+        if(sscanf(row[0]=='G' ? row+2 : row,"%u %ld %71s %d %d %d %79s %79s %"SCNu64" %"SCNu64" %ld %d",
              &r.job,&r.end,r.node,&r.index,&r.units,&r.mps,r.account,r.owner,&r.label,&r.key,&r.deadline,&r.machine)<10 ||
            r.index<0 || r.index>=32 || r.units<0 || r.units>96 ||
            r.end<=0 || r.end>now+2 || now>=lab_expiry(&r))continue;
+        if(row[0]=='G'){
+            unsigned mask=0;
+            if(sscanf(row,"G %*u %*d %*s %*d %*d %*d %*s %*s %*s %*s %*s %*d %u",&mask)!=1 ||
+               r.units || __builtin_popcount(mask)<2 || __builtin_popcount(mask)>16 ||
+               !(mask & (1U<<r.index)))continue;
+            r.mask=mask;
+        }
         out[count++]=r;
     }
     return count;
@@ -118,8 +149,11 @@ static void lab_save_grants(retry_grant *grants,int count,const retry_runs *runs
     bool ok=true;
     for(int i=0;i<count;i++){
         retry_grant *r=&grants[i];
-        if(fprintf(f,"%u %ld %s %d %d %d %s %s %"PRIu64" %"PRIu64" %ld %d\n",
+        if(r->mask && fputs("G ",f)<0)ok=false;
+        if(fprintf(f,"%u %ld %s %d %d %d %s %s %"PRIu64" %"PRIu64" %ld %d",
             r->job,r->end,r->node,r->index,r->units,r->mps,r->account,r->owner,r->label,r->key,r->deadline,r->machine)<0)ok=false;
+        if(r->mask && fprintf(f," %u",r->mask)<0)ok=false;
+        if(fputc('\n',f)==EOF)ok=false;
     }
     for(int i=0;i<runs->count;i++){
         const retry_run *a=&runs->items[i];
@@ -143,7 +177,15 @@ static bool lab_actual_gpu(job_record_t *j,retry_grant *r)
         gres_job_state_t *g=gs->gres_data;
         if(!g || !g->node_cnt || !g->gres_bit_alloc || !g->gres_bit_alloc[0])continue;
         bitstr_t *bits=g->gres_bit_alloc[0];
-        if(bit_set_count(bits)!=1)continue;
+        int size=bit_set_count(bits);
+        if(size<1 || size>16 || (size>1 && strcmp(gs->gres_name,"gpu")))continue;
+        if(size>1){
+            unsigned mask=0;
+            for(int t=0;t<32 && t<bit_size(bits);t++)
+                if(bit_test(bits,t))mask|=1U<<t;
+            if(__builtin_popcount(mask)!=size)continue;
+            r->mask=mask;
+        }
         r->index=bit_ffs(bits);
         if(r->index<0 || r->index>=32)continue;
         bool whole=!strcmp(gs->gres_name,"gpu");
@@ -162,7 +204,7 @@ static int lab_pick_grant(retry_grant *grants,int len,retry_grant *who,job_recor
     int choice=-1;
     for(int k=0;k<len;k++){
         retry_grant *r=&grants[k];
-        if(r->index!=idx || strcmp(node,r->node) || !lab_matches(r,who,j))continue;
+        if(r->mask || r->index!=idx || strcmp(node,r->node) || !lab_matches(r,who,j))continue;
         if(lab_machine_ticket(r,j))return k;
         if(choice<0 || grants[choice].end>r->end)choice=k;
     }
@@ -190,7 +232,14 @@ void lab_retry_job(job_record_t *j,bool finished)
 {
     retry_grant who={0},grants[LAB_RETRIES];
     if(!lab_identity(j,&who))return;
-    if(!finished){retry_grant actual={0};if(lab_actual_gpu(j,&actual))info("lab-placement job=%u node=%s allocation=%d",j->job_id,actual.node,actual.index);}
+    if(!finished){
+        retry_grant actual={0};
+        if(lab_actual_gpu(j,&actual)){
+            info("lab-placement job=%u node=%s allocation=%d",j->job_id,actual.node,actual.index);
+            info("lab-allocated job=%u node=%s mask=%u submit=%ld",j->job_id,actual.node,lab_mask(&actual),
+                 j->details ? (long)j->details->submit_time : 0L);
+        }
+    }
     bool failure=IS_JOB_FAILED(j)||IS_JOB_OOM(j)||IS_JOB_NODE_FAILED(j)||IS_JOB_BOOT_FAIL(j);
     long submitted=j->details?(long)j->details->submit_time:0;
     retry_runs runs={0};
@@ -229,11 +278,13 @@ void lab_retry_job(job_record_t *j,bool finished)
              who.node,who.index,who.units,lab_expiry(&who));
     }else{
         if(parent>=0 || !count || !lab_actual_gpu(j,&who))return;
-        int i=lab_pick_grant(grants,count,&who,j,who.node,who.index);
+        int i=who.mask ? lab_group(grants,count,&who,j,who.node,__builtin_popcount(who.mask))
+                       : lab_pick_grant(grants,count,&who,j,who.node,who.index);
+        if(who.mask && i<0)i=lab_group(grants,count,&who,j,NULL,__builtin_popcount(who.mask));
         /* A compatible alternate card can start immediately. Release the
          * machine reservation there and then, never leave a second benefit. */
         for(int k=0;k<count;k++){
-            if(lab_machine_ticket(&grants[k],j) && lab_matches(&grants[k],&who,j)){
+            if((!grants[k].mask || (who.mask && __builtin_popcount(who.mask)==__builtin_popcount(grants[k].mask))) && lab_machine_ticket(&grants[k],j) && lab_matches(&grants[k],&who,j)){
                 i=k;
                 break;
             }
@@ -254,6 +305,6 @@ static unsigned lab_reserved_mask(const char *node)
     int count=lab_load_grants(grants);
     unsigned mask=0;
     for(int i=0;i<count;i++)
-        if(!strcmp(node,grants[i].node))mask|=1U<<grants[i].index;
+        if(!strcmp(node,grants[i].node))mask|=lab_mask(&grants[i]);
     return mask;
 }

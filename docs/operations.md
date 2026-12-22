@@ -292,6 +292,16 @@ python3 tools/release_maintain.py export --site "$site" --repo "$repo" --install
 
 审计记录在主控 `journalctl -t lab-broker-action`。更新以单次含 GRES 的 Slurm RPC 限定 PD 状态。读回不符且作业仍可确认时恢复旧参数，若出现并发变化则停止并核查。上线先安装各节点执行端和共用模块，再启用控制器入口。回退前必须确认没有带 `edit1-` 标记的排队作业、重排或启动正在进行。
 
+### v0.7.3 部署与审计
+
+先检查个人 q_ 开头的 QoS 和关联未启用 GrpTRESRunMins、MaxTRESRunMins 等剩余时限配额。个人动态倍率仅用于已消耗的实际用量和 FairShare。剩余时限按未缩放的资源秒数计入、随时间释放、重算及扣除。非个人 QoS 沿用 Slurm 逻辑。未来若启用此类时限配额，需先复核两种单位的兼容性。此变更不追溯改账。
+
+必须在对应系统上从校验过的 Slurm 25.11.9 源码构建。十个构建产物均须通过 SHA256SUMS。主备的 slurmctld、priority_multifactor.so、select_cons_tres.so 必须配套原子替换，先备后主，逐台核对进程和加载的文件，保持 slurmstepd 运行。回滚时恢复同一批次的程序和插件。重试状态的 G 行记录完整的设备掩码，历史单卡记录仍兼容。旧控制器不识别 G 行，回滚前检查是否有未过期的多卡保护。
+
+控制器将预留变更、排队候选、重试、原生选卡、回填判定与实际分配记入私有 `/var/lib/lab-auto/placement.sqlite3`。changes 保存旧目标、新目标、原因和候选信息，events 保存脱敏的调度事件。回填判定不代表最终启动。每分钟采集，限近 30 天、15000 条变化与 150000 条事件，单批最多 3000 条，重复的同批判定合并。只用作诊断。旧保护组仍有效且改选收益不超过预计等待时间的 10%（最低 2 分钟、最高 30 分钟）时保持原组，能马上启动时优先选可启动的组合。
+
+作业结束后按编号、启动时间和账户查询终态，缺少 GPU 样本也保留 24 小时待核对。可在暂停学习定时器、备份历史与 ETA 库后调用 lab-auto-learn.py 中的 reconcile_history 修复已有的正常完工记录。回填只采信已核对的完整样本，不补造内存峰值。Auto 临时触限不等于内存压力。历史低置信度 ETA 按来源和已运行阶段分组，至少 10 个训练样本与后续 24 小时至少 5 个独立验证样本，验证集平均绝对误差改善超过 5% 才采用；每次完成等权，实时进度和高置信度估计保持原样。结果见 eta-calibration.json。
+
 ### v0.7.0 deployment
 
 Build against the exact target OS and pinned Slurm version. Verify all eight artifacts with

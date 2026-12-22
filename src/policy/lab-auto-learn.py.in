@@ -124,6 +124,7 @@ def queue_snapshot():
             mps=int(m[1]),
             req=int(mem[:-1]) / 1024 if re.fullmatch(r'\d+M', mem) else 0,
             acct=acct,
+            ram_auto=';LAB_RAM=E2;' in tag,
         )
     return out, pending, "\n".join(rows)
 
@@ -146,14 +147,16 @@ def finalize(r, seconds, success):
     )
     out = dict(
         end=end,
+        runtime=seconds, success=success,
         key=r['key'],
         req=r['req'],
         peak=r['peak'],
         pressure=r.get('pressure', False),
         ram_ok=bool(
-            covered
+            success and seconds >= 900 and r['first'] <= r['start'] + 90
+            and not r.get('pressure') and not r.get('invalid')
             and r['peak']
-            and r['ram_n'] >= 0.8 * r['samples']
+            and r['ram_n'] * 20 >= seconds * 0.75
             and r.get('ram_ts', 0) >= end - 90
         ),
     )
@@ -201,30 +204,51 @@ def histories(past):
     return history
 
 
+def memory_pressure(v, job, items, now):
+    if items.get('_ram_oom', {}).get(job):
+        return True
+    if not v.get('ram_auto'):
+        return bool(items[job][2])
+    import lab_ram
+    elastic = items.get('_elastic', {})
+    row = elastic.get('jobs', {}).get(job, {})
+    return (row.get('start') == v['start'] and row.get('account') == v['acct']
+            and elastic.get('node') == v['node'] and lab_ram.sustained_wait(elastic, row, now))
+
+
 def update(state, live, now, ram, gpu, alloc, completed=None):
     running = state.setdefault('active', {})
     past = state.setdefault('past', {})
-    for j in list(running):
-        if running[j]['last'] < now - 86400 and j not in live:
-            del running[j]
-    pending_done = set(running) - set(live)
-    if pending_done:
-        ids = ','.join(sorted(pending_done)[:250])
-        for line in call('sacct', '-aXnP', '-j', ids, '-o', 'JobIDRaw,State,Start,ElapsedRaw,Account,End'):
+    # Keep attempts independently of GPU visibility (including short,
+    # mixed-mode and CPU-only stages). A recycled ID may already be live.
+    retiring = state.setdefault('retiring', {})
+    for j, record in list(running.items()):
+        if j not in live or live[j].get('start') != record['start']:
+            record['departed'] = now
+            retiring[j + '.' + str(record['start'])] = running.pop(j)
+    for key, record in list(retiring.items()):
+        if now - record['departed'] > 86400:
+            del retiring[key]
+    if retiring:
+        batch = sorted(retiring, key=lambda k: retiring[k].get('checked', 0))[:250]
+        ids = ','.join(sorted({k.split('.')[0] for k in batch}))
+        for key in batch:
+            retiring[key]['checked'] = now
+        for line in call('sacct', '-aXnDP', '-j', ids, '-o', 'JobIDRaw,State,Start,ElapsedRaw,Account,End'):
             fields = line.split('|')
             if len(fields) not in (5, 6):
                 continue
             j, st, start, dur, acct = fields[:5]
             ended = fields[5] if len(fields) == 6 else ''
-            if (
-                j not in pending_done
-                or j not in running
-                or not dur.isdigit()
-                or st in ('RUNNING', 'COMPLETING', 'PENDING')
-            ):
+            try:
+                key = j + '.' + str(int(datetime.datetime.fromisoformat(start).timestamp()))
+            except (ValueError, OSError, OverflowError):
                 continue
-            r = running[j]
-            if datetime.datetime.fromtimestamp(r['start']).isoformat() != start or r['acct'] != acct:
+            r = retiring.get(key)
+            if not r or r['acct'] != acct or not dur.isdigit() or st.split(' ')[0] not in (
+                'COMPLETED','CANCELLED','FAILED','TIMEOUT','OUT_OF_MEMORY','NODE_FAIL',
+                'BOOT_FAIL','PREEMPTED','DEADLINE','REVOKED','SPECIAL_EXIT'
+            ):
                 continue
             if st.startswith('OUT_OF_MEMORY'):
                 r['pressure'] = True
@@ -236,11 +260,13 @@ def update(state, live, now, ram, gpu, alloc, completed=None):
                     finished = 0
                 completed[j + '.' + str(r['start'])] = dict(account=acct, state=st, finished_at=finished,
                                                             end=r['start'] + int(dur))
-            del running[j]
+            del retiring[key]
     state['past'] = {j: r for j, r in past.items() if r['end'] > now - 30 * 86400}
     history = histories(state["past"].values())
     bykey = defaultdict(list)
     for r in state['past'].values():
+        if r.get('reconciled'):
+            continue
         bykey[r['key']].append(r)
 
     for j, v in live.items():
@@ -271,7 +297,10 @@ def update(state, live, now, ram, gpu, alloc, completed=None):
             item = snap.get('items', {}).get(j)
             if item and item[1]:
                 r['peak'] = max(r['peak'], item[1] / G)
-                if item[2]:
+                if v.get('ram_auto') and 'pressure_schema' not in r:
+                    r.pop('pressure', None)
+                    r['pressure_schema'] = 2
+                if memory_pressure(v, j, snap['items'], now):
                     r['pressure'] = True
                 if snap['ts'] != r.get('ram_ts'):
                     r['ram_ts'] = snap['ts']
@@ -365,6 +394,34 @@ def update(state, live, now, ram, gpu, alloc, completed=None):
     return index, offers, dict(mode_counts)
 
 
+def reconcile_history(root, now):
+    """Only accept independently completed, uncensored records with a verified key."""
+    import lab_forecast
+    records = read(root/'survival.json').get('records', [])
+    state = read(root/'history.json')
+    past = state['past']
+    finished, recovered = [], []
+    for j, start, duration, done, keys in records:
+        if not done or duration < 1 or not 0 < start < start+duration <= now:
+            continue
+        match = re.fullmatch(r'exact:([0-9a-f]{32})[.]([a-z0-9]+)[.]([01])',keys[0])
+        if not match or match[2] not in NODES:
+            continue
+        node = match[2]
+        finished.append((j,start,node,start+duration))
+        attempt = f'{j}_{start}'
+        if attempt in past or state.get('active',{}).get(j,{}).get('start')==start:
+            continue
+        # Recovered times are authoritative. Never invent peak RAM or GPU data.
+        past[attempt] = dict(key=keys[0][6:],end=start+duration,runtime=duration,success=True,
+                             ram_ok=False,peak=0,req=0,pressure=False,reconciled=True)
+        recovered.append(attempt)
+    if recovered:
+        save(root/'history.json',state)
+    updated = lab_forecast.reconcile(root/'eta.sqlite3',finished)
+    return recovered, updated
+
+
 def main():
     now = int(time.time())
     live, pending, snapshot = queue_snapshot()
@@ -425,8 +482,16 @@ def main():
             tracked = lab_forecast.track(previous, live, ram, now)
             if tracked != previous:
                 save(ROOT / 'eta-progress.json', tracked)
+            calibration = read(ROOT/'eta-calibration.json')
+            if not 0 <= now - calibration.get('ts', 0) < 1800:
+                try:
+                    calibration = lab_forecast.calibrate(ROOT/'eta.sqlite3', now)
+                    save(ROOT/'eta-calibration.json', calibration)
+                except Exception:
+                    calibration = {}
+                    logging.exception('ETA calibration unavailable')
             forecasts = lab_forecast.prepare(live, allocations, ram, state['past'], now,
-                                             rows, lab_pending.seconds, a.record_key, tracked)
+                                             rows, lab_pending.seconds, a.record_key, tracked, calibration.get("factors", {}))
             save(ROOT / 'forecast.json', dict(ts=now, jobs=forecasts))
         except Exception:
             logging.exception('release forecast unavailable; retaining deadline fallback')

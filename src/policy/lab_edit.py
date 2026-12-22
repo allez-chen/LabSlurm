@@ -119,6 +119,7 @@ def apply_edit(payload, token, j, node, secret, signature):
         raise Refused('Execution payload or node mismatch')
     payload['targets'] = record['targets']
     payload['cpu_auto'] = record['cpu_auto']
+    payload['gpu_count'] = record['plan'].get('gpus', 1)
     prefix, env, command = unwrap(payload['cmd'])
     if env:
         width = record['plan']['widths'][node]

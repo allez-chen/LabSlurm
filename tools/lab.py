@@ -270,6 +270,10 @@ def prepare(upstream, rendered, work):
         ['/usr/bin/patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', str(ROOT / 'slurm/mps-exit.patch')],
         cwd=src, check=True,
     )
+    subprocess.run(
+        ['/usr/bin/patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', str(ROOT / 'slurm/qos-runtime.patch')],
+        cwd=src, check=True,
+    )
     target = src / 'src/plugins/select/cons_tres'
     for name in ('job_test.c', 'job_resources.c', 'select_cons_tres.c'):
         file = target / name
@@ -333,6 +337,18 @@ def build(out, site, upstream, jobs=2, release=None):
         [bin / 'slurmd', '-V'], text=True, timeout=10,
         env=dict(env, LD_LIBRARY_PATH=str(obj / 'src/api/.libs')))
     require(version.strip() == 'slurm ' + SLURM, 'Unexpected staged slurmd version')
+    run(obj, 'make', '-j' + str(jobs), '-C', 'src/slurmctld', 'slurmctld')
+    run(obj, 'make', '-j' + str(jobs), '-C', 'src/plugins/priority/multifactor')
+    controller = obj / 'src/slurmctld/.libs/slurmctld'
+    if not controller.is_file():
+        controller = obj / 'src/slurmctld/slurmctld'
+    for binary in (controller, obj / 'src/plugins/priority/multifactor/.libs/priority_multifactor.so'):
+        require(binary.read_bytes()[:4] == b'\x7fELF', 'Missing native controller artifact')
+        shutil.copyfile(binary, bin / binary.name)
+        (bin / binary.name).chmod(0o755)
+    version = subprocess.check_output([bin / 'slurmctld','-V'],text=True,timeout=10,
+                                      env=dict(env,LD_LIBRARY_PATH=str(obj/'src/api/.libs')))
+    require(version.strip() == 'slurm ' + SLURM,'Unexpected controller version')
     native = out / 'build-input/src/native'
     common = [
         '-Wall',
@@ -389,7 +405,7 @@ def build(out, site, upstream, jobs=2, release=None):
         bin / 'lab-ctl-probe',
     )
     # The daemon is a reviewed manual install, never a role auto-update target.
-    artifacts = (*NATIVE, 'slurmd')
+    artifacts = (*NATIVE, 'slurmd', 'slurmctld', 'priority_multifactor.so')
     for name in artifacts:
         require((bin / name).is_file() and not (bin / name).stat().st_mode & 0o6000, 'Invalid artifact')
     (out / 'SHA256SUMS').write_text(

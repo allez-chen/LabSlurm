@@ -454,6 +454,8 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
     if req.get("use_mps") or "/opt/lab-slurm/bin/lab-shared-mps" in cmd:
         env = {k:v for k,v in env.items() if k not in route.ML_AUTH_KEYS}
     payload = {
+        "gpu_count": gpus_i,
+        "check_nccl": req.get('check_nccl') is True and gpus_i > 1,
         "cpu_auto": cpu_auto,
         "v": 2,
         "origin": {"node": origin_node, "user": caller_user, "uid": caller_uid},

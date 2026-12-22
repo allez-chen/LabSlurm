@@ -232,6 +232,15 @@ def main():
                 route.local_caches(os.environ, private)
         except OSError as exc:
             print('[lab-cache] local defaults unavailable:', type(exc).__name__, file=sys.stderr)
+    count = req.get('gpu_count', 1)
+    if count > 1:
+        phase = 'multigpu'
+        import lab_launch_trace
+        result = lab_launch_trace.preflight(count, req.get('check_nccl') is True)
+        if result:
+            mark(phase, result)
+            print('[lab-gpu-check] ' + result, file=sys.stderr, flush=True)
+            sys.exit(126)
     phase = 'command'
     mark('acl' if mps else 'exec')
     try:
