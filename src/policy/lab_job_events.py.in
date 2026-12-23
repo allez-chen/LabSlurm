@@ -693,8 +693,14 @@ def visible_result(x, events, now):
 
 
 def recent(snap, active, labels, aliases, now, *, limit=None):
+    notice = ''
     if snap['error']:
-        return '<div class="notice warn">暂时无法读取作业结束记录，稍后自动重试。</div>'
+        import lab_recent_cache
+        snap = lab_recent_cache.load(now, TERMINAL)
+        if not snap:
+            return '<div class="notice warn">暂时无法读取作业结束记录，稍后自动重试。</div>'
+        notice = ('<div class="notice warn">记账服务暂不可用，显示 '
+                  + stamp(snap['ts'], True) + ' 的只读快照，之后结束的作业可能缺失。</div>')
     seen = {str(j['id']) for j in active}
     alias_set = {name.lower() for name in aliases} if aliases else None
     mapped_by_low = {u.lower(): u for u in getattr(labels, 'mapped', ())}
@@ -710,7 +716,13 @@ def recent(snap, active, labels, aliases, now, *, limit=None):
         owner_low = x['owner'].lower()
         if alias_set is not None and owner_low not in alias_set:
             continue
-        chip, detail, cls = status(x, snap, now)
+        if notice:
+            label, cls = {'COMPLETED': ('已完成', 'ok'), 'CANCELLED': ('已取消', 'off')}.get(
+                x['st'], ('未正常完成', 'err'))
+            chip = f'<span class="chip {cls}">{label}</span>'
+            detail = html.escape(x['st']) + ' · 只读快照'
+        else:
+            chip, detail, cls = status(x, snap, now)
         row_cls = 'lab-bad' if cls == 'err' else ''
         owner = labels(mapped_by_low.get(owner_low, x['owner']), x['node'])
         site = x['node'] if x['node'] in NODES else '未分配'
@@ -729,7 +741,7 @@ def recent(snap, active, labels, aliases, now, *, limit=None):
         if limit is not None
         else f"失败显示 {RESULT_TTL['failed']//3600} 小时 · 取消 {RESULT_TTL['cancel']//60} 分钟 · 完成 {RESULT_TTL['done']//60} 分钟"
     )
-    return f"""<section class="panel lab-ended" id="recent-jobs">
+    return f"""<section class="panel lab-ended" id="recent-jobs">{notice}
 <div class="panel-head"><div class="panel-title-group"><h3 class="panel-title">最近结束的作业</h3>
 <span class="panel-meta">{label}</span></div>
 <a class="btn" href="/account#job-history">查询个人历史</a></div>

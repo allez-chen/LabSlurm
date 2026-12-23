@@ -208,6 +208,8 @@ def targets(argv):
 
 def submit(pool, owner, items):
     started = time.monotonic()
+    deadline = None
+    delay = 1
     data = json.dumps(dict(pool=pool, owner=owner, items=sorted(items), ticket=secrets.token_hex(16)))
     while True:
         p = subprocess.run(
@@ -221,7 +223,19 @@ def submit(pool, owner, items):
             raise RuntimeError('storage broker unavailable or denied')
         out = json.loads(p.stdout)
         if not out.get('ok'):
-            raise RuntimeError(out.get('error', 'access preparation failed'))
+            fault = out.get('infra') or out.get('transient')
+            if fault not in ('acl_service', 'acl_stale', 'acl_timeout', 'acl_mount'):
+                raise RuntimeError(out.get('error', 'access preparation failed'))
+            now = time.monotonic()
+            if deadline is None:
+                deadline = min(started + 600, now + 90)
+                print('[lab-mps] waiting for storage service', pool, fault, file=sys.stderr, flush=True)
+            if now + delay >= deadline:
+                raise TimeoutError('storage ACL recovery timed out: ' + pool)
+            # Reuse the original ticket. Only retry permission preparation, never user code.
+            time.sleep(delay)
+            delay = min(8, delay * 2)
+            continue
         if not out.get('pending'):
             return out
         if time.monotonic() - started > 600:

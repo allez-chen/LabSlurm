@@ -1,0 +1,15 @@
+[Unit]
+Description=Read-only snapshot of recent terminal job summaries
+After=slurmdbd.service network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab_recent_cache.py
+StateDirectory=lab-recent-cache
+StateDirectoryMode=0700
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+TimeoutStartSec=16
+UMask=0077

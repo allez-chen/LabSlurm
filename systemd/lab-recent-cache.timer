@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh local terminal job history on both controllers
+
+[Timer]
+OnBootSec=90s
+OnUnitInactiveSec=60s
+AccuracySec=3s
+
+[Install]
+WantedBy=timers.target

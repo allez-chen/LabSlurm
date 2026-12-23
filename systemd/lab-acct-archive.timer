@@ -1,0 +1,10 @@
+[Unit]
+Description=Quarter-hourly off-host Slurm accounting backup
+
+[Timer]
+OnBootSec=4min
+OnUnitInactiveSec=15min
+AccuracySec=20s
+
+[Install]
+WantedBy=timers.target

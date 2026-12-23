@@ -36,6 +36,7 @@ REASONS = {
     "input": "declared input not accessible",
     "input_changed": "required input changed between account and MPS checks; retry preflight",
     "timeout": "permission check timed out",
+    "storage_drain": "shared storage host is down or draining for reboot; retry after recovery",
     "offline": "permission service unavailable",
 }
 for _i in range(1, inputs.MAX_FILES + 1):
@@ -171,6 +172,30 @@ def relay(node, request):
     return "offline"
 
 
+def storage_hosts(fields):
+    # Only declared, unambiguous shared roots. Do not resolve untrusted symlinks as root.
+    pools = {'/shared': '@@HEAD@@', '/shared_pools/p_5090': '@@HEAD@@',
+             '/shared_pools/p_pro6000': '@@STANDBY@@', '/shared_pools/p_ada': '@@WORKER@@'}
+    paths = [fields[k] for k in ('cwd', 'exe', 'script', 'output')]
+    paths += fields['dirs'] + fields['inputs'] + fields['files']
+    return {host for path in paths if path for root, host in pools.items()
+            if (os.path.normpath(os.path.join(fields['cwd'], path)) + '/').startswith(root + '/')}
+
+
+def unavailable_storage(fields):
+    import lab_drain
+    hosts = storage_hosts(fields)
+    if not hosts:
+        return False
+    nodes = lab_drain.read_nodes()
+    for host in hosts:
+        flags, reason = nodes[host]
+        if lab_drain.is_reboot(flags, reason) or flags.intersection(
+                {'DOWN', 'NOT_RESPONDING', 'NO_RESPOND', 'FAIL', 'FAILING'}):
+            return True
+    return False
+
+
 def inspect_nodes(origin, login, uid, text):
     if len(text) > 48000:
         raise ValueError
@@ -217,6 +242,12 @@ def inspect_nodes(origin, login, uid, text):
         origin=dict(node=origin, user=login, uid=uid),
         fields=fields,
     )
+
+    try:
+        if unavailable_storage(fields):
+            return dict.fromkeys(nodes, 'storage_drain')
+    except (KeyError, RuntimeError, OSError, subprocess.SubprocessError):
+        return dict.fromkeys(nodes, 'offline')
 
     def probe_node(n):
         return relay(

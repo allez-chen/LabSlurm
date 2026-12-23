@@ -2498,5 +2498,90 @@
     ],
     "path": "/usr/local/bin/lab-shell",
     "link": "/opt/lab-slurm/bin/lab-shell"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-xid-drain.timer",
+    "source": "systemd/lab-xid-drain.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-xid-drain.service",
+    "source": "systemd/lab-xid-drain.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_xid_drain.py",
+    "source": "src/ha/lab_xid_drain.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-recent-cache.timer",
+    "source": "systemd/lab-recent-cache.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/etc/systemd/system/lab-recent-cache.service",
+    "source": "systemd/lab-recent-cache.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_recent_cache.py",
+    "source": "src/ha/lab_recent_cache.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/lab-acct-archive.timer",
+    "source": "systemd/lab-acct-archive.timer",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head"
+    ],
+    "path": "/etc/systemd/system/lab-acct-archive.service",
+    "source": "systemd/lab-acct-archive.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_acct_archive.py",
+    "source": "src/ha/lab_acct_archive.py",
+    "mode": "0o644"
   }
 ]

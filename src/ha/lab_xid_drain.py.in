@@ -1,0 +1,66 @@
+"""Drain only this node on a driver request for node reboot. Never reboot or resume it."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, '/opt/lab-slurm/bin')
+import lab_drain as drain
+
+NODE = '@@LOCAL_NODE@@'
+REASON = 'lab_xid154_node_reboot_required'
+MARK = Path('/run/lab-xid-drain/required')
+PATTERN = re.compile(
+    r'NVRM: Xid \(PCI:[0-9a-fA-F:.]+\):\s*154,\s*GPU recovery action changed '
+    r'from .+? to 0x0*2 \(Node Reboot Required\)\s*$', re.I
+)
+
+
+def required(records, boot):
+    return any(row.get('_BOOT_ID') == boot and row.get('_TRANSPORT') == 'kernel'
+               and PATTERN.search(str(row.get('MESSAGE', ''))) for row in records)
+
+
+def detect():
+    if MARK.exists():
+        return True
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip().replace('-', '')
+    cursor = MARK.with_name('cursor')
+    # A boot-scoped watermark bounds subsequent reads with a 90 second overlap.
+    # Persist the fault before advancing the cursor so a failed RPC is retried.
+    args = ['/usr/bin/journalctl', '-b', '0', '-k', '-q', '--no-pager', '-o', 'json',
+            '--output-fields=MESSAGE,_BOOT_ID,_TRANSPORT', '-g', 'NVRM: Xid']
+    if cursor.exists():
+        args += ['--since=@' + cursor.read_text().strip()]
+    since = int(time.time()) - 90
+    result = subprocess.run(args, capture_output=True, text=True, timeout=7)
+    if result.returncode not in (0, 1) or (result.returncode and result.stderr.strip()):
+        raise RuntimeError('kernel journal unavailable')
+    if required((json.loads(line) for line in result.stdout.splitlines()), boot):
+        MARK.write_text(boot)
+        return True
+    temp = cursor.with_suffix('.tmp')
+    temp.write_text(str(since))
+    os.replace(temp, cursor)
+    return False
+
+
+def enforce():
+    if not detect():
+        return
+    flags, reason = drain.read_nodes()[NODE]
+    if flags.intersection({'DRAIN', 'DRAINING', 'DRAINED', 'FAIL', 'FAILING',
+                           'REBOOT_REQUESTED', 'REBOOT_ISSUED'}):
+        return
+    if reason and 'DOWN' in flags:
+        return
+    subprocess.run([drain.SCONTROL, 'update', 'NodeName=' + NODE, 'State=DRAIN',
+                    'Reason=' + REASON], check=True, timeout=5)
+    print('Xid 154 node reboot required, stopped new placements on', NODE)
+
+
+if __name__ == '__main__':
+    enforce()

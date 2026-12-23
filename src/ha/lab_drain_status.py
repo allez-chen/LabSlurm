@@ -87,13 +87,14 @@ def _sample(job, report, target, out, now):
         out["unknown_storage"][jid] = "partial"
     if refs.get(target):
         out["remote_refs"].append(
-            {"id": jid, "node": site, "sample": "partial" if partial else "observed"}
+            {"id": jid, "node": site, "sample": "partial" if partial else "observed",
+             "roles": [storage.LABELS[k] for k in refs[target] if k in storage.LABELS]}
         )
     elif not partial:
         out["sampled_without_match"].append(jid)
 
 
-def summary(node):
+def summary(node, lines=None, *, origins=True):
     """Use the active controller's signed origins and preexisting storage telemetry."""
     if node not in NODES:
         raise ValueError("unknown Slurm node")
@@ -111,7 +112,7 @@ def summary(node):
         "note": NOTE,
     }
     try:
-        jobs = _parse(_queue(), out)
+        jobs = _parse(_queue() if lines is None else lines, out)
     except (subprocess.SubprocessError, OSError, UnicodeError):
         out["queue"] = "unavailable"
         return out
@@ -125,7 +126,7 @@ def summary(node):
     now = time.time()
     for job in jobs:
         jid = job["id"]
-        origin = storage.origin(jid) if jid.isdigit() else ""
+        origin = storage.origin(jid) if origins and jid.isdigit() else ""
         pending = job["state"] == "PD"
         if origin == node:
             out["submitted"]["pending" if pending else "active"].append(jid)
@@ -136,3 +137,25 @@ def summary(node):
         else:
             _sample(job, reports.get(jid), node, out, now)
     return out
+
+
+def warning(report):
+    if report['queue'] == 'unavailable':
+        return '无法核实队列，请勿据此重启。'
+    refs = report['remote_refs']
+    details = '、'.join('#' + x['id'] + ' ' + x['node'] + '（' + '/'.join(x['roles']) + '）'
+                       for x in refs)
+    pending = sum(v == 'pending' for v in report['unknown_storage'].values())
+    uncertain = len(report['unknown_storage']) - pending
+    prefix = '队列不完整 · ' if report['queue'] != 'ok' else ''
+    return (prefix + f"本机运行 {len(report['running_here'])}，外机引用 {len(refs)}，"
+            f"采样待核实 {uncertain}，排队未采样 {pending}，存量占位 {len(report['legacy_holds'])}。"
+            + (details + '。重启可能中断外机读写。' if details else '未观察到引用不代表可以重启。'))
+
+
+def warnings(nodes):
+    try:
+        lines = _queue()
+        return {node: warning(summary(node, lines, origins=False)) for node in nodes}
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        return {node: '未能核实存储依赖，请勿据此重启。' for node in nodes}

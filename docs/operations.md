@@ -330,3 +330,20 @@ Root-only local exit snapshots expire on subsequent runs after five minutes.
 An Xid 31 within two seconds with matching GPU, server, client and peer job
 evidence can qualify a different failed job for the existing one-time credit.
 This correlation does not assign blame.
+
+### v0.7.4 故障恢复
+
+四机启用 lab-xid-drain.timer。只处理本次启动中内核 Xid 154 明确要求 Node Reboot Required 的事件，保留其他排空原因。不会关机、重启或杀作业。管理员在节点页或 lab-reboot-drain status 中核对本机任务和外机引用。普通 DRAIN 不迁移 NFS。直接 sudo reboot 不受限制，会绕过检查。重启后确认驱动、GPU 数量、存储读写和控制器状态，再由管理员核实原排空原因并恢复。
+
+两台控制器各启用 lab-recent-cache.timer，每分钟保存最多 512 条终态摘要，过期 24 小时。只在队列查询失败时用于展示。主机另启用 lab-acct-archive.timer，每 15 分钟将 InnoDB 事务快照经受限 SSH 通道加密传至备机，最近一天保留各次快照，再按天保留至 7 天。两机 /etc/slurm/lab-acct-backup.key 为同一独立 Fernet 密钥，root 0600，另行离线保管。备份成功以主机日志中 standby verified 和备机 /var/lib/lab-acct-archive/ 中对应文件的 SHA-256 一致为准。备份间隔不保证零丢失。
+
+恢复时用 root 在隔离环境执行 /usr/bin/python3 -IB /opt/lab-slurm/bin/lab_acct_archive.py extract 文件.enc 新文件.sql，再导入专用、无网络的新 MariaDB 空库。用 mariadb-check、作业表行数及最近完工记录验证。不得直接覆盖活库。
+
+#### 数据库热备维护窗口（本版不自动启用）
+
+1. 同版本 MariaDB 专用实例，独立 server_id。两端启用 log_bin、log_slave_updates、binlog_format=ROW、gtid_strict_mode=ON，设置日志保留和告警。配置变更前检查容量并验证异机备份。仅在计划窗口停止写入和重启服务。
+2. 主机仅对备机专网地址开放数据库复制，使用最小权限复制账户、TLS 证书校验。用一致性全量备份和对应 GTID 初始化只读备机，设置 MASTER_USE_GTID=slave_pos。不得以无复制坐标的日常备份猜测起点。核对主从表和 GTID，重复验证两端 tools/accounting_standby.py inspect。
+3. 预置备机 slurmdbd，保持集群名、认证、SlurmUser UID 一致。Slurm 的 DbdBackupHost 不会自行复制 MariaDB。采用单写、人工切换，先停止并禁止两端 slurmdbd 自动启动，暂停其他写入，阻止旧主重启后恢复写权限。旧主执行 python3 tools/accounting_standby.py fence --maintenance --confirm-host 本机数据库主机名，安全传递输出到备机。核对旧主不能写后才可在备机执行 promote --maintenance --confirm-host 备机数据库主机名 --source 刚生成的文件。工具只适用于可联系两端的计划切换，不可在网络分区时强行提升。
+4. 更新 slurmdbd 的 StorageHost 和控制器的 AccountingStorageHost 使其指向唯一新主，按角色核验配置后只启动新写端。验证 sacct、sacctmgr、队列及积压补记，切换前失败就保持双端只读直至确认唯一写端。新主开始写入后，回切必须重新同步旧主作为从库，禁止直接回退旧库。
+
+参考 [Slurm 记账](https://slurm.schedmd.com/accounting.html) 和 [MariaDB 复制](https://mariadb.com/docs/server/ha-and-performance/standard-replication)。

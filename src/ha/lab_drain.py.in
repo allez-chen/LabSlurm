@@ -238,5 +238,9 @@ def dispatch(endpoints, probe, forward, request, local=None):
                 "未能确认控制器的处理结果，未自动重试。请先在作业队列核对，避免重复操作。\n"
             )
             return 1
+    if len(request) == 5 and request[3] == ['--storage-acl']:
+        # No controller accepted this ACL ticket. Never retry an sbatch or a cancellation.
+        print('{"ok":false,"transient":"acl_service","error":"controller switching"}')
+        return 0
     sys.stderr.write("当前没有可接单的主控制器，未提交新作业，请稍后重试。\n")
     return 1

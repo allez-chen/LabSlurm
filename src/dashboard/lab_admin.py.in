@@ -1001,6 +1001,8 @@ def _render_overview_tab(
 def _render_nodes_tab(
     ctx, csrf, now, nodes_order, node_ips, node_hw, slurm_nodes, node_states, fs_nodes, gpu_holds
 ):
+    import lab_drain_status
+    warnings = lab_drain_status.warnings(nodes_order)
     fmt_bytes = ctx["fmt_bytes"]
     shards_map = ctx["get_shards_per_gpu_map"]()
     rows_html = []
@@ -1059,7 +1061,7 @@ def _render_nodes_tab(
             f"<td><strong class='mono'>{html.escape(n)}</strong>"
             f"<span class='td-sub'>{html.escape(node_hw.get(n, ''))} · <span class='mono'>{html.escape(node_ips.get(n, ''))}</span></span></td>"
             f"<td>{_state_chip(st_raw)}"
-            f"{rsn_html}{hold_block}</td>"
+            f"{rsn_html}{hold_block}<span class='td-sub' style='overflow-wrap:anywhere'>重启前核查 · {html.escape(warnings[n])}</span></td>"
             f"<td class='meter-cell'><div class='meter-top'><span>{used_sh}/{len(gpus) * max_sh} 片 ({len(gpus)} 卡)</span><span>{sh_pct}%</span></div>"
             f"<div class='meter-track'><div class='meter-fill info' style='width:{sh_pct}%'></div></div></td>"
             f"<td class='num'><span class='mono'>{html.escape(str(sn.get('cpus', '—')))}</span>"

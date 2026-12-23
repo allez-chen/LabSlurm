@@ -41,6 +41,11 @@ def receive(rt):
     raw = sys.stdin.buffer.read(MAX_BODY + 1)
     need(0 < len(raw) <= MAX_BODY, 'invalid request')
     req = json.loads(raw)
+    if req.get('action') == 'archive':
+        import lab_acct_archive
+        with exclusive(RUN / 'archive.lock', 3):
+            print(json.dumps(lab_acct_archive.accept(req)))
+        return
     need(
         req.get('action')
         in (
@@ -139,6 +144,8 @@ def main():
             )
         flags, reason = rt.nodes()[args.node]
         if args.action == 'start':
+            import lab_drain_status
+            print(lab_drain_status.warning(lab_drain_status.summary(args.node)), file=sys.stderr)
             need(
                 flow.available(rt.nodes(), args.node),
                 'not accepting drain or already under other maintenance',

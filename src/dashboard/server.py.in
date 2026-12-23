@@ -1578,6 +1578,8 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
         low = core.lower()
         if low in ("", "none", "(null)"):
             return "管理员维护排空（暂停派发新任务）", ""
+        if core == "lab_xid154_node_reboot_required":
+            return "显卡驱动要求整机重启（Xid 154），已暂停派发。请先核查存储依赖。", ""
         if lab_drain.is_reboot({'DRAIN'}, core):
             return "重启排空，禁止从本机提交新作业。已有作业可能仍依赖本机存储，请在重启前核对。", core
         if "waiting_4gb_shard_upgrade" in low or "4gb_shard" in low:

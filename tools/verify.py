@@ -14,6 +14,7 @@ from package import approved
 
 # These imports occur inside role-gated functions. Other routes must be self-contained.
 ROLE_ONLY = {
+    ("lab_job_events.py", "lab_recent_cache"): {"head", "standby"},
     ('lab_job_events.py', 'lab_retry_view'): {'head', 'standby'},
     ('lab_notice_disk.py', 'lab_notice_settings'): {'head', 'standby'},
     ('lab_ram.py', 'lab_queue_wait'): {'head', 'standby'},

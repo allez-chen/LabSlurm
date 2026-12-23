@@ -571,6 +571,7 @@ def worker_call(req):
 
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
+        current = None
         try:
             self.request.settimeout(4)
             req = json.loads(self.rfile.readline(65536))
@@ -609,6 +610,11 @@ class Handler(socketserver.StreamRequestHandler):
             )
             if code in ('acl_mount', 'acl_stale', 'acl_timeout'):
                 result['infra'] = code
+                # Evict this failed future only. Retrying an unchanged ticket after remount
+                # must not replay the old exception for the full 15 minute cache lifetime.
+                with lock:
+                    if current is not None and jobs.get(key, (None, None))[1] is current and current.done():
+                        del jobs[key]
         self.wfile.write(json.dumps(result).encode() + b'\n')
 
 

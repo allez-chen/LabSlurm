@@ -1,0 +1,15 @@
+[Unit]
+Description=Encrypted off-host accounting backup
+After=mariadb.service network-online.target
+ConditionPathExists=/etc/slurm/lab-acct-backup.key
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab_acct_archive.py backup
+Nice=15
+IOSchedulingClass=idle
+ProtectSystem=strict
+PrivateTmp=yes
+NoNewPrivileges=yes
+TimeoutStartSec=250
+UMask=0077

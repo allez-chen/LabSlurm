@@ -252,14 +252,24 @@ def execute_on_controller(origin_node, caller_user, caller_uid, argv, stdin_text
                     'root@' + ip,
                 ]
             )
-            p = subprocess.run(
-                command, input=json.dumps(req), text=True, capture_output=True, timeout=12
-            )
-            if p.returncode:
-                raise RuntimeError('storage node unreachable')
-            reply = json.loads(p.stdout)
-            if isinstance(reply, dict):
-                record_service_fault(data, origin_node, reply)
+            try:
+                p = subprocess.run(command, input=json.dumps(req), text=True,
+                                   capture_output=True, timeout=12)
+            except subprocess.TimeoutExpired:
+                reply = dict(ok=False, transient='acl_timeout', error='storage relay timeout')
+            else:
+                if not p.returncode:
+                    reply = json.loads(p.stdout)
+                    if isinstance(reply, dict):
+                        record_service_fault(data, origin_node, reply)
+                elif (p.returncode == 255 and len(command) > 1
+                      and any(t in p.stderr.lower() for t in (
+                          'connection refused', 'connection timed out', 'no route to host',
+                          'connection reset by peer', 'network is unreachable'))):
+                    # A transport failure is not an attested ACL failure. Never mint a credit here.
+                    reply = dict(ok=False, transient='acl_service', error='storage relay unavailable')
+                else:
+                    raise RuntimeError('storage relay rejected')
             print(json.dumps(reply))
             return 0
         except Exception as exc:
