@@ -36,6 +36,7 @@
 !/docs/images/jobs-queue.png
 !/docs/operations.md
 !/docs/review.md
+!/docs/stability.md
 !/release-files.txt
 !/slurm/COPYING
 !/slurm/DISCLAIMER
@@ -94,6 +95,7 @@
 !/src/dispatch/lab_route.py.in
 !/src/dispatch/lab_slurm.py
 !/src/dispatch/lab_storage_acl.py.in
+!/src/dispatch/lab_storage_gate.py.in
 !/src/dispatch/sitecustomize.py
 !/src/guards/lab-job-audit/audit.py.in
 !/src/guards/lab-job-audit/client.py
@@ -112,6 +114,8 @@
 !/src/ha/lab_controller_runtime.py.in
 !/src/ha/lab_drain.py.in
 !/src/ha/lab_drain_status.py
+!/src/ha/lab_gpu_boot.py
+!/src/ha/lab_gpu_recorder.py.in
 !/src/ha/lab_ha_role.py.in
 !/src/ha/lab_handoff.py.in
 !/src/ha/lab_handoff_accounts.py
@@ -126,6 +130,7 @@
 !/src/native/controller_probe.c.in
 !/src/native/lab-disk-walk.cc
 !/src/native/lab-dispatch-suid.c.in
+!/src/native/lab-gpu-burn.cu
 !/src/native/lab-mps-suid.c.in
 !/src/native/lab-submit-broker.c
 !/src/native/lab_cuda_hook.c.in
@@ -199,8 +204,11 @@
 !/systemd/lab-failure-labels.service.d/ada.conf.in
 !/systemd/lab-failure-labels.socket
 !/systemd/lab-gpu-activity.service
+!/systemd/lab-gpu-boot.conf
+!/systemd/lab-gpu-boot.service
 !/systemd/lab-gpu-probe.service.in
 !/systemd/lab-gpu-probe.timer
+!/systemd/lab-gpu-recorder.service
 !/systemd/lab-ha-sync.service
 !/systemd/lab-ha-sync.timer
 !/systemd/lab-idle.service
@@ -275,6 +283,7 @@
 !/tests/test_release_agent.py
 !/tests/test_retry_view.py
 !/tests/test_snapshot.py
+!/tests/test_stability.py
 !/tests/test_topology.py
 !/tests/test_update.py
 !/tests/test_vram.py
@@ -284,6 +293,9 @@
 !/tests/test_whole_gpu.py
 !/tools/accounting_standby.py
 !/tools/dependencies.py
+!/tools/galera_bundle.py
+!/tools/galera_check.py
+!/tools/galera_drill.py
 !/tools/lab-release.service
 !/tools/lab-release.timer
 !/tools/lab.py

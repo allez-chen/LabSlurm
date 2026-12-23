@@ -1,6 +1,8 @@
 [Unit]
 Description=Honor explicit NVIDIA node reboot requirements without stopping jobs
 After=slurmd.service
+Wants=lab-gpu-recorder.service
+After=lab-gpu-recorder.service
 
 [Service]
 Type=oneshot
@@ -8,6 +10,8 @@ ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab_xid_drain.py
 RuntimeDirectory=lab-xid-drain
 RuntimeDirectoryPreserve=yes
 RuntimeDirectoryMode=0700
+StateDirectory=lab-gpu-recorder
+StateDirectoryMode=0700
 TimeoutStartSec=22
 NoNewPrivileges=yes
 ProtectHome=yes

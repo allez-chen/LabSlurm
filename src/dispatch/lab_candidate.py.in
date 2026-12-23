@@ -173,27 +173,14 @@ def relay(node, request):
 
 
 def storage_hosts(fields):
-    # Only declared, unambiguous shared roots. Do not resolve untrusted symlinks as root.
-    pools = {'/shared': '@@HEAD@@', '/shared_pools/p_5090': '@@HEAD@@',
-             '/shared_pools/p_pro6000': '@@STANDBY@@', '/shared_pools/p_ada': '@@WORKER@@'}
-    paths = [fields[k] for k in ('cwd', 'exe', 'script', 'output')]
-    paths += fields['dirs'] + fields['inputs'] + fields['files']
-    return {host for path in paths if path for root, host in pools.items()
-            if (os.path.normpath(os.path.join(fields['cwd'], path)) + '/').startswith(root + '/')}
+    import lab_storage_gate as gate
+    return gate.hosts(fields['cwd'], [fields['exe'], fields['script'], fields['output'],
+        *fields['dirs'], *fields['inputs'], *fields['files']])
 
 
 def unavailable_storage(fields):
-    import lab_drain
-    hosts = storage_hosts(fields)
-    if not hosts:
-        return False
-    nodes = lab_drain.read_nodes()
-    for host in hosts:
-        flags, reason = nodes[host]
-        if lab_drain.is_reboot(flags, reason) or flags.intersection(
-                {'DOWN', 'NOT_RESPONDING', 'NO_RESPOND', 'FAIL', 'FAILING'}):
-            return True
-    return False
+    import lab_storage_gate as gate
+    return gate.unavailable(storage_hosts(fields), probe=False)
 
 
 def inspect_nodes(origin, login, uid, text):

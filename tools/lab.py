@@ -227,7 +227,7 @@ def render(directory, site=None, release=None):
                 entries[role][str(path)] = row
         for sub in ('src/native', 'slurm/cons_tres'):
             for p in sorted((ROOT / sub).iterdir()):
-                if not p.is_file() or not p.name.removesuffix('.in').endswith(('.c', '.cc', '.h')):
+                if not p.is_file() or not p.name.removesuffix('.in').endswith(('.c', '.cc', '.h', '.cu')):
                     continue
                 d = dest / 'build-input' / sub / p.name.removesuffix('.in')
                 d.parent.mkdir(exist_ok=True, parents=True)

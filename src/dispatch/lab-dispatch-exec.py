@@ -91,6 +91,11 @@ def main():
         target_user = str(req["target_user"])
         target_uid = int(req["target_uid"])
 
+    if req.get('v') == 2:
+        import lab_storage_gate as gate
+        storage = set(req.get('storage_hosts', ())) | gate.dependencies(req)
+        if gate.unavailable(storage):
+            sys.exit('LabSlurm: shared storage unavailable at launch. Training not started.')
     phase = 'identity'
     if not (1000 <= target_uid < 60000):
         sys.stderr.write("lab-dispatch-suid: forbidden target uid\n")

@@ -1578,6 +1578,8 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
         low = core.lower()
         if low in ("", "none", "(null)"):
             return "管理员维护排空（暂停派发新任务）", ""
+        if core == "lab_gpu_inventory_fault":
+            return "显卡数量异常或监测中断，已暂停派发。请核查显卡和存储依赖。", ""
         if core == "lab_xid154_node_reboot_required":
             return "显卡驱动要求整机重启（Xid 154），已暂停派发。请先核查存储依赖。", ""
         if lab_drain.is_reboot({'DRAIN'}, core):

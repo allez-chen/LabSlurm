@@ -57,6 +57,14 @@ def is_reboot(flags, reason):
     return bool("DRAIN" in flags and _REASON.fullmatch(_reason(reason or "")))
 
 
+def storage_blocked(flags, reason):
+    # Hardware isolation must not itself initiate planned controller handoff.
+    flags = _flags(flags)
+    return (is_reboot(flags, reason)
+            or _reason(reason or '') in {'lab_xid154_node_reboot_required', 'lab_gpu_inventory_fault'}
+            or bool(flags & {'DOWN', 'NOT_RESPONDING', 'NO_RESPOND', 'FAIL', 'FAILING', 'UNKNOWN'}))
+
+
 def _run(*args, timeout=3):
     return subprocess.run(
         args,
@@ -102,9 +110,9 @@ def require_submit(origin):
         raise SubmissionDenied(
             f"暂时无法核实 {origin} 的重启排空状态，未提交作业，请稍后重试。"
         ) from exc
-    if is_reboot(flags, reason):
+    if storage_blocked(flags, reason):
         raise SubmissionDenied(
-            f"{origin} 正在重启排空，禁止从本机提交新任务。请登录其他未排空的服务器，"
+            f"{origin} 故障或正在重启排空，禁止从本机提交新任务。请登录其他未排空的服务器，"
             "确认工作目录和数据可用后再运行 lab-submit。仅更换执行节点无效。"
         )
 

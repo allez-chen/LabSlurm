@@ -69,7 +69,13 @@ class Inputs(unittest.TestCase):
         from test_plan import dry,broker
         req=dry('source','--input-file','/shared/jobs/demo/inputs/allegro12.pt')
         self.assertTrue(any(a.startswith(checks.MARKER+'=') for a in req['cmd']))
-        self.assertEqual(broker('source',req)[0],0)
+        import lab_storage_gate as gate
+        with patch.object(gate, 'unavailable',return_value=False) as check:
+            self.assertEqual(broker('source',req)[0],0)
+            check.assert_called_once_with([gate.ROOTS['/shared']])
+        with patch.object(gate, 'unavailable',return_value=True):
+            with self.assertRaises(gate.drain.SubmissionDenied):
+                broker('source',req)
         req=dry('source','--no-mps')
         self.assertFalse(any(a.startswith(checks.MARKER+'=') for a in req['cmd']))
 

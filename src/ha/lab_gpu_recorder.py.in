@@ -1,0 +1,135 @@
+"""Host-local bounded GPU flight recorder. Does not collect process names or user data."""
+import csv
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import time
+
+NODE = '@@LOCAL_NODE@@'
+EXPECTED = @@NODE_GPU_COUNT@@[NODE]
+ROOT = Path('/var/lib/lab-gpu-recorder')
+LIVE = Path('/run/lab-gpu-recorder')
+FIELDS = ('uuid,pci.bus_id,temperature.gpu,power.draw,power.limit,utilization.gpu,'
+          'memory.used,memory.total,pcie.link.gen.current,pcie.link.width.current,'
+          'clocks.current.sm,clocks.current.memory,fan.speed')
+COUNT_REASON = 'lab_gpu_inventory_fault'
+
+
+def boot():
+    return Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+
+
+def inventory(raw):
+    cards = []
+    for row in csv.reader(raw.splitlines(), skipinitialspace=True):
+        if len(row) != len(FIELDS.split(',')) or not re.fullmatch(r'GPU-[a-f0-9-]{36}', row[0], re.I):
+            continue
+        card = dict(zip(FIELDS.split(','), row))
+        pci = row[1].lower()[-12:]
+        if not re.fullmatch(r'[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.\d', pci):
+            continue
+        device = Path('/sys/bus/pci/devices') / pci
+        for location, base in [('device', device), ('upstream', device.resolve().parent)]:
+            for kind in ('correctable','nonfatal','fatal'):
+                try:
+                    lines = (base / ('aer_dev_' + kind)).read_text().splitlines()
+                    card[location + '_' + kind] = {k:int(v) for k,v in
+                        (line.split() for line in lines) if v.isdigit() and int(v)}
+                except (ValueError, OSError):
+                    pass
+        cards.append(card)
+    return cards
+
+
+def full(cards):
+    return (len(cards) == EXPECTED == len({c['uuid'] for c in cards})
+            == len({c['pci.bus_id'] for c in cards}))
+
+
+def query():
+    out = subprocess.run(['/usr/bin/nvidia-smi', '--query-gpu=' + FIELDS,
+                          '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=4)
+    cards = inventory(out.stdout)
+    return cards, out.returncode
+
+
+def connect():
+    db = sqlite3.connect(ROOT/'gpu.sqlite', timeout=2)
+    db.execute('PRAGMA journal_mode=WAL')
+    db.execute('CREATE TABLE IF NOT EXISTS samples(id INTEGER PRIMARY KEY, boot TEXT, ts INTEGER, data TEXT)')
+    db.execute('CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY, boot TEXT, ts INTEGER, reason TEXT, UNIQUE(boot,reason))')
+    return db
+
+
+def preserve(reason):
+    with closing(connect()) as db, db:
+        db.execute('INSERT OR IGNORE INTO incidents(boot,ts,reason) VALUES(?,?,?)',
+                   (boot(), int(time.time()), reason))
+        db.execute('DELETE FROM incidents WHERE id NOT IN (SELECT id FROM incidents ORDER BY id DESC LIMIT 12)')
+
+
+def record(db, sample):
+    with db:
+        db.execute('INSERT INTO samples(boot,ts,data) VALUES(?,?,?)',
+                   (sample['boot'],sample['ts'],json.dumps(sample,separators=(',',':'))))
+        # 30 minutes live plus up to 12 incident windows across reboots.
+        db.execute('''DELETE FROM samples WHERE id <= (SELECT max(id)-360 FROM samples)
+                      AND NOT EXISTS (SELECT 1 FROM incidents i WHERE i.boot=samples.boot
+                      AND samples.ts BETWEEN i.ts-900 AND i.ts+120)''')
+
+
+def save_status(sample):
+    tmp = LIVE/'latest.tmp'
+    tmp.write_text(json.dumps(sample))
+    os.replace(tmp, LIVE/'latest')
+
+
+def failed_count(bad, cards, rc):
+    return 0 if not rc and full(cards) else bad+1
+
+
+def main():
+    db = connect()
+    bad = 0
+    while True:
+        start = time.monotonic()
+        try:
+            cards, rc = query()
+        except (OSError, UnicodeError, subprocess.SubprocessError):
+            cards, rc = [], -1
+        bad = failed_count(bad,cards,rc)
+        sample = dict(boot=boot(), ts=int(time.time()), mono=time.monotonic(), cards=cards,
+                      expected=EXPECTED, rc=rc, failures=bad)
+        save_status(sample)
+        record(db,sample)
+        time.sleep(max(0.1,5-(time.monotonic()-start)))
+
+
+def fault(first_missing=None):
+    try:
+        row = json.loads((LIVE/'latest').read_text())
+        if row['boot'] == boot() and 0 <= time.monotonic()-row['mono'] <= 30:
+            if first_missing is not None:
+                first_missing.unlink(missing_ok=True)
+            return row['failures'] >= 3
+        if row.get('boot') == boot():
+            return time.monotonic() > 120
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    # A timer installed on a running node can start before the recorder's first query.
+    now = time.monotonic()
+    if first_missing is not None:
+        if not first_missing.exists():
+            first_missing.write_text(str(now))
+            return False
+        if now - float(first_missing.read_text()) < 30:
+            return False
+    return now > 120
+
+
+if __name__ == '__main__':
+    main()

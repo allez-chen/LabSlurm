@@ -1,0 +1,72 @@
+"""Admission for declared shared paths, without opening user files as root."""
+import os
+import secrets
+import socket
+import struct
+import subprocess
+import time
+
+import lab_drain as drain
+
+IP = @@NODE_IPS@@
+ROOTS = {'/shared': '@@HEAD@@', '/shared_pools/p_5090': '@@HEAD@@',
+         '/shared_pools/p_pro6000': '@@STANDBY@@', '/shared_pools/p_ada': '@@WORKER@@'}
+
+
+def hosts(cwd, paths):
+    result = set()
+    for path in [cwd, *paths]:
+        if not isinstance(path, str) or len(path) > 16384:
+            raise ValueError('invalid storage path')
+        if not path:
+            continue
+        full = '/' + os.path.normpath(os.path.join(cwd, path)).lstrip('/') + '/'
+        result.update(node for root,node in ROOTS.items() if full.startswith(root + '/'))
+    return result
+
+
+def dependencies(req):
+    extra = req.get('storage_paths', [])
+    if not isinstance(extra,list) or len(extra)>512:
+        raise ValueError('invalid dependency manifest')
+    args = [a.split('=',1)[-1] for a in req['cmd'] if isinstance(a,str)]
+    paths = [v for v in args if v.startswith(('/', './','../'))]
+    return hosts(req['cwd'], [req.get('output') or '', *extra, *paths])
+
+
+def nfs_ready(ip):
+    """NFSv4 RPC NULL. Bounded even when a kernel mount would block."""
+    xid = secrets.randbits(32)
+    request = struct.pack('!11I',0x80000028,xid,0,2,100003,4,0,0,0,0,0)
+    until = time.monotonic()+1.5
+    with socket.create_connection((ip,2049),timeout=1) as sock:
+        sock.sendall(request)
+        def read(n):
+            data = bytearray()
+            while len(data)<n:
+                remaining = until-time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError()
+                sock.settimeout(remaining)
+                chunk = sock.recv(n-len(data))
+                if not chunk:
+                    raise EOFError()
+                data.extend(chunk)
+            return data
+        if struct.unpack('!I',read(4))[0] != 0x80000018:
+            return False
+        return struct.unpack('!6I',read(24)) == (xid,1,0,0,0,0)
+
+
+def unavailable(nodes, probe=True):
+    if not nodes:
+        return False
+    try:
+        states = drain.read_nodes()
+        for host in sorted(nodes):
+            flags, reason = states[host]
+            if drain.storage_blocked(flags, reason) or (probe and not nfs_ready(IP[host])):
+                return True
+    except (KeyError, RuntimeError, OSError, EOFError, ValueError, subprocess.SubprocessError):
+        return True
+    return False

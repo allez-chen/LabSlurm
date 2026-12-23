@@ -221,6 +221,10 @@ def execute_on_controller(origin_node, caller_user, caller_uid, argv, stdin_text
                 'p_pro6000': ('@@STANDBY@@', '@@STANDBY_IP@@'),
                 'p_ada': ('@@WORKER@@', '@@WORKER_IP@@'),
             }[data['pool']]
+            import lab_storage_gate as gate
+            if gate.unavailable({node}):
+                print(json.dumps(dict(ok=False, transient='acl_service', error='storage unavailable')))
+                return 0
             req = dict(
                 action='mps_storage_acl',
                 node=origin_node,
@@ -463,7 +467,14 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
         return 1
     if req.get("use_mps") or "/opt/lab-slurm/bin/lab-shared-mps" in cmd:
         env = {k:v for k,v in env.items() if k not in route.ML_AUTH_KEYS}
+    import lab_storage_gate as gate
+    try:
+        storage = sorted(gate.dependencies(req))
+    except (ValueError, TypeError, KeyError):
+        sys.stderr.write('Invalid storage manifest. No submission.\n')
+        return 1
     payload = {
+        "storage_hosts": storage,
         "gpu_count": gpus_i,
         "check_nccl": req.get('check_nccl') is True and gpus_i > 1,
         "cpu_auto": cpu_auto,
@@ -628,6 +639,8 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
     import lab_drain
 
     lab_drain.require_submit(origin_node)
+    if gate.unavailable(storage):
+        raise lab_drain.SubmissionDenied('Shared storage unavailable or draining. No submission.')
     res = lab_recovery.submit(sb, script, primary_user, acct, req_nodes, node_part)
     if res.stdout:
         sys.stdout.write(res.stdout)

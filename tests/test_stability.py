@@ -1,0 +1,194 @@
+"""Isolated safety checks. Do not spawn nvidia-smi, a database or Slurm."""
+
+import importlib.util
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "source"))
+import lab_gpu_recorder as gpu
+import lab_gpu_boot as boot
+import lab_xid_drain as xid
+import lab_storage_gate as gate
+
+
+class Stability(unittest.TestCase):
+    def test_short_inventory(self):
+        cards = [{"uuid": str(i), "pci.bus_id": str(i)} for i in range(gpu.EXPECTED)]
+        good = cards[:]
+        self.assertTrue(gpu.full(cards))
+        self.assertFalse(gpu.full(cards[:-1]))
+        self.assertFalse(gpu.full(cards[:-1] + [cards[0]]))
+        self.assertEqual(gpu.failed_count(2, good, 0), 0)
+        self.assertEqual(gpu.failed_count(2, good, 1), 3)
+        with tempfile.TemporaryDirectory() as root, patch.object(gpu, "LIVE", Path(root)):
+            for bad in (1, 2, 3):
+                gpu.save_status(dict(boot=gpu.boot(), mono=gpu.time.monotonic(), failures=bad))
+                self.assertEqual(gpu.fault(), bad >= 3)
+            with patch.object(gpu.time, "monotonic", return_value=999999999):
+                self.assertTrue(gpu.fault())
+
+    def test_first_start_grace(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(gpu, "LIVE", Path(root)):
+            missing = Path(root) / "first_missing"
+            with patch.object(gpu.time, "monotonic", return_value=1000):
+                self.assertFalse(gpu.fault(missing))
+            with patch.object(gpu.time, "monotonic", return_value=1032):
+                self.assertTrue(gpu.fault(missing))
+                gpu.save_status(dict(boot=gpu.boot(), mono=1032, failures=0))
+                self.assertFalse(gpu.fault(missing))
+                self.assertFalse(missing.exists())
+
+    def test_sample_fields(self):
+        raw = "GPU-" + "a" * 36 + ",00000000:ff:00.0,32,212.3,400,99,123,32000,5,16,1800,1234,N/A"
+        items = gpu.inventory(raw + "\nGPU lookup failed")
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["pcie.link.width.current"], "16")
+
+    def test_evidence(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(gpu, "ROOT", Path(root)):
+            db = gpu.connect()
+            try:
+                with patch.object(gpu.time, "time", return_value=1500):
+                    gpu.preserve("test")
+                    gpu.preserve("test")
+                for t in range(0, 4100, 5):
+                    gpu.record(db, dict(boot=gpu.boot(), ts=t))
+                ids = {r[0] for r in db.execute("SELECT ts FROM samples")}
+                self.assertIn(600, ids)
+                self.assertIn(1620, ids)
+                self.assertIn(4095, ids)
+                self.assertNotIn(595, ids)
+                self.assertNotIn(1800, ids)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM incidents").fetchone()[0], 1)
+            finally:
+                db.close()
+
+    def test_latched_retry(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            xid, "MARK", Path(tmp) / "required"
+        ), patch.object(xid, "detect", return_value=False), patch.object(
+            gpu, "fault", return_value=True
+        ) as bad, patch.object(
+            gpu, "preserve"
+        ), patch.object(
+            xid.drain, "read_nodes", return_value={xid.NODE: ({"MIXED"}, "")}
+        ), patch.object(
+            xid.subprocess, "run"
+        ) as run:
+            run.side_effect = TimeoutError()
+            with self.assertRaises(TimeoutError):
+                xid.enforce()
+            run.side_effect = None
+            bad.return_value = False
+            xid.enforce()
+            self.assertIn("State=DRAIN", run.call_args.args[0])
+            self.assertIn("Reason=" + gpu.COUNT_REASON, run.call_args.args[0])
+
+    def test_reboot(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            boot, "PASS", Path(tmp) / "passed"
+        ), patch.object(boot.time, "monotonic", return_value=10), patch.object(
+            boot, "idle"
+        ), patch.object(
+            boot, "healthy", return_value={"0000:01:00.0": "test"}
+        ), patch.object(
+            gpu, "EXPECTED", 1
+        ), patch.object(
+            boot.subprocess, "check_output"
+        ) as run, patch.object(
+            boot.subprocess, "run"
+        ) as errors:
+            run.return_value = "PASS 0000:02:00.0 rounds=99\n"
+            with self.assertRaises(RuntimeError):
+                boot.check()
+            run.return_value = "PASS 0000:01:00.0 rounds=99\n"
+            errors.return_value = SimpleNamespace(returncode=0, stdout="Xid", stderr="")
+            with self.assertRaises(RuntimeError):
+                boot.check()
+            self.assertFalse(boot.PASS.exists())
+            errors.return_value = SimpleNamespace(returncode=1, stdout="", stderr="")
+            boot.check()
+            boot.check()
+            self.assertEqual(run.call_count, 3)
+
+    def test_busy(self):
+        with patch.object(boot.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
+            with self.assertRaises(RuntimeError):
+                boot.idle()
+
+    def test_storage(self):
+        node = gate.ROOTS["/shared"]
+        req = dict(
+            cwd="/tmp",
+            cmd=["python", "--out=/shared/result"],
+            storage_paths=["/shared_pools/p_ada/read"],
+        )
+        self.assertEqual(gate.dependencies(req), {node, gate.ROOTS["/shared_pools/p_ada"]})
+        self.assertFalse(gate.hosts("/tmp", ["/shared_alt/a", "/shared/../tmp/x"]))
+        with patch.object(gate.drain, "read_nodes") as states, patch.object(
+            gate, "nfs_ready"
+        ) as rpc:
+            for reason in (xid.REASON, gpu.COUNT_REASON, "lab_reboot"):
+                states.return_value = {node: ({"DRAIN"}, reason)}
+                self.assertTrue(gate.unavailable([node]))
+            rpc.assert_not_called()
+            states.return_value = {node: ({"MIXED"}, "")}
+            rpc.return_value = True
+            self.assertFalse(gate.unavailable([node]))
+            rpc.side_effect = TimeoutError()
+            self.assertTrue(gate.unavailable([node]))
+            self.assertFalse(gate.unavailable([]))
+
+    def test_rpc(self):
+        with patch.object(gate.socket, "create_connection") as sock, patch.object(
+            gate.secrets, "randbits", return_value=3
+        ):
+            channel = sock.return_value.__enter__.return_value
+            for ident in (3, 9):
+                channel.recv.side_effect = [
+                    struct.pack("!I", 0x80000018),
+                    struct.pack("!6I", ident, 1, 0, 0, 0, 0),
+                ]
+                self.assertEqual(gate.nfs_ready("example.invalid"), ident == 3)
+
+    def test_quorum(self):
+        spec = importlib.util.spec_from_file_location("probe", ROOT / "tools/galera_check.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        row = dict(
+            wsrep_cluster_name="lab-accounting",
+            wsrep_cluster_status="Primary",
+            wsrep_cluster_size="2",
+            wsrep_local_state="4",
+            wsrep_cluster_state_uuid="1a",
+            wsrep_local_state_uuid="1a",
+            wsrep_reject_queries="NONE",
+            wsrep_connected="ON",
+            wsrep_ready="ON",
+            wsrep_on="ON",
+            wsrep_desync="OFF",
+            read_only="OFF",
+        )
+
+        def ready(**changes):
+            return m.ready(
+                "".join(k + "\t" + v + "\n" for k, v in {**row, **changes}.items()) + "1"
+            )
+
+        self.assertTrue(ready())
+        for k, v in dict(
+            wsrep_cluster_size="1",
+            wsrep_ready="OFF",
+            wsrep_desync="ON",
+            wsrep_cluster_status="Non-Primary",
+            wsrep_local_state="2",
+            read_only="ON",
+            wsrep_local_state_uuid="2b",
+        ).items():
+            self.assertFalse(ready(**{k: v}))

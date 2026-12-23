@@ -2583,5 +2583,71 @@
     "path": "/opt/lab-slurm/bin/lab_acct_archive.py",
     "source": "src/ha/lab_acct_archive.py",
     "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_gpu_recorder.py",
+    "source": "src/ha/lab_gpu_recorder.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_gpu_boot.py",
+    "source": "src/ha/lab_gpu_boot.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_storage_gate.py",
+    "source": "src/dispatch/lab_storage_gate.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-gpu-recorder.service",
+    "source": "systemd/lab-gpu-recorder.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-gpu-boot.service",
+    "source": "systemd/lab-gpu-boot.service",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/etc/lab-gpu-boot.conf",
+    "source": "systemd/lab-gpu-boot.conf",
+    "mode": "0o644"
   }
 ]

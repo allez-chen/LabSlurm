@@ -9,6 +9,7 @@ import time
 
 sys.path.insert(0, '/opt/lab-slurm/bin')
 import lab_drain as drain
+import lab_gpu_recorder as recorder
 
 NODE = '@@LOCAL_NODE@@'
 REASON = 'lab_xid154_node_reboot_required'
@@ -49,8 +50,21 @@ def detect():
 
 
 def enforce():
-    if not detect():
-        return
+    try:
+        xid = detect()
+    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
+        print("Xid detector unavailable",type(exc).__name__,file=sys.stderr)
+        xid = False
+    latch = MARK.with_name("inventory")
+    if not xid and not latch.exists():
+        if not recorder.fault(MARK.with_name("first_missing")):
+            return
+        latch.write_text(recorder.boot())
+    fault = REASON if xid else recorder.COUNT_REASON
+    try:
+        recorder.preserve(fault)
+    except Exception as exc:
+        print('incident storage unavailable',type(exc).__name__,file=sys.stderr)
     flags, reason = drain.read_nodes()[NODE]
     if flags.intersection({'DRAIN', 'DRAINING', 'DRAINED', 'FAIL', 'FAILING',
                            'REBOOT_REQUESTED', 'REBOOT_ISSUED'}):
@@ -58,8 +72,8 @@ def enforce():
     if reason and 'DOWN' in flags:
         return
     subprocess.run([drain.SCONTROL, 'update', 'NodeName=' + NODE, 'State=DRAIN',
-                    'Reason=' + REASON], check=True, timeout=5)
-    print('Xid 154 node reboot required, stopped new placements on', NODE)
+                    'Reason=' + fault], check=True, timeout=5)
+    print(fault, 'stopped new placements on', NODE)
 
 
 if __name__ == '__main__':
