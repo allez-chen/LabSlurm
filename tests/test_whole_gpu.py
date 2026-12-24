@@ -253,13 +253,13 @@ class Whole(unittest.TestCase):
             self.assertEqual(path.read_text().strip(), 'none')
 
     def test_foreign_process_lease_revocation(self):
-        g = dict(uuid='card', legacy_pids=[dict(pid=99)], legacy_proof={})
+        g = dict(uuid='card', util_gpu=0, legacy_pids=[dict(pid=99,user='sample',mem_mib=500,type='C')],legacy_proof={})
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'lease.json'
-            path.write_text(json.dumps(dict(pid=99)))
+            path.write_text(json.dumps(dict(pid=99,start=123)))
             with patch.object(lab_gpu_admit, 'LEASE', path), patch.object(
                     lab_gpu_admit, 'eligible_contexts', side_effect=[{'card'}, set()]):
-                apply_contexts([g], {})
+                apply_contexts([g], {'card':dict(ok=True,poll=100,empty=True,seen={})},100)
                 self.assertTrue(g['verified_idle_context'])
                 apply_contexts([g], {})
                 self.assertNotIn('verified_idle_context', g)

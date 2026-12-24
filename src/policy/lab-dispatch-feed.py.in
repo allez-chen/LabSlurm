@@ -19,13 +19,13 @@ def publish(name, body):
     os.replace(f.name, BASE / name)
 
 
-def card(g, slot, blocked, held=()):
+def card(g, slot, blocked, held=(), *, observe=False):
     idx = int(g['slurm_idx'])
     used = int(slot.get('used_shards', 0))
     jobs = {str(j['id']) for j in slot.get('user_jobs', [])}
     live = [p for p in g['slurm_pids'] if int(p['pid']) > 0]
     pids = {str(p['job_id']) for p in live}
-    leg = legacy_blocked(g)
+    leg = not observe and legacy_blocked(g)
     # Mode 3 requires distinct, fully observed jobs. A single job with
     # conflicting process modes remains unknown rather than a mixed group.
     seen = {}
@@ -323,14 +323,50 @@ def qualify(d, rows, ts, now, old, committed, fast=()):
     return output, updated
 
 
-def low_window(n, d, rows, ts, now, committed):
+def continuity(g):
+    return sorted((str(p.get('job_id','')),int(p['pid']),p.get('type',''))
+                  for p in g['slurm_pids'] + g['legacy_pids'])
+
+
+def low_window(n, d, rows, ts, now, committed, alloc, blocked, held):
     path = BASE / (n + '.low')
     try:
         old = json.loads(path.read_text())
     except (ValueError, OSError):
         old = {}
     fast = returning(n, d, rows, ts, now)
-    output, data = qualify(d, rows, ts, now, old, committed, fast)
+    # A missed process poll need not destroy a continuous GPU-load series.
+    # Preserve only real samples for a recently verified, unchanged cohort.
+    # Never publish the observation-only mode to the native selector.
+    samples = list(rows)
+    prior = {}
+    for g in d['gpus']:
+        i = int(g['slurm_idx'])
+        if g.get('legacy_status') != 'unavailable' or rows[i][3] != -1:
+            continue
+        candidate = card(g,alloc.get((n,i),{}),blocked,held,observe=True)
+        if candidate[3] not in (1,2,3):
+            continue
+        key = f"{g['uuid']}:{candidate[8]}:{candidate[1]}:{candidate[2]}:{candidate[3]}"
+        prev = old.get(key,{})
+        if (0 <= ts-prev.get('verified_at',0) <= 30
+                and prev.get('members') == [list(x) for x in continuity(g)]):
+            samples[i] = (*candidate,*rows[i][9:])
+            prior[key] = prev
+    output, data = qualify(d, samples, ts, now, old, committed, fast)
+    for g in d['gpus']:
+        i = int(g['slurm_idx'])
+        r = samples[i]
+        key = f"{g['uuid']}:{r[8]}:{r[1]}:{r[2]}:{r[3]}"
+        if key in prior:
+            output[i] = (*rows[i],0)
+        if key not in data:
+            continue
+        if key in prior:
+            data[key].update(verified_at=prior[key]['verified_at'],members=prior[key]['members'],
+                             status=0,low=0,stats=None)
+        elif g.get('legacy_status') == 'verified' and not legacy_blocked(g,now):
+            data[key].update(verified_at=ts,members=continuity(g))
     publish(path.name, json.dumps(data, separators=(',', ':')))
     return output, {k.split(':', 1)[0]: (v['status'], *v['ram'], v['mixed_gpu']) for k, v in data.items()}
 
@@ -407,7 +443,7 @@ def main():
             if not rows or [r[0] for r in rows] != list(range(len(rows))):
                 raise ValueError('bad GPU indices')
             rows = rolling(n, d['gpus'], rows, ts)
-            rows, status = low_window(n, d, rows, ts, now, commits.get(n))
+            rows, status = low_window(n, d, rows, ts, now, commits.get(n), alloc, blocked, held)
             byidx = {int(g['slurm_idx']): g for g in d['gpus']}
             rows = [
                 (

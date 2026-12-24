@@ -8,7 +8,9 @@ BASE = Path('/run/lab-gpu-activity')
 
 
 class Sample(C.Structure):
-    _fields_ = [(x, C.c_ulonglong if x == 'ts' else C.c_uint) for x in 'pid ts sm mem enc dec'.split()]
+    _fields_ = [
+        (x, C.c_ulonglong if x == 'ts' else C.c_uint) for x in 'pid ts sm mem enc dec'.split()
+    ]
 
 
 def devices():
@@ -31,27 +33,45 @@ def devices():
     return lib, out
 
 
-def update(old, rows, now):
-    # NVML reports non-zero activity only. Require advancing, fresh GPU-local PID data.
-    if not rows or any(
-        x.pid <= 0
-        or not 0 < x.ts <= 1e6 * (now + 1)
-        or any(v > 100 for v in (x.sm, x.mem, x.enc, x.dec))
-        for x in rows
-    ):
-        return {}
-    active = {str(x.pid): x.ts / 1e6 for x in rows if x.sm or x.mem or x.enc or x.dec}
+NVML_SUCCESS = 0
+NVML_ERROR_NOT_FOUND = 6
+
+
+def update(old, rows, now, result=NVML_SUCCESS):
+    """Keep the collector heartbeat independent of non-zero utilization samples."""
+    seen = {k: v for k, v in old.get('seen', {}).items() if -1 <= now - v < 360}
+    invalid = dict(poll=now, ok=False, seen=seen)
+    if result not in (NVML_SUCCESS, NVML_ERROR_NOT_FOUND):
+        return invalid
+    if result == NVML_ERROR_NOT_FOUND and rows:
+        return invalid
+    active = {}
+    for x in rows:
+        if (
+            x.pid <= 0
+            or not 0 < x.ts <= 1e6 * (now + 1)
+            or not all(0 <= v <= 100 for v in (x.sm, x.mem, x.enc, x.dec))
+        ):
+            return invalid
+        if x.sm or x.mem or x.enc or x.dec:
+            pid = str(x.pid)
+            active[pid] = max(active.get(pid, 0), x.ts / 1e6)
+    for pid, ts in active.items():
+        if now - ts < 360:
+            seen[pid] = max(ts, seen.get(pid, 0))
     if not active:
-        return {}
+        # A successful empty query alone never grants a new idle exception.
+        return dict(poll=now, ok=True, empty=True, seen=seen)
     stamp = max(active.values())
     if now - stamp > 3:
-        return {}
-    if not 0 <= now - old.get('poll', 0) < 2 or not 0 <= stamp - old.get('stamp', 0) <= 3:
-        old = {}
-    seen = {k: v for k, v in old.get('seen', {}).items() if now - v < 360}
-    for pid, ts in active.items():
-        seen[pid] = max(ts, seen.get(pid, 0))
-    return dict(since=old.get('since', stamp), stamp=stamp, poll=now, seen=seen)
+        return invalid
+    continuous = (
+        old.get('ok')
+        and 0 <= now - old.get('poll', 0) < 2
+        and 0 <= stamp - old.get('stamp', 0) <= 3
+    )
+    since = old.get('since', stamp) if continuous else stamp
+    return dict(since=since, stamp=stamp, poll=now, ok=True, empty=False, seen=seen)
 
 
 def main():
@@ -63,7 +83,7 @@ def main():
             n = C.c_uint(len(buf))
             ret = lib.nvmlDeviceGetProcessUtilization(h, buf, C.byref(n), C.c_ulonglong(0))
             windows[uuid] = update(
-                windows.get(uuid, {}), buf[: n.value] if ret == 0 else [], time.time()
+                windows.get(uuid, {}), buf[: n.value] if ret == 0 else [], time.time(), ret
             )
         with tempfile.NamedTemporaryFile(mode='w', dir=BASE, delete=False) as f:
             json.dump(windows, f, separators=(',', ':'))

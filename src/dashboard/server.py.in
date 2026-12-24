@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, '/opt/lab-slurm/bin')
+from lab_gpu_admit import blocked as legacy_blocked
 from lab_metrics import (
     split_gpu_procs,
     render_metrics,
@@ -935,7 +936,11 @@ def _read_status():
                     0 if (slot.get("exclusive") or has_leg) else max(0, max_sh - used_shards - reserved)
                 )
 
-                if not slr and not has_leg and not slot.get("exclusive"):
+                if not is_excl and not slot.get("hold_jids") and g.get('legacy_pids') and legacy_blocked(g):
+                    g_mode, g_par = ('context_wait' if g.get('legacy_status') == 'unavailable'
+                                     else 'context_active' if g.get('legacy_status') == 'active'
+                                     else 'legacy'), False
+                elif not slr and not has_leg and not slot.get("exclusive"):
                     g_mode, g_par = ("retry", free_shards > 0) if reservations else ("idle", True)
                 elif has_leg and not slr:
                     g_mode, g_par = "legacy", False
@@ -1547,7 +1552,7 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
         for g in nd.get("gpus", [])
         if (not split_gpu_procs(g)[0])
         and (not split_gpu_procs(g)[1])
-        and (g.get("colocate") or {}).get("mode") not in ("stale", "unknown", "retry")
+        and (g.get("colocate") or {}).get("mode") == "idle"
     )
     mps_open_gpus = sum(
         1
@@ -1691,8 +1696,9 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
                 )
             for x in stub_leg:
                 u, _ = resolve_proc_user(x, job_users)
+                context_note = "外部上下文" if legacy_blocked(g) else "空载上下文"
                 tip_lines.append(
-                    f"PID {x.get('pid')} ({u}, 空载上下文): {x.get('proc','python')} {x.get('mem_mib',0)/1024:.1f} GiB"
+                    f"PID {x.get('pid')} ({u}, {context_note}): {x.get('proc','python')} {x.get('mem_mib',0)/1024:.1f} GiB"
                 )
             tip = "\n".join(tip_lines)
 
@@ -1726,6 +1732,8 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
                 gc_mode = (g.get("colocate") or {}).get("mode", "idle")
                 if gc_mode == "retry":
                     badge = '<span class="chip warn"><span class="dot warn"></span>失败重试保留</span>'
+                elif gc_mode in ("context_wait","context_active","legacy"):
+                    badge = '<span class="chip warn">外部进程 · 暂不分配</span>'
                 elif gc_mode == "stale":
                     badge = '<span class="chip err"><span class="dot err"></span>遥测数据过期</span>'
                 elif gc_mode == "unknown":
@@ -1741,7 +1749,11 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
             g_max = gc.get("max_shards", 2)
             g_free = gc.get("free_shards", 0)
             g_vram = gc.get("free_vram_gib", 0.0)
-            if g_mode == "retry":
+            if g_mode == "context_wait":
+                par_cell = '<span class="chip warn">外部进程采样待确认</span>'
+            elif g_mode == "context_active":
+                par_cell = '<span class="chip warn">外部进程近期活跃</span>'
+            elif g_mode == "retry":
                 par_cell = f'<span class="chip neutral">其余 {g_free}/{g_max} 片</span>'
             elif g_mode == "idle":
                 if is_draining:
@@ -1789,6 +1801,8 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
                     par_cell += lab_idle.badge(alert_jobs[identifier], idle_rows)
             for grant in gc.get("retry_holds", []):
                 par_cell += f'<span class="td-sub" style="color:var(--warn-fg)">{html.escape(je.gpu_note(grant))}</span>'
+            if g.get('legacy_status') == 'verified' and not legacy_blocked(g) and g_mode not in ("stale","unknown"):
+                par_cell += '<span class="td-sub">已核验闲置上下文</span>'
             if is_draining and g_mode == "mps_open":
                 par_cell += (
                     '<span class="td-sub" style="color:var(--warn-fg)">节点排空中 · 暂不接新单</span>'

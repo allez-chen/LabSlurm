@@ -262,6 +262,7 @@ tests/test_distribution.py
 tests/test_efficiency.py
 tests/test_enrollment.py
 tests/test_forecast.py
+tests/test_idle_context.py
 tests/test_input_check.py
 tests/test_links.py
 tests/test_log_cache.py

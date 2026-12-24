@@ -52,7 +52,10 @@ LABEL = {
     "full_busy": "尚未完全空闲",
     "retry_hold": "失败重试预留中",
     "retry_width": "整卡保护期间，重试申请超出原预留份额",
-    "legacy": "存量任务保护中",
+    "legacy": "外部进程未通过共享核验",
+    "context_wait": "外部进程活动采样待确认",
+    "context_active": "外部进程近期活跃",
+    "context_verified": "外部进程已核验闲置，等待重新选卡",
     "exclusive_hold": "整卡暂不可用",
     "ram_admission": "未通过主机内存检查",
     "process_mismatch": "作业分配与 GPU 进程尚未对齐",
@@ -252,7 +255,18 @@ def explanation(job, history, nodes, devices=None, now=0):
         stamp, reasons = history.get((str(job["id"]), node), (0, []))
         if stamp >= submitted and reasons:
             grouped = defaultdict(list)
+            packet = (devices or {}).get(node,{})
+            sample = packet.get('data_timestamp')
+            fresh = (packet.get('telemetry_healthy') and isinstance(sample,(int,float))
+                     and 0 <= now-sample <= 30)
+            views = {g.get('index'):g for g in packet.get('gpus',[])} if fresh else {}
             for idx, code in sorted(reasons):
+                if code == 'legacy' and idx in views:
+                    status = views[idx].get('legacy_status')
+                    if status in ('active','unavailable'):
+                        code = 'context_active' if status == 'active' else 'context_wait'
+                    elif status == 'verified' and packet['data_timestamp'] > stamp:
+                        code = 'context_verified'
                 grouped[code].append(str(idx))
             desc = "\n".join(
                 ("" if ids == ["-1"] else "GPU " + "、".join(ids) + " · ") + LABEL[code]
@@ -283,6 +297,8 @@ def explanation(job, history, nodes, devices=None, now=0):
             "load_missing",
         }:
             summary = "等待同卡共享条件"
+        elif codes and codes <= {"legacy","context_active","context_wait","context_verified"}:
+            summary = "等待重新选卡" if codes == {"context_verified"} else "等待外部进程核验"
         elif codes and codes <= {"whole_busy", "exclusive_hold", "full_busy", "legacy"}:
             summary = "等待空闲整卡"
         elif len(codes) == 1:
