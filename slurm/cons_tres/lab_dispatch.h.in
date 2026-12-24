@@ -119,6 +119,43 @@ static double lab_idle_bonus(lab_pressure_t q, const job_record_t *job, time_t n
 
 #include "limit.h"
 #include "ram_floor.h"
+/* Optional score is bound to a specific attempt, strict workload key and
+ * live co-tenants. Stale records can neither unlock nor demote a card. */
+typedef struct {unsigned sig[4]; int tier[4],delta[4];} lab_eff_t;
+
+static lab_eff_t lab_efficiency(job_record_t *job,const char *node,time_t now)
+{
+    lab_eff_t out={0};
+    const char *tag=job->comment ? strstr(job->comment,";LAB_KEY=") : NULL;
+    char path[160],buf[256],key[33],tail;
+    long stamp,submit;
+    if(!tag || strlen(tag+9)<33 || tag[41]!=';' || !job->details) return out;
+    snprintf(path,sizeof(path),"/run/lab-auto/eff-%u.%s",job->job_id,node);
+    if(!lab_read(path,buf,sizeof(buf)))return out;
+    int off=0;
+    if(sscanf(buf,"%ld %ld %32[0-9a-f]%n",&stamp,&submit,key,&off)!=3 ||
+       stamp>now+3 || stamp<now-30 || submit!=job->details->submit_time ||
+       strlen(key)!=32 || strncmp(key,tag+9,32))return out;
+    for(int i=0;i<4;i++){
+        int len=0;
+        if(sscanf(buf+off," %u:%d:%d%n",&out.sig[i],&out.tier[i],&out.delta[i],&len)!=3 ||
+           out.tier[i]<-1 || out.tier[i]>2 || out.delta[i]<-100 || out.delta[i]>100)
+            return (lab_eff_t){0};
+        off+=len;
+    }
+    if(sscanf(buf+off," %c",&tail)==1)return (lab_eff_t){0};
+    return out;
+}
+
+static bool lab_busy_fit(int tier,int gpu,int bw,int source,int watts,int cap)
+{
+    if(gpu<80 || gpu>=95 || tier<1 || bw<0 || source!=1 || watts<=0 || cap<=0)
+        return false;
+    if(gpu>=90)return tier==2 && bw<40 && 10L*watts<8L*cap;
+    return bw<65 && 10L*watts<9L*cap;
+}
+
+
 /* A placement fence is a short-lived advisory record plus a live, locked
  * controller check. A recycled ID, completed job or hold cannot keep a fence. */
 typedef struct {
@@ -196,6 +233,8 @@ static bool lab_can_fill(lab_fence_t f, time_t now, const job_record_t *job)
 typedef struct {
     unsigned held[32];
     unsigned mine[32];
+    unsigned beneficiary[32];
+    time_t loan_until[32];
 } lab_aged_t;
 
 static lab_aged_t lab_aged_shares(const char *node, time_t now, job_record_t *job)
@@ -212,8 +251,8 @@ static lab_aged_t lab_aged_shares(const char *node, time_t now, job_record_t *jo
         return result;
     while ((row=strtok_r(NULL,"\n",&save))) {
         unsigned id, index, width;
-        long submit;
-        if (sscanf(row,"%u %ld %u %u",&id,&submit,&index,&width)!=4 ||
+        long submit, until=0;
+        if (sscanf(row,"%u %ld %u %u %ld",&id,&submit,&index,&width,&until)<4 ||
             !id || index>=32 || !width || width>LAB_MAX_SHARDS || submit<=0 ||
             submit>now-7200 || result.mine[index]) continue;
         job_record_t *owner=find_job_record(id);
@@ -235,8 +274,16 @@ static lab_aged_t lab_aged_shares(const char *node, time_t now, job_record_t *jo
          * must leave the entire protected balance on the same device. */
         if (id==job->job_id)
             result.mine[index]=width;
-        else
+        else {
+            /* Only one eligible protection, and never a rolling window.
+             * The planner publishes a cutoff after five minutes of blocking. */
+            if(!result.held[index] && until>now && until<=now+1200 &&
+               now-submit>=7500 && width>1) {
+                result.loan_until[index]=until;
+                result.beneficiary[index]=id;
+            } else result.loan_until[index]=0;
             result.held[index]+=width;
+        }
     }
     return result;
 }
@@ -308,6 +355,8 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
     lab_pressure_t queue = lab_pressure(node,now);
     lab_fences_t fences = lab_whole_fences(node, now, slots);
     lab_aged_t aged = lab_aged_shares(node, now, job);
+    lab_eff_t eff={0};
+    if(auto_mode && !whole && mps==1)eff=lab_efficiency(job,node,now);
     int best=-1; double score=-1.0; bool best_mixed=false;
     char logbuf[2048]={0};
     size_t pos=0;
@@ -354,6 +403,11 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
         /* A live retry consumes its original budget first, without borrowing
          * any additional shares from a two-hour waiter. */
         unsigned waiting=aged.held[t];
+        bool lent=false;
+        int grade=0,delta=0;
+        if(t<4 && sig && eff.sig[t]==sig && n && mode==1 && mps==1){
+            grade=eff.tier[t];delta=eff.delta[t];
+        }
         if(protected_card && job->job_id==fence.id) waiting=0;
         if(claim>=0 && (!grants[claim].units ||
            (!whole && js->gres_per_node<=(uint64_t)grants[claim].units)))
@@ -366,8 +420,16 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
             if(t>=ns->topo_cnt || !ns->topo_gres_cnt_alloc || !ns->topo_gres_cnt_avail ||
                ns->topo_gres_cnt_alloc[t]!=(uint64_t)shards ||
                ns->topo_gres_cnt_avail[t]<(uint64_t)shards+held+js->gres_per_node) LAB_DENY("shards_or_allocation_mismatch")
-            if(ns->topo_gres_cnt_avail[t]<(uint64_t)shards+held+waiting+js->gres_per_node)
-                LAB_DENY("aged_shards")
+            if(ns->topo_gres_cnt_avail[t]<(uint64_t)shards+held+waiting+js->gres_per_node){
+                lab_fence_t window={.not_before=aged.loan_until[t]};
+                if(!waiting || aged.mine[t] || !aged.loan_until[t] || claim>=0 || held ||
+                   loan || fence.stage || mps!=1 || mode!=1 || !n || !auto_mode ||
+                   load_state!=1 || external==1 || grade<0 ||
+                   (uint64_t)shards+waiting<=ns->topo_gres_cnt_avail[t] ||
+                   !lab_can_fill(window,now,job)) LAB_DENY("aged_shards")
+                lent=true;
+                waiting=0;
+            }
             if((n==0)!=(shards==0) || (mode==0)!=(n==0)) LAB_DENY("startup")
         }
         /* Only external demand lies outside Slurm's shard accounting.
@@ -399,7 +461,18 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
             if(mixed && mixed_gpu<0 && load_state==1) LAB_DENY("mixed_load_missing")
             if(load_state==2) LAB_DENY("load_warmup")
             if(load_state==3) LAB_DENY("load_cpu")
-            if(load_state==4) LAB_DENY("load_gpu")
+            if(load_state==6){
+                if(mode!=1 || mps!=1 || n>2 || external || loan || grade<0)
+                    LAB_DENY("load_warmup")
+                load_state=1;
+            }
+            if(load_state==4){
+                if(mode!=1 || mps!=1 || n>2 || loan || external==1 || !auto_mode ||
+                   !lab_busy_fit(grade,mixed_gpu,bw,src,avg_w,limit))
+                    LAB_DENY("load_gpu")
+                load_state=1;
+            }
+            if(grade<0 && claim<0) LAB_DENY("poor_pair")
             if(load_state==5) LAB_DENY("load_ram")
             if(load_state!=1) LAB_DENY("load_missing")
             if (!host_mb || !job->details) LAB_DENY("load_missing")
@@ -468,6 +541,12 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
          * homogeneous placements. The normal load checks have already run. */
         if (pack) rank+=8000.0+(!fence.stage ? 4500.0 : 0.0)+2400.0*shards/cap;
         if (whole && job->job_id==fence.id) rank+=6000.0;
+        if(!mixed && !whole && n && claim<0 && !beneficiary) rank+=6.0*delta;
+        if(lent){
+            rank-=18000;
+            info("lab-backfill job=%u owner=%u node=%s slot=%d limit=%u begin=%ld kind=aged",
+                 job->job_id,aged.beneficiary[t],node,t,job->time_limit,(long)aged.loan_until[t]);
+        }
         LAB_TRACE(" %d/%d:score=%.2f,free=%.3f,W=%d/%d,sm=%d,bw=%d,src=%d,cpu=%d,low=%d,retry=%d,mix=%d",t,physical,rank,space,w,limit,sm,bw,src,cpu,low,claim>=0,mixed)
         /* Mixed cards form the last tier even if packing or retry points
          * are large. Still rank by least contention within that tier. */

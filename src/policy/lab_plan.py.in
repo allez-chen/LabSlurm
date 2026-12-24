@@ -204,7 +204,7 @@ def read_fit(n, width, unit, mps, now, *, index=None):
                 and sig
                 and watts > 0
                 and len(rest) >= 7
-                and rest[6] == 1
+                and (rest[6] == 1 or (rest[6] == 6 and mode == 1 and mps and not external))
                 and (num in (1, 2) or low == 1)
             ):
                 if mode == (1 if mps else 2):

@@ -347,3 +347,11 @@ This correlation does not assign blame.
 4. 更新 slurmdbd 的 StorageHost 和控制器的 AccountingStorageHost 使其指向唯一新主，按角色核验配置后只启动新写端。验证 sacct、sacctmgr、队列及积压补记，切换前失败就保持双端只读直至确认唯一写端。新主开始写入后，回切必须重新同步旧主作为从库，禁止直接回退旧库。
 
 参考 [Slurm 记账](https://slurm.schedmd.com/accounting.html) 和 [MariaDB 复制](https://mariadb.com/docs/server/ha-and-performance/standard-replication)。
+
+### v0.7.5 调度验收
+
+- 两套控制器都需更新采样、推荐和选卡插件。按目标系统重新构建，先备后主，核对进程映射的插件 inode。计算节点不重启 slurmd 或 MPS。保留旧文件和版本策略，回滚时先切回旧插件，再恢复 Python 服务。
+- 只在同卡 MPS 进程集合缩小后启用 30 秒复核。至少三个新样本，CPU 均值低于 70%、GPU 均值低于 75%、最近三点低于 90%。混跑、超分配、扩展到第 4 个作业均不走此路径。
+- 控制器私有目录 /var/lib/lab-auto/efficiency.json 记录按运行实例去重的进度速率。至少两次可比记录且最大耗时不超过最小值的 1.25 倍，按独占基准折算新增吞吐。缺少进度记录时依次使用完工耗时及任务族，缺少可信匹配时回到常规准入。高负载门槛为收益至少 5%、原任务最大降速 20%，90% 档为 15% 和 10%，还须满足显存带宽和功率余量。评分 30 秒后过期。
+- lending.json 按作业号和提交时间保存一次性截止点。借用仅限被现有分片阻塞的队首，有效窗口不滚动续期。若原占用者提前退出，借用者仍可执行到其硬时限，可能延后队首。卡数上限、重试、整卡及内存保护优先。
+- sharing-shadow.json 是最近一次有候选资源时的只读模拟。读取前核对 ts。multi 按每卡显存向上取整，限同机不同物理卡。backfill 按可信释放时间差扣除不确定性余量、清理和重试时间。sharing-minutes.json 最多保留 1440 个分钟样本，按节点方案计数，不能视为实际启动数。真实整卡回填仍需要独立的最早启动限制。

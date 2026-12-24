@@ -72,6 +72,7 @@ def queue_audit(pending):
 def queue_snapshot():
     # One squeue snapshot for learning and advisory placement. Each mutation
     # still requires a fresh authenticated pending record under the handoff lock.
+    import lab_plan
     out = {}
     pending = {}
     rows = []
@@ -112,6 +113,7 @@ def queue_snapshot():
             submit = 0
         out[j] = dict(
             submitted=submit,
+            candidates=[lab_plan.NODE[x] for x in part.split(',') if x in lab_plan.NODE],
             st=st,
             node=n,
             start=start,
@@ -430,6 +432,7 @@ def main():
     gpu = {n: read(Path('/run/lab-gpu-state') / (n + '.json')) for n in NODES}
     allocations = query_slurm_gres_allocations(timeout=3)
     completed = {}
+    tracked = {}
     index, offers, counts = update(state, live, now, ram, gpu, allocations, completed)
     try:
         import lab_cpu
@@ -503,6 +506,14 @@ def main():
             logging.exception('ETA evaluation skipped')
     except Exception:
         logging.exception("pending plan tick skipped")
+    try:
+        import lab_efficiency
+        scores = read(ROOT / 'efficiency.json')
+        lab_efficiency.publish(now,live,gpu,allocations,tracked,histories(state['past'].values()),
+                               scores,OFFERS,save,blocked)
+        save(ROOT / 'efficiency.json',scores)
+    except Exception:
+        logging.exception('Efficiency signals expired, preserving normal admission')
     # Run advisory work last. A bad sample must not suppress the existing
     # memory recommendations, performance offers, or next scheduler tick.
     try:

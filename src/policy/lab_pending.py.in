@@ -557,7 +557,8 @@ def publish_shards(targets, now):
     # pending state and submission time before counting each reservation.
     by_node = defaultdict(list)
     for j, row in targets.items():
-        by_node[row['node']].append(f"{j} {row['submitted']} {row['index']} {row['width']}\n")
+        suffix = ' ' + str(row['until']) if row.get('until') else ''
+        by_node[row['node']].append(f"{j} {row['submitted']} {row['index']} {row['width']}{suffix}\n")
     for node in plan.PART:
         path = ROOT / ('aged.' + node)
         with tempfile.NamedTemporaryFile(dir=ROOT, mode='w', delete=False) as f:
@@ -842,11 +843,33 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
         held = gpu_retries(now).values()
         profiles = estimates.get('profiles', {}) if 0 <= now - estimates.get('ts', 0) <= 900 else {}
         cards = card_inventory(now, *resources, held, disabled | excluded, profiles, unit, forecasts)
+        import lab_efficiency as eff
+        used = eff.footprint(resources[0],resources[2])
+        allowed = list(eff.reservation_candidates(jobs, cards, used))
         targets, aged = joint_targets(
-            jobs, now, cards, unit, plan.read_fit, accruing=accruing_jobs(now), previous=previous_groups(now)
+            allowed, now, cards, unit, plan.read_fit, accruing=accruing_jobs(now), previous=previous_groups(now)
         )
+        try:
+            ledger = plan.HOME / 'lending.json'
+            loans = eff.permits(now,obs.read(ledger),aged,cards)
+            obs.write(ledger,loans)
+        except Exception:
+            for grant in aged.values():
+                grant.pop('until',None)
+            import logging
+            logging.exception('Temporary lending disabled')
     publish_whole(targets, now)
     publish_shards(aged, now)
+    if cards:
+        try:
+            replay=eff.shadow(now,allowed,cards,targets,aged,resources[0],
+                              resources[2],forecasts or {},plan.read_fit)
+            obs.write(plan.HOME / 'sharing-shadow.json',replay)
+            stats = plan.HOME / 'sharing-minutes.json'
+            obs.write(stats,eff.replay_history(obs.read(stats),replay))
+        except Exception:
+            import logging
+            logging.exception('Sharing replay skipped')
     audit_safe(now, jobs, targets, aged, disabled | excluded, cards)
     markers = lab_edit.pending_markers()
     lab_edit.reconcile_age(markers, jobs, secret, now, epoch)

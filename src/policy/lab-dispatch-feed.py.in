@@ -204,7 +204,7 @@ def summarize(series, window=WINDOW):
 
 
 def admission(series):
-    """Field 19: unknown, ready, warming, CPU busy, GPU busy. RAM is checked per job."""
+    """Field 19: 0 unknown, 1 ready, 2 warming, 3 CPU, 4 GPU. qualify may issue 6 on return."""
     seconds = min(WINDOW, series[-1][0] - series[0][0])
     if seconds < WARMUP:
         return 2, None
@@ -216,7 +216,60 @@ def admission(series):
     return reason, values
 
 
-def qualify(d, rows, ts, now, old, committed):
+def returning(n, d, rows, ts, now):
+    """Remember continuous resident processes, not aggregate load across group changes."""
+    path = BASE / (n + '.residents')
+    try:
+        old = json.loads(path.read_text())
+    except (OSError, ValueError):
+        old = {}
+    fast, current = set(), {}
+    if not -3 <= now - ts <= MAX_AGE or not isinstance(old, dict):
+        old = {}
+    for g in d['gpus']:
+        r = rows[int(g['slurm_idx'])]
+        uid = g['uuid']
+        prev = old.get(uid, {})
+        if not isinstance(prev, dict) or not 0 <= ts - prev.get('ts', 0) <= 50:
+            prev = {}
+        if (r[3] < 0 and prev and not g.get('legacy_pids') and
+                ts-prev['ts'] <= MAX_AGE):
+            # NVML and Slurm may disagree for a sample on exit. Never use
+            # this sample for admission, and never extend its freshness.
+            current[uid] = prev
+            continue
+        if r[3] != 1 or not 1 <= r[2] <= 4 or g.get('legacy_pids') != []:
+            continue
+        ids = sorted({str(p['job_id']) + '/' + str(p['pid']) for p in g['slurm_pids']})
+        if not ids:
+            continue
+        prior = prev.get('ids', [])
+        since = prev.get('since', {}) if set(prior).intersection(ids) else {}
+        starts = {i: since.get(i, ts) for i in ids}
+        shrink = set(ids) < set(prior) and r[1] < prev.get('used', 0)
+        known = (shrink and all(ts - t >= WARMUP for t in starts.values()))
+        same = ids == prior and r[1] == prev.get('used')
+        until = ts + WARMUP if known else prev.get('until', 0) if same else 0
+        current[uid] = dict(ts=ts, ids=ids, since=starts, used=r[1], until=until)
+        if until > now and r[2] <= 2:
+            fast.add(uid)
+    publish(path.name, json.dumps(current, separators=(',', ':')))
+    return fast
+
+
+def return_admission(series):
+    # Three distinct, fresh observations. Still require full history for
+    # high-load admission, mixed-mode and the five-minute overflow signal.
+    span = series[-1][0] - series[0][0]
+    if len(series) < 3 or not 30 <= span < WARMUP:
+        return None
+    values = summarize(series, span)
+    if values and values[0] < 70 and values[1] < 75 and max(x[2] for x in series[-3:]) < 90:
+        return values
+    return None
+
+
+def qualify(d, rows, ts, now, old, committed, fast=()):
     cards = {int(g['slurm_idx']): g for g in d['gpus']}
     updated = {}
     output = []
@@ -237,6 +290,10 @@ def qualify(d, rows, ts, now, old, committed):
                 while len(history) > 1 and history[1][0] <= ts - WINDOW:
                     history.pop(0)
                 status, values = admission(history)
+                if status == 2 and g['uuid'] in fast:
+                    values = return_admission(history)
+                    if values:
+                        status = 6  # returning, same-mode MPS only
                 # Keep the existing low flag strictly five-minute, including during rollout.
                 stats = values if ts - history[0][0] >= WINDOW else None
                 low = int(stats is not None and status == 1)
@@ -272,7 +329,8 @@ def low_window(n, d, rows, ts, now, committed):
         old = json.loads(path.read_text())
     except (ValueError, OSError):
         old = {}
-    output, data = qualify(d, rows, ts, now, old, committed)
+    fast = returning(n, d, rows, ts, now)
+    output, data = qualify(d, rows, ts, now, old, committed, fast)
     publish(path.name, json.dumps(data, separators=(',', ':')))
     return output, {k.split(':', 1)[0]: (v['status'], *v['ram'], v['mixed_gpu']) for k, v in data.items()}
 
@@ -364,6 +422,7 @@ def main():
             body = f'v1 {now} {ts} {len(rows)}\n' + ''.join(' '.join(map(str, r)) + '\n' for r in rows)
         except (KeyError, TypeError, ValueError, OSError, OverflowError) as e:
             publish(n + '.low', '{}')
+            publish(n + '.residents', '{}')
             body = 'unavailable\n'
             print(n, type(e).__name__, flush=True)
         publish(n + '.slots', body)

@@ -27,9 +27,9 @@ LABEL = {
     "manual_power": "功耗余量不足",
     "manual_efficiency": "未达到手动模式的效率要求",
     "load_missing": "等待有效的最新负载采样",
-    "load_warmup": "同卡作业组合变化，等待满 2 分钟负载采样",
+    "load_warmup": "同卡组合变化，通常采样 2 分钟，稳定组合恢复时最快 30 秒",
     "load_cpu": "整机 CPU 平均利用率 ≥ 80%",
-    "load_gpu": "平均利用率 ≥ 80%",
+    "load_gpu": "平均利用率 ≥ 80%，未通过共享收益或余量检查",
     "load_ram": "主机内存余量不足",
     "ram_auto_floor": "Auto 内存余量不足，需留出整机内存的 20% 加 4 GiB",
     "ram_manual_floor": "手动内存余量不足，需覆盖本作业硬上限、整机内存的 5% 和 4 GiB",
@@ -261,7 +261,7 @@ def explanation(job, history, nodes, devices=None, now=0):
     summary = "等待可用资源"
     if sites and len(details) == len(sites):
         if codes == {"load_warmup"}:
-            summary = "等待 2 分钟采样"
+            summary = "等待负载采样"
         elif codes == {"load_gpu"}:
             summary = "等待 GPU 降载"
         elif codes == {"load_cpu"}:
@@ -348,7 +348,10 @@ def shard_note(job, plans):
         matches = (request.get("req_gpu") == 1 if row.get("whole")
                    else request.get("req_shards") == row["width"])
         if matches and row["submitted"] == submitted and row["node"] in targets(job):
-            return f"{row['node']} · GPU {row['physical']} 为此作业预留 {row['width']} 片，仍需满足负载等条件"
+            note = f"{row['node']} · GPU {row['physical']} 为此作业预留 {row['width']} 片，仍需满足负载等条件"
+            if row.get("until", 0) > time.time():
+                note += "。允许限时借用至 " + time.strftime("%H:%M:%S", time.localtime(row["until"]))
+            return note
     except (AttributeError, KeyError, TypeError, ValueError, OSError, OverflowError):
         return None
 

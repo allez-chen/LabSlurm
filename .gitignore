@@ -149,6 +149,7 @@
 !/src/policy/lab_cpu.py.in
 !/src/policy/lab_direct_warning.py
 !/src/policy/lab_edit.py
+!/src/policy/lab_efficiency.py
 !/src/policy/lab_enrollment.py.in
 !/src/policy/lab_failure.py.in
 !/src/policy/lab_failure_feed.py
@@ -264,6 +265,7 @@
 !/tests/test_direct_warning.py
 !/tests/test_disk_walk.py
 !/tests/test_distribution.py
+!/tests/test_efficiency.py
 !/tests/test_enrollment.py
 !/tests/test_forecast.py
 !/tests/test_input_check.py

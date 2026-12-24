@@ -439,10 +439,10 @@ typedef struct {uint64_t gres_per_node;} gres_job_state_t;
 typedef struct {void *gres_data;} gres;
 typedef struct {gres *gres_state_node,*gres_state_job;} sock_gres_t;
 static job_record_t owner, waiter;
-static char slots[1024], fence[128], aged[256];
+static char slots[1024], fence[128], aged[256], signal_record[256];
 static int held, second, entire;
 static int lab_read(const char *p,char *out,size_t n) {
-    char *s=strstr(p,"aged.")?aged:strstr(p,"whole.")?fence:strstr(p,".slots")?slots:"";
+    char *s=strstr(p,"eff-")?signal_record:strstr(p,"aged.")?aged:strstr(p,"whole.")?fence:strstr(p,".slots")?slots:"";
     return snprintf(out,n,"%s",s);
 }
 static job_record_t *find_job_record(unsigned id){return id==owner.job_id?&owner:id==waiter.job_id?&waiter:NULL;}
@@ -635,6 +635,40 @@ int main(void) {
     assert(pick(&job,false)==-1);
     js.gres_per_node=4;assert(pick(&job,false)==0);
     assert(pick(&waiter,false)==0);
+    /* Cancellable, hard-limited MPS filler, never a second implicit loan. */
+    assert(lab_busy_fit(1,83,24,1,170,300));
+    assert(!lab_busy_fit(0,83,24,1,170,300));
+    assert(!lab_busy_fit(1,91,24,1,170,300));
+    assert(lab_busy_fit(2,91,24,1,170,300));
+    assert(!lab_busy_fit(2,95,24,1,170,300));
+    assert(!lab_busy_fit(2,89,78,1,170,300));
+    assert(!lab_busy_fit(2,89,24,2,170,300));
+    c.submit_time=now-8100;
+    snprintf(aged,sizeof(aged),"v1 %ld\n55 %ld 0 4 %ld\n",now,c.submit_time,now+1100);
+    allocated[0]=5;js.gres_per_node=2;
+    job.time_limit=5;
+    job.comment="LAB_VRAM=8;LAB_MPS=1;LAB_AUTO=1;";
+    snprintf(slots,sizeof(slots),
+      "v1 %ld %ld 1\n0 5 1 1 17000 118 300 45 777 118 45 1 1 2 97887 0 0 1 1 100000 90000 0 1 45 0\n",now,now);
+    assert(pick(&job,false)==0);
+    job.time_limit=7;assert(pick(&job,false)==-1);
+    job.time_limit=5;allocated[0]=4;
+    memcpy(strstr(slots,"0 5 1 1"),"0 4 1 1",7);
+    assert(pick(&job,false)==-1);
+    /* A returning cohort must not authorize arbitrary mode changes. */
+    aged[0]=0;
+    memcpy(strstr(slots,"1 100000"),"6 100000",8);
+    assert(pick(&job,false)==0);
+    job.comment="LAB_VRAM=8;LAB_MPS=0;LAB_AUTO=1;";
+    assert(pick(&job,false)==-1);
+    job.comment="LAB_VRAM=8;LAB_MPS=1;LAB_AUTO=1;LAB_KEY=0123456789abcdef0123456789abcdef;";
+    memcpy(strstr(slots,"6 100000"),"4 100000",8);
+    memcpy(strstr(slots,"45 0\n"),"85 0\n",5);
+    assert(pick(&job,false)==-1);
+    snprintf(signal_record,sizeof(signal_record),"%ld %ld 0123456789abcdef0123456789abcdef 777:2:27 0:0:0 0:0:0 0:0:0\n",now,b.submit_time);
+    assert(pick(&job,false)==0);
+    b.submit_time--;
+    assert(pick(&job,false)==-1);
     return 0;
 }
 '''
