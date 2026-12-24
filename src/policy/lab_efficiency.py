@@ -221,8 +221,8 @@ def reservation_candidates(jobs, cards, used):
             yield dict(row, nodes=[n for n in row['nodes'] if sum(k[0] == n for k in occupied) < 3])
 
 
-def shadow(now, jobs, cards, groups, aged, live, allocations, forecasts, fit):
-    """Advisory only: no Slurm mutations, no edits to the active protection records."""
+def placement(now, jobs, cards, groups, aged, live, allocations, forecasts, fit):
+    """Build per-device candidates. Only the native plugin can grant a placement."""
     reserved = defaultdict(int)
     for entry in aged.values():
         reserved[entry['node'], entry['index']] += entry['width']
@@ -234,9 +234,9 @@ def shadow(now, jobs, cards, groups, aged, live, allocations, forecasts, fit):
     pairs, fill = [], []
     for j in jobs:
         count = j.get('gpus', 1)
-        if count < 2:
+        if count < 2 or not j['width']:
             continue
-        width = (live.get(j['id'], {}).get('vram', 0) + 3) // 4
+        width = j['width']
         if not width:
             continue
         for n in j['nodes']:
@@ -245,7 +245,7 @@ def shadow(now, jobs, cards, groups, aged, live, allocations, forecasts, fit):
                 if (
                     node != n
                     or c['retry_until'] > now
-                    or c['modes'] - {1}
+                    or c['modes'] - {2}
                     or width >= c['capacity']
                 ):
                     continue
@@ -256,7 +256,7 @@ def shadow(now, jobs, cards, groups, aged, live, allocations, forecasts, fit):
                 ]:
                     continue
                 free = c['capacity'] - c['used'] - reserved[node, i]
-                if free >= width and fit(n, width, 4, True, now, index=i) > 0:
+                if free >= width and fit(n, width, 4, False, now, index=i) > 0:
                     choices.append((c['count'], -free, c['physical']))
             chosen = sorted(choices)[:count]
             pairs.append(
@@ -272,7 +272,7 @@ def shadow(now, jobs, cards, groups, aged, live, allocations, forecasts, fit):
         for g in [first] + first.get('others', []):
             if g['phase'] != 2 or len(g['indices']) < 2:
                 continue
-            times = {}
+            times, anchors = {}, {}
             for i in g['indices']:
                 ends = []
                 for x in allocations.get((n, i), {}).get('user_jobs', []):
@@ -287,21 +287,34 @@ def shadow(now, jobs, cards, groups, aged, live, allocations, forecasts, fit):
                         or f.get('eta', 0) <= now
                     ):
                         break
+                    if live[jid].get('st') != 'R' or live[jid].get('node') != n:
+                        break
                     ends.append(f['eta'])
+                    if f['eta'] > anchors.get(i,(0,))[0]:
+                        anchors[i]=(f['eta'],jid,f['start'])
                 else:
                     times[i] = max(ends, default=now)
             if len(times) != len(g['indices']):
                 continue
-            latest = max(times.values())
+            if not anchors:
+                continue
+            anchor=max(anchors,key=lambda i:anchors[i][0])
+            latest,blocker,started=anchors[anchor]
+            if latest-now>86400:
+                continue
+            cutoff=latest-max(300,(latest-now)//5)
             for i, end in times.items():
                 c = cards[n, i]
-                if c['retry_until'] > now:
+                if (c['retry_until']>now or c['used'] or c['count'] or i==anchor
+                        or reserved[n,i] or end>now):
                     continue
-                room = latest - end - max(300, (latest - now) // 5) - 690
-                for j in jobs:
+                room=cutoff-now-690
+                for j in sorted(jobs,key=lambda x:(-x['priority'],x['start'],int(x['id']))):
                     if (
                         n in j['nodes']
-                        and 0 < (j['limit'] or 0) <= room
+                        and j['priority'] and j.get('gpus',1)==1
+                        and j['reason'] in ('Resources','Priority','None')
+                        and live.get(j['id'],{}).get('auto') and 0 < (j['limit'] or 0) < room
                         and 0 < j['width'] < c['capacity']
                         and 'LAB_MPS=1;' in j['tag']
                     ):
@@ -312,12 +325,24 @@ def shadow(now, jobs, cards, groups, aged, live, allocations, forecasts, fit):
                                 card=c['physical'],
                                 candidate=j['id'],
                                 earliest=end,
-                                cutoff=latest,
+                                cutoff=cutoff, owner_submit=g['submitted'],
+                                mask=sum(1<<idx for idx in g['indices']),index=i,anchor=anchor,
+                                blocker=blocker,started=started,submit=j['start'],width=j['width'],
                                 budget=room,
                             )
                         )
                         break
-    return dict(ts=now, simulation_only=True, multi=pairs, backfill=fill)
+    return dict(ts=now, multi=pairs, backfill=fill)
+
+
+def directives(report, node):
+    lines=[f"v1 {report['ts']}"]
+    for r in report['backfill']:
+        if r['node'] == node:
+            fields=('owner','owner_submit','mask','index','candidate','submit','width',
+                    'blocker','started','anchor','cutoff')
+            lines.append(' '.join(str(int(r[k])) for k in fields))
+    return '\n'.join(lines)+'\n'
 
 
 def replay_history(previous, replay):

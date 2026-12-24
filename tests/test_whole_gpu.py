@@ -433,24 +433,25 @@ typedef struct {long begin_time, submit_time; uint64_t pn_min_memory;} meta;
 typedef struct {uint16_t over_time_limit;} part;
 static struct {uint16_t over_time_limit, kill_wait;} slurm_conf={0,30};
 typedef struct {unsigned job_id,priority,user_id,state_reason,time_limit; meta *details;
-                char *comment; bool pending; part *part_ptr; char *name,*account,*user_name,*extra; int restart_cnt; char *admin_comment;} job_record_t;
+                char *comment; bool pending; part *part_ptr; char *name,*account,*user_name,*extra; int restart_cnt; char *admin_comment; long start_time;} job_record_t;
 typedef struct {int topo_cnt; uint64_t *topo_gres_cnt_alloc,*topo_gres_cnt_avail; int *gres_bit_alloc;} gres_node_state_t;
 typedef struct {uint64_t gres_per_node;} gres_job_state_t;
 typedef struct {void *gres_data;} gres;
 typedef struct {gres *gres_state_node,*gres_state_job;} sock_gres_t;
-static job_record_t owner, waiter;
-static char slots[1024], fence[128], aged[256], signal_record[256];
+static job_record_t owner, waiter, anchor;
+static char slots[1024], fence[128], aged[256], signal_record[256], fills[320];
 static int held, second, entire;
 static int lab_read(const char *p,char *out,size_t n) {
-    char *s=strstr(p,"eff-")?signal_record:strstr(p,"aged.")?aged:strstr(p,"whole.")?fence:strstr(p,".slots")?slots:"";
+    char *s=strstr(p,"fill.")?fills:strstr(p,"eff-")?signal_record:strstr(p,"aged.")?aged:strstr(p,"whole.")?fence:strstr(p,".slots")?slots:"";
     return snprintf(out,n,"%s",s);
 }
-static job_record_t *find_job_record(unsigned id){return id==owner.job_id?&owner:id==waiter.job_id?&waiter:NULL;}
+static job_record_t *find_job_record(unsigned id){return id==anchor.job_id?&anchor:id==owner.job_id?&owner:id==waiter.job_id?&waiter:NULL;}
 #define lab_allowed_cards(j,n) (~0U)
 #define lab_allowed_cards_for(j,n,d) (~0U)
 #define NO_VAL 0xfffffffeU
 static unsigned fake_demand=1;
 #define lab_whole_request(j,d) ((d)==fake_demand)
+#define IS_JOB_RUNNING(x) (!(x)->pending)
 #define IS_JOB_PENDING(x) ((x)->pending)
 #define IS_JOB_COMPLETING(x) false
 #define lab_present(a,b) true
@@ -511,6 +512,21 @@ int main(void) {
     assert(lab_choose(&sg,&job,"gpub",true,0,&eligible)<0 && !eligible);
     js.gres_per_node=1;
     assert(pick(&job,false)==-1);
+    anchor.job_id=77;anchor.start_time=now-600;
+    snprintf(fills,sizeof(fills),"v1 %ld\n42 %ld 3 0 17 %ld 1 77 %ld 1 %ld\n",
+             now,a.submit_time,b.submit_time,anchor.start_time,now+3600);
+    assert(pick(&job,false)==0);
+    anchor.pending=true;assert(pick(&job,false)==-1);
+    anchor.pending=false;anchor.start_time++;assert(pick(&job,false)==-1);
+    anchor.start_time--;job.time_limit=60;assert(pick(&job,false)==-1);
+    job.time_limit=10;fills[0]=0;
+    job.comment="LAB_VRAM=7;LAB_GPUS=2;LAB_MPS=0;LAB_AUTO=1;";
+    js.gres_per_node=4;owner.pending=false;
+    assert(lab_choose(&sg,&job,"gpub",false,0,&eligible)>=0 && eligible==3);
+    capacity[1]=1;assert(lab_choose(&sg,&job,"gpub",false,0,&eligible)<0);
+    capacity[1]=24;js.gres_per_node=3;assert(lab_choose(&sg,&job,"gpub",false,0,&eligible)<0);
+    owner.pending=true;js.gres_per_node=1;
+    job.comment="LAB_VRAM=4;LAB_AUTO=1;LAB_MPS=1;";
     a.begin_time=now+4600;
     assert(pick(&job,false)==-1);
     owner.state_reason=WAIT_TIME;

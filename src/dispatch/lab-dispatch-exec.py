@@ -241,7 +241,11 @@ def main():
     if count > 1:
         phase = 'multigpu'
         import lab_launch_trace
-        result = lab_launch_trace.preflight(count, req.get('check_nccl') is True)
+        width = req.get('multi_widths',{}).get(local_node,0)
+        if width and not lab_launch_trace.check_shares(job_id,local_node,count,width):
+            result='mapping'
+        else:
+            result = lab_launch_trace.preflight(count, req.get('check_nccl') is True)
         if result:
             mark(phase, result)
             print('[lab-gpu-check] ' + result, file=sys.stderr, flush=True)

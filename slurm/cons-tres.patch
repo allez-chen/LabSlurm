@@ -23,7 +23,7 @@
  			return NULL;
  		}
  
-+        if (!test_only && (!will_run || node_usage == select_node_usage || lab_reserved_mask(node_ptr->name) || lab_allowed_cards(job_ptr,node_ptr->name)!=~0U) && !lab_filter(sock_gres_list,job_ptr,node_ptr->name,node_usage[node_i].alloc_memory)) { _free_avail_res(avail_res); return NULL; }
++        if (!test_only && (!will_run || lab_shared_count(job_ptr)>1 || node_usage == select_node_usage || lab_reserved_mask(node_ptr->name) || lab_allowed_cards(job_ptr,node_ptr->name)!=~0U) && !lab_filter(sock_gres_list,job_ptr,node_ptr->name,node_usage[node_i].alloc_memory)) { _free_avail_res(avail_res); return NULL; }
  		/* Favor nodes with more co-located GPUs */
  		node_ptr->sched_weight =
  			(node_ptr->sched_weight & 0xffffffffffffff00) |
@@ -47,3 +47,28 @@
  	job_res_rm_job(select_part_record, select_node_usage, NULL,
  		       job_ptr, JOB_RES_ACTION_NORMAL, NULL);
  
+--- a/src/plugins/select/cons_tres/gres_select_filter.c
++++ b/src/plugins/select/cons_tres/gres_select_filter.c
+@@ -1776 +1776,21 @@
+-		if (gres_js->gres_per_node) {
++        /* LabSlurm: one atomic, equal share per distinct eligible GPU.
++         * Preserve the aggregate GRES count for accounting and cgroups. */
++        extern unsigned lab_shared_count(job_record_t *);
++        unsigned cards = lab_shared_count(job_ptr);
++        if (gres_js->gres_per_node && cards > 1 &&
++            !strcmp(sock_gres->gres_state_job->gres_name, "shard")) {
++            uint64_t total = gres_js->gres_per_node;
++            if (total % cards || !(slurm_conf.select_type_param &
++                                   SELECT_MULTIPLE_SHARING_GRES_PJ))
++                { *rc = ESLURM_INVALID_GRES; return SLURM_ERROR; }
++            for (unsigned i=0; i<cards; ++i) {
++                uint64_t width = total / cards;
++                _pick_shared_gres(&width, args->used_cores_on_sock, sock_gres,
++                                  node_inx, false, true, true, enforce_binding);
++                if (width) { *rc = ESLURM_INVALID_GRES; return SLURM_ERROR; }
++            }
++            if (bit_set_count(gres_js->gres_bit_select[node_inx]) != cards ||
++                gres_js->gres_cnt_node_select[node_inx] != total)
++                { *rc = ESLURM_INVALID_GRES; return SLURM_ERROR; }
++            *rc = SLURM_SUCCESS;
++        } else if (gres_js->gres_per_node) {

@@ -829,6 +829,8 @@ def _read_status():
                     "req_node": req_node,
                     "sched_mode": sched_mode,
                     "tres": parts[9],
+                    "share_count": int(mg[1]) if ('shard:' in parts[9] and
+                        (mg := re.search(r';LAB_GPUS=([1-9][0-9]?);',comment))) else 1,
                     "reason": parts[10],
                     "priority": prio_val,
                     "submitted": parts[12] if len(parts) > 12 else "",
@@ -1053,7 +1055,7 @@ def _read_status():
         job_has_cg = any("G" in str(x.get("type", "")) for x in job_real_procs)
         job_is_excl = (
             (req_gpu > 0)
-            or (req_shards > 0 and max_sh > 0 and req_shards >= max_sh)
+            or (req_shards > 0 and max_sh > 0 and req_shards >= max_sh*j.get("share_count",1))
             or bool(host_gpu_col and host_gpu_col.get("mode") == "exclusive")
         )
 
@@ -2142,7 +2144,8 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
         if jc.get("req_gpu"):
             res_parts.append(f"整卡×{jc['req_gpu']}")
         elif j_sh:
-            res_parts.append(f"分片×{j_sh}")
+            count = j.get("share_count",1)
+            res_parts.append(f"{count} 张卡 × 每卡 {j_sh//count} 片" if count>1 else f"分片×{j_sh}")
         if jc.get("req_compute"):
             res_parts.append(f"算力×{jc['req_compute']}")
         if jc.get("cpu"):

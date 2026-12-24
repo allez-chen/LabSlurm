@@ -196,7 +196,7 @@ def shadow(now, report, traces, queue, gpu, alloc, reserve=4096):
                 continue
             resident = [report['active'].get(j, {}) for j in members]
             for request in queue:
-                if node not in request['nodes'] or not request['width'] or not request['priority']:
+                if request.get('gpus',1) != 1 or node not in request['nodes'] or not request['width'] or not request['priority']:
                     continue
                 incoming = request['width'] * 4096
                 if incoming >= total or committed + incoming <= round(total / 4096) * 4096:

@@ -407,10 +407,18 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
         return 1
 
     gres_s = str(req.get("gres", "")).strip()
-    if not re.fullmatch(r"(?:gpu:(?:[1-9]|1[0-6])|shard:[1-9][0-9]?)", gres_s):
+    if not re.fullmatch(r"(?:gpu:(?:[1-9]|1[0-6])|shard:[1-9][0-9]{0,2})", gres_s):
         sys.stderr.write(f"lab-submit-broker: invalid gres {gres_s!r}\n")
         return 1
     gpus_i = int(gres_s.split(":", 1)[1]) if gres_s.startswith("gpu:") else 1
+    declared = req.get("gpus", gpus_i)
+    if (type(declared) is not int or not 1 <= declared <= 16
+            or (gres_s.startswith("gpu:") and declared != gpus_i)
+            or (declared > 1 and (not isinstance(req.get("placement"),dict)
+                                  or req["placement"].get("gpus") != declared))):
+        sys.stderr.write("GPU count and placement disagree.\n")
+        return 1
+    gpus_i = declared
     if gpus_i > 1 and any(n in NODE_GPUS and NODE_GPUS[n] < gpus_i for n in req_nodes):
         sys.stderr.write("lab-submit-broker: target node lacks requested GPU count\n")
         return 1
@@ -476,6 +484,7 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
     payload = {
         "storage_hosts": storage,
         "gpu_count": gpus_i,
+        "multi_widths": (req["placement"]["widths"] if gpus_i > 1 and gres_s.startswith("shard:") else {}),
         "check_nccl": req.get('check_nccl') is True and gpus_i > 1,
         "cpu_auto": cpu_auto,
         "v": 2,

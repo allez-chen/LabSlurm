@@ -116,7 +116,7 @@ def compute_allocation_for_node(
     meta, vram_gb, exclusive_gpu, req_compute, compute_tier="normal", gpus=1
 ):
     per_shard_gb = meta["card_vram_gb"] / meta["shards_per_gpu"]
-    if exclusive_gpu or gpus > 1:
+    if exclusive_gpu:
         return (
             f"gpu:{gpus}",
             False,
@@ -139,8 +139,8 @@ def compute_allocation_for_node(
         dom = "vram"
     vram_locked_for_waste = vram_shards * per_shard_gb
     if shards >= meta["shards_per_gpu"]:
-        return "gpu:1", False, meta["gpu_bill"], vram_locked_for_waste, meta["shards_per_gpu"], dom
-    return f"shard:{shards}", True, shards * meta["shard_bill"], vram_locked_for_waste, shards, dom
+        return f"gpu:{gpus}", False, gpus * meta["gpu_bill"], vram_locked_for_waste, meta["shards_per_gpu"], dom
+    return f"shard:{shards*gpus}", True, shards * gpus * meta["shard_bill"], vram_locked_for_waste, shards, dom
 
 
 def access_environment(args):
@@ -214,13 +214,13 @@ def main():
         "--vram",
         type=int,
         default=12,
-        help="Per-GPU VRAM budget in GiB including user margin (default 12, max 192). 4 GiB slices on shared single-GPU runs.",
+        help="Per-GPU VRAM budget in GiB including user margin (default 12, max 192). 4 GiB slices per shared device, rounded up independently.",
     )
     p.add_argument(
         "--gpus",
         type=int,
         default=1,
-        help="Number of GPUs on one node (default 1; >=2 allocates whole GPUs with MPS off for DDP/FSDP).",
+        help="Distinct GPUs on one node. --vram is per GPU. Multi-GPU uses equal CUDA shares, MPS off. Use --exclusive-gpu for full devices.",
     )
     p.add_argument(
         "--compute",
@@ -324,9 +324,8 @@ def main():
     if args.check_nccl and args.gpus < 2:
         p.error("--check-nccl needs at least two GPUs")
     if args.gpus > 1 and not args.exclusive_gpu:
-        args.exclusive_gpu = True
         print(
-            f"[lab-submit] Multi-GPU ({args.gpus} GPUs): automatically enabling whole-card exclusive mode (MPS OFF).",
+            f"[lab-submit] Multi-GPU ({args.gpus} GPUs): equal shares per GPU, ordinary CUDA (MPS OFF). VRAM reservations are not hard caps. For isolation use --exclusive-gpu.",
             flush=True,
         )
     if args.vram > MAX_VRAM_GIB:
@@ -504,6 +503,9 @@ def main():
     key = lab_auto.fingerprint(
         primary_user, cmd, os.getcwd(), args.vram, args.cpus, args.type, args.no_mps or args.gpus > 1
     )
+    if args.gpus > 1 and not args.exclusive_gpu:
+        import hashlib
+        key = hashlib.sha256(f"multi-shard:{args.gpus}:{key}".encode()).hexdigest()[:32]
     # Reserve RAM against the union, including alternate GRES classes.
     target_nodes = eligible_nodes[:]
     _, ram, coverage = lab_auto.recommend(
@@ -531,7 +533,7 @@ def main():
         p.error("--forward-ml-auth requires a non-MPS job. Use --no-mps or stage inputs first.")
     lead = preferred or min(target_nodes, key=lambda n: (not allocations[n][1], widths[n]))
     count = widths[lead]
-    gres = f'gpu:{args.gpus}' if whole else f'shard:{count}'
+    gres = f'gpu:{args.gpus}' if whole else f'shard:{count * args.gpus}'
     plan = dict(
         unit=4,
         prefer=preferred,
@@ -550,7 +552,7 @@ def main():
             else f'Prefer {preferred} {plan["wait"]}s' if preferred else 'Auto'
         ),
         '| candidates:',
-        ', '.join(n + '=' + (whole_label if n in full_nodes else f'{w} shards') for n, w in widths.items()),
+        ', '.join(n + '=' + (whole_label if n in full_nodes else f'{args.gpus} x {w} shards' if args.gpus > 1 else f'{w} shards') for n, w in widths.items()),
     )
     mps_label = ("ON (shared only)" if full_nodes else "ON") if use_mps else "OFF"
     if full_nodes:
@@ -607,7 +609,7 @@ def main():
         max(
             args.gpus * NODE_META[n]["gpu_bill"]
             if n in full_nodes
-            else widths[n] * NODE_META[n]["shard_bill"],
+            else args.gpus * widths[n] * NODE_META[n]["shard_bill"],
             args.cpus * NODE_META[n]["cpu_bill"],
             req_mem_gb * NODE_META[n]["mem_bill"],
         )
@@ -674,7 +676,7 @@ def main():
             gpu = (
                 args.gpus * x["gpu_bill"]
                 if node in full_nodes
-                else x["shard_bill"] * widths[node]
+                else args.gpus * x["shard_bill"] * widths[node]
             )
             cpu = args.cpus * x["cpu_bill"]
             ram = req_mem_gb * x["mem_bill"]

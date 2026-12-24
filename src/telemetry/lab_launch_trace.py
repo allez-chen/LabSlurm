@@ -111,6 +111,41 @@ def device_check(count, env, driver, mapping=None):
     return None
 
 
+def shard_slots(detail, node, count, width):
+    """Check physical placement before CUDA init. Never infer devices from a total."""
+    matches = re.findall(r'^\s+Nodes=(\S+)\s+.*?GRES=shard(?::[^:(, ]+)?:(\d+)\(([^)]+)\)', detail, re.M)
+    if len(matches) != 1 or matches[0][0] != node or int(matches[0][1]) != count * width:
+        return None
+    indices = []
+    for i,item in enumerate(matches[0][2].split(',')):
+        m = re.fullmatch(r'(\d+)/(\d+)', item)
+        if not m or int(m[1]) > int(m[2]) or int(m[1]) not in (0,width):
+            return None
+        if int(m[1]):
+            indices.append(str(i))
+    return indices if len(indices)==count else None
+
+
+def check_shares(job,node,count,width):
+    import subprocess
+    try:
+        if not re.fullmatch(r'[1-9][0-9]*',job):
+            return False
+        raw = subprocess.check_output(
+            ['/opt/lab-slurm/25.11.9/bin/scontrol','show','job','-dd',job],
+            text=True, timeout=5,stderr=subprocess.DEVNULL)
+        indices = shard_slots(raw,node,count,width)
+        if indices is None:
+            return False
+        current = os.getenv('SLURM_JOB_GPUS')
+        if current and set(current.split(',')) != set(indices):
+            return False
+        os.environ['SLURM_JOB_GPUS'] = ','.join(indices)
+        return True
+    except (ValueError, OSError, subprocess.SubprocessError):
+        return False
+
+
 def preflight(count, nccl=False):
     """Run in a bounded child after switching to the target job identity."""
     import subprocess

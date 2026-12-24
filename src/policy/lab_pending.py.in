@@ -34,7 +34,7 @@ MAX_EDITS = 6
 SHARD_WAIT = 2 * 3600
 
 _RE_JOB_ID = re.compile(r'[1-9][0-9]{0,8}')
-_RE_GRES = re.compile(r'(?:gres/)?(gpu|shard):([1-9][0-9]?)')
+_RE_GRES = re.compile(r'(?:gres/)?(gpu|shard):([1-9][0-9]{0,2})')
 _RE_VRAM_TAG = re.compile(r';LAB_VRAM=([1-9][0-9]{0,2});')
 _RE_STATIC_EXEC = re.compile(rb'exec /usr/libexec/lab-dispatch-suid (gAAAA[A-Za-z0-9_=-]+) ([a-f0-9]{64})')
 _WHOLE_REASONS = frozenset(RESOURCE_REASONS | {'BeginTime'})
@@ -94,7 +94,10 @@ def pending(text):
         match = _RE_GRES.fullmatch(gres)
         if not match or (match[1] == 'gpu' and not 1 <= int(match[2]) <= plan.MAX_GPUS):
             continue
-        gpus = int(match[2]) if match[1] == 'gpu' else 1
+        count_tag = re.search(r';LAB_GPUS=([1-9][0-9]?);',tag)
+        gpus = int(match[2]) if match[1] == 'gpu' else int(count_tag[1]) if count_tag else 1
+        if not 1 <= gpus <= plan.MAX_GPUS or (match[1]=='shard' and int(match[2]) % gpus):
+            continue
         yield dict(
             id=j,
             owner=owner,
@@ -104,7 +107,7 @@ def pending(text):
             tag=tag,
             start=sub_ts,
             nodes=[plan.NODE[p] for p in part_list],
-            width=int(match[2]) if match[1] == 'shard' else 0,
+            width=int(match[2]) // gpus if match[1] == 'shard' else 0,
             gpus=gpus,
             priority=int(priority),
             limit=seconds(limit),
@@ -652,7 +655,7 @@ def next_spec(job, item, now, press, disabled, estimates, fit=plan.read_fit):
     # same RPC only if the target really needs a different allocation.
     spec = ['Partition=' + ','.join(plan.PART[n] for n in nodes)]
     if not item['whole'] and width != job['width']:
-        spec.append(f'Gres=shard:{width}')
+        spec.append(f"Gres=shard:{width * job.get('gpus', 1)}")
     return spec
 
 
@@ -862,14 +865,19 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
     publish_shards(aged, now)
     if cards:
         try:
-            replay=eff.shadow(now,allowed,cards,targets,aged,resources[0],
+            replay=eff.placement(now,allowed,cards,targets,aged,resources[0],
                               resources[2],forecasts or {},plan.read_fit)
-            obs.write(plan.HOME / 'sharing-shadow.json',replay)
+            for n in plan.PART:
+                with tempfile.NamedTemporaryFile(dir=ROOT,mode='w',delete=False) as out:
+                    out.write(eff.directives(replay,n))
+                    os.fchmod(out.fileno(),0o644)
+                os.replace(out.name,ROOT / ('fill.'+n))
+            obs.write(plan.HOME / 'sharing-decisions.json',replay)
             stats = plan.HOME / 'sharing-minutes.json'
             obs.write(stats,eff.replay_history(obs.read(stats),replay))
         except Exception:
             import logging
-            logging.exception('Sharing replay skipped')
+            logging.exception('Predictive placement unavailable, expiring old directives')
     audit_safe(now, jobs, targets, aged, disabled | excluded, cards)
     markers = lab_edit.pending_markers()
     lab_edit.reconcile_age(markers, jobs, secret, now, epoch)

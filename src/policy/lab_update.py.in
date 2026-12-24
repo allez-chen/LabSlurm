@@ -195,7 +195,7 @@ def resource_plan(row, opts, body, signature, old, allowed, secret):
     if not 1 <= gpus <= plan.MAX_GPUS:
         raise Refused(f'GPU count must be in 1..{plan.MAX_GPUS}')
     exclusive = bool(gpu_match) and not has_mps
-    if gpus > 1 and not exclusive:
+    if gpus > 1 and not exclusive and (has_mps or cur_gpus==1):
         raise Refused('A shared MPS job cannot be converted to multi-GPU in place')
     if exclusive and opts.vram is not None and vram != int(tag['LAB_VRAM']):
         raise Refused('A full GPU cannot be converted to a shared client in place')
@@ -308,7 +308,7 @@ def resource_plan(row, opts, body, signature, old, allowed, secret):
         parts=','.join(plan.PART[n] for n in parts),
         reqnodes=passed[0] if pinned else '',
         tag=comment,
-        gres=f'gres/gpu:{gpus}' if whole else 'gres/shard:' + str(width),
+        gres=f'gres/gpu:{gpus}' if whole else 'gres/shard:' + str(width * gpus),
         extra=lab_cpu.tag(secret, row['account'], profile, cpu_key, cpus, auto_cpu),
         admin=edit.encode(secret, record),
     )
@@ -317,7 +317,7 @@ def resource_plan(row, opts, body, signature, old, allowed, secret):
     costs = {}
     for n, w in widths.items():
         weight = WEIGHTS[plan.PART[n]]
-        gpu = gpus * weight['gpu'] if w * 4 == plan.HARDWARE[n][0] else w * weight['shard']
+        gpu = gpus * weight['gpu'] if w * 4 == plan.HARDWARE[n][0] else gpus * w * weight['shard']
         costs[n] = round(max(gpu, cpus * weight['cpu'], mem / 1024 * weight['mem']) / 100, 5)
     return result, costs
 

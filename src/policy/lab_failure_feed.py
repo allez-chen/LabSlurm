@@ -3,6 +3,7 @@
 import os, time, stat, json, re, subprocess
 from pathlib import Path
 from lab_failure import NODE, DATA, LABELS, store
+from lab_xid import tag
 
 CACHE = Path('/var/lib/lab-xid-events')
 
@@ -176,6 +177,7 @@ def update(snap, data, events, pcis, now):
         if not hist or hist[-1][0] < stamp:
             hist.append([stamp, jobs])
     saved = {tuple(row) for row in snap.get('events', []) if now - row[1] < 8 * 86400}
+    links = {tuple(row) for row in snap.get('links', []) if now - row[1] < 8 * 86400}
     for row in events:
         m = FAULT.search(row.get('MESSAGE', ''))
         if not m:
@@ -202,6 +204,12 @@ def update(snap, data, events, pcis, now):
             if roles and m[2] == '31':
                 affected = exit_peers(uuid, int(row['__REALTIME_TIMESTAMP']), int(pid[1]), lines)
         for p, j, mps in clients:
+            if m[2] == '31' and pid:
+                role = roles.get(p) if mps else None
+                if not role:
+                    role = 'pid' if p == int(pid[1]) else ('peer' if mps else None)
+                if role:
+                    links.add((j, t, tag(uuid, row['__REALTIME_TIMESTAMP'], role)))
             if mps and p in roles:
                 if (p,j) in affected:
                     saved.add((j, t, 'mps_exit:31'))
@@ -211,7 +219,8 @@ def update(snap, data, events, pcis, now):
             if not match and not mps:
                 continue
             saved.add((j, t, ('xid_pid:' if match else 'xid_peer:') + m[2]))
-    return dict(hist=hist[-6:], events=sorted(saved, key=lambda r: r[1])[-256:])
+    return dict(hist=hist[-6:], events=sorted(saved, key=lambda r: r[1])[-256:],
+                links=sorted(links, key=lambda r: r[1])[-256:])
 
 
 def acl_proofs():
@@ -334,6 +343,7 @@ def sample(node, report=None):
             report['_gpu_holds'] = sorted(u for u, v in state['health'].items() if v['count'] < 3)
         store(f, state)
         out.extend(state['events'])
+        out.extend(state['links'])
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
         print('Xid collection unavailable', type(exc).__name__, flush=True)
     try:

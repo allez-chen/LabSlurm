@@ -104,19 +104,22 @@ class Efficiency(unittest.TestCase):
         self.assertEqual(jobs[0]['nodes'], ['a', 'b'])
 
     def test_replay(self):
-        cards = {('a', i): dict(slot(2), physical=i) for i in range(2)}
-        j = dict(id='2', nodes=['a'], gpus=2, limit=90, width=0, tag='')
-        jobs = [j, dict(id='3', nodes=['a'], limit=120, width=2, tag='LAB_MPS=1;')]
-        group = {'a': dict(id='2', indices=[0, 1], phase=2)}
-        live = {'2': dict(vram=7), '1': dict(start=1)}
+        cards = {('a', i): dict(slot(2,1) if i==0 else slot(0,0), physical=i,modes={2} if i==0 else set()) for i in range(2)}
+        j = dict(id='4', nodes=['a'], gpus=2, limit=90, width=2, tag='', priority=1, start=5)
+        jobs = [j, dict(id='3', nodes=['a'], limit=120, width=2, tag='LAB_MPS=1;', priority=2,start=16,reason='Resources')]
+        group = {'a': dict(id='2', submitted=3, indices=[0, 1], phase=2)}
+        live = {'4':dict(vram=7),'3':dict(auto=True), '1': dict(start=1,node='a',st='R')}
         alloc = {('a', 0): dict(user_jobs=[dict(id='1')])}
         forecast = {'1': dict(start=1, eta=6000, node='a', low_confidence=False)}
         original = copy.deepcopy((cards, jobs, group))
 
         def replay():
-            return e.shadow(200, jobs, cards, group, {}, live, alloc, forecast, lambda *a, **kw: 1)
+            return e.placement(200, jobs, cards, group, {}, live, alloc, forecast, lambda *a, **kw: 1)
 
-        self.assertEqual(replay()['multi'][0]['physical'], [0, 1])
+        self.assertEqual(replay()['multi'][0]['physical'], [])
+        free=e.placement(200,jobs,cards,{},{},live,alloc,forecast,lambda *a,**kw:1)
+        self.assertEqual(sorted(free['multi'][0]['physical']),[0,1])
+        self.assertIn('2 3 3 1 3 16 2 1 1 0',e.directives(replay(),'a'))
         self.assertEqual(replay()['backfill'][0]['card'], 1)
         self.assertEqual(original, (cards, jobs, group))
         forecast['1']['low_confidence'] = True

@@ -1,6 +1,7 @@
 """Minimal job status evidence. Never read a user's stdout, files or command line."""
 
 from lab_failure import LABELS
+import lab_xid
 from lab_failure_history import HISTORY
 import datetime as dt
 import html
@@ -108,12 +109,14 @@ def duration(sec):
     return f'{h:02d}:{rest//60:02d}:{rest%60:02d}'
 
 
-def confirmed():
+def confirmed(signals=None):
     try:
         proof = set(CONFIRMED.read_text().splitlines())
     except OSError:
         proof = set()
-    for j, events in read_events().items():
+    signals = read_events() if signals is None else signals
+    proof.update(lab_xid.impact_proofs(signals, NODES))
+    for j, events in signals.items():
         jid = str(j)
         for source, at, kind in events:
             if kind == 'mps_exit:31' and source in NODES:
@@ -154,6 +157,16 @@ def mps_fault(x, attested):
     )
 
 
+def impact_fault(x, attested):
+    if (x.get('st') != 'FAILED' or not x.get('start') or not x.get('end')
+            or x.get('node') not in NODES or x.get('reason') in ('OutOfMemory', 'OOM')):
+        return False
+    return any(
+        ('impact31', str(x['j']), x['node'], at) in attested
+        for at in range(max(x['start'], x['end'] - lab_xid.WINDOW), x['end'] + 1)
+    )
+
+
 def machine(x, attested):
     if not x['end']:
         return False
@@ -165,6 +178,7 @@ def machine(x, attested):
     has_acl = bool(x['acl_fault']) if 'acl_fault' in x else bool(acl_fault(x, attested))
     return (
         has_mps
+        or impact_fault(x, attested)
         or has_acl
         or x['failed'] == x['node']
         or x['reason'] in ('NodeDown', 'NodeFailure', 'NodeFail', 'BootFail')
@@ -239,6 +253,7 @@ _EVENT_PREFIXES = (
     'launch:',
     'aclproof:',
     'diag:',
+    'x31:',
     'xid_pid:',
     'xid_peer:',
     'xid_impact:',
@@ -355,6 +370,8 @@ def classification(x, events):
     if x.get('acl_fault'):
         label, detail = LABELS[x['acl_fault']]
         return label, 'err', detail + '（存储服务已确认）'
+    if x.get('impact_fault'):
+        return 'MPS 同卡连带退出', 'err', 'Xid 31 · 已确认同卡故障清理，符合一次机器故障补偿条件'
     if x.get('mps_fault'):
         return 'MPS 同卡关联故障', 'err', '同卡作业清理期间发生 Xid 31，已纳入机器故障补偿'
     if x['machine']:
@@ -500,6 +517,7 @@ def parse(raw, now, attested, history=None):
             restart=int(restarts),
         )
         x['mps_fault'] = mps_fault(x, attested)
+        x['impact_fault'] = impact_fault(x, attested)
         x['acl_fault'] = acl_fault(x, attested)
         x['machine'] = machine(x, attested)
         groups.setdefault(j, {})[(sub_ts, x['restart'])] = x
@@ -606,7 +624,7 @@ def gpu_retries(now, private=False):
         )
         if group:
             indices = [i for i in range(32) if mask & (1 << i)]
-            if units or not 1 < len(indices) <= 16 or idx not in indices or mask >= 1 << 32:
+            if (units and f[5] != "0") or not 1 < len(indices) <= 16 or idx not in indices or mask >= 1 << 32:
                 del result[f[0]]
                 continue
             result[f[0]]['indices'] = indices
@@ -618,7 +636,8 @@ def gpu_retries(now, private=False):
 def gpu_note(r, events=None):
     amount = f"{r['shards']} 片" if r['shards'] else '整卡'
     if r.get('indices'):
-        amount = f"{len(r['indices'])} 张整卡联合"
+        amount = (f"{len(r['indices'])} 张卡各 {r['shards']} 片" if r['shards']
+                  else f"{len(r['indices'])} 张整卡联合")
     note = f"#{r['job']} · {amount}保留至 {stamp(r['until'])}"
     if r.get("deadline"):
         if lab_retry_view is not None:

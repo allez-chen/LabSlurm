@@ -98,7 +98,7 @@ LabSlurm 面向多机型、无统一 NIS/LDAP、由多台物理服务器通过�
 ## 核心特性
 
 - **逐卡智能选卡、跨用户 MPS 共享与单机多卡并行**
-  - 支持单卡 `4 GiB` 分片共享与 `--gpus 1..16` 单机多卡整卡并行（DDP / FSDP），兼容单节点 `1..16` 卡、单卡 `8..192 GiB`（最高 `48` 分片）及最高 `256` 核异构服务器拓扑。
+  - 支持单卡 `4 GiB` 分片共享与 `--gpus 1..16` 单机多卡等宽共享或整卡并行（DDP / FSDP），兼容单节点 `1..16` 卡、单卡 `8..192 GiB`（最高 `48` 分片）及最高 `256` 核异构服务器拓扑。
   - 队列中一旦出现整卡申请，优先让兼容作业同卡共享；整卡作业满 30 分钟后优先留出一张卡，分片作业满 2 小时后按申请片数在同一卡上预留。通过 Slurm `select/cons_tres` 扩展插件（[`slurm/cons-tres.patch`](slurm/cons-tres.patch)）实时评估 4 GiB 显存分片、CPU/GPU 5 分钟平均利用率、主机内存余量与同卡并跑预测。
   - 共享 MPS 不复制个人凭据或转发平台令牌。非 MPS 作业可显式使用 `--forward-ml-auth`。非 Slurm 任务使用整卡保护占位。
   - 按调度账号去重统计已分配的物理卡，同卡分片只计一张。启动前单机已占 3 张时，该机暂停新增作业。全集群已占 4 张时，所有节点暂停新增作业，至少有 2 张可用空卡时只放宽全集群限制。未达到门槛时，一项多卡作业可以一次跨过门槛。按实际分配卡数计费，不中断在跑任务。
@@ -109,7 +109,7 @@ LabSlurm 面向多机型、无统一 NIS/LDAP、由多台物理服务器通过�
   - 主备控制器统一运行 HA 感知的 v2 存储池均衡器（[`lab-pool-balancer.py.in`](src/commands/lab-pool-balancer.py.in)）；计算节点守护进程（`lab-storage-guard`）支持磁盘告警自动停派，并在降权至属主 UID 后自动恢复/清理超 2 小时已结束作业的孤儿日志暂存与临时编译缓存。
 - **弹性 CPU / 内存、冷启动保护与 Fair-Share 多维计费**
   - `--cpus auto`（兼容 `srun` 多步及多任务 cgroup 层级）与 `--mem auto` 基于历史指纹自动学习，运行中动态借核/归还及 1 GiB 阶梯扩容；紧急内存回收为冷启动自动内存任务提供 `16 GiB` 保护基线与 `SIGTERM` 优雅刷盘宽限窗口。
-  - 计费引擎采用 **MAX_TRES 主导资源计费**（`max(GPU, CPU, RAM)`，多卡按实际卡数折算），24 小时半衰期滚动衰减，并按时段叠加**同卡共享折扣**与**机型池闲时折扣**。
+  - 计费引擎采用 **MAX_TRES 主导资源计费**（`max(GPU, CPU, RAM)`，多卡共享按总分片、独占按卡数折算），24 小时半衰期滚动衰减，并按时段叠加**同卡共享折扣**与**机型池闲时折扣**。
 - **全栈 Web 集群面板与主备高可用**
   - 内置无外部前端框架依赖的集群面板（[`src/dashboard`](src/dashboard)），支持集群总览、逐卡排队原因诊断、个人账单、磁盘扫描、邮件提醒及 `/llms.txt` AI 代理提示词下发。
   - 主备控制器每 15 秒双向同步状态快照（[`src/ha`](src/ha)）；在主控 `slurmdbd` 离线切换期间，支持自动优雅降级至共享账户 `lab` 并保留 `LAB_OWNER` 严格鉴权，排队令牌支持 30 天长周期与 `lab-update` 自动续期。
@@ -176,7 +176,7 @@ lab-submit --preflight-only --vram 16 --type C -- /shared/users/<user>/envs/<env
 # 3. 正式提交单卡共享训练：去掉 --dry-run / --preflight-only
 lab-submit --vram 16 --type C -J my-train -- /shared/users/<user>/envs/<env>/bin/python train.py
 
-# 4. 单机多卡 DDP / FSDP 整卡并行训练（--vram 为每张 GPU 的预算，自动独占 N 张整卡并关闭 MPS）
+# 4. 单机多卡 DDP / FSDP 训练（--vram 为每卡预算，默认等宽共享，MPS 关闭。需独占时加 --exclusive-gpu）
 lab-submit --vram 48 --gpus 4 --type C -J ddp-train -- /shared/users/<user>/envs/<env>/bin/python -m torch.distributed.run --nproc_per_node=4 train.py
 
 # 5. 短时交互式 GPU 调试会话（硬顶 2 小时，断连 / Ctrl-C / 键盘空闲 30 分钟自动释放 GPU）
@@ -198,7 +198,7 @@ lab-shell --vram 8 --time 01:00:00
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--vram GiB` | `12`（`lab-shell` 为 `8`） | 每张 GPU 的申请显存预算（含余量整数，按 4 GiB 分片向上取整，上限 `192` GiB） |
-| `--gpus N` | `1` | 单节点申请物理 GPU 张数（`1..16`；`N >= 2` 时自动启用整卡独占并关闭 MPS） |
+| `--gpus N` | `1` | 单节点申请物理 GPU 张数（`1..16`；`N >= 2` 时默认等宽共享，按每卡向上取整，关闭 MPS，显存预算不设进程硬上限） |
 | `--compute` | `auto` | 算力档位：`auto` / `light` / `normal` / `heavy`；`heavy` 按显存与算力需求取大值 |
 | `--cpus` | `auto`（`lab-shell` 为 `4`） | 逻辑 CPU 数：`auto`（冷启动 2 核，运行时动态借核/归还）或固定整数（最高 `256`） |
 | `--mem` | `auto` | 主机内存预留：`auto`（冷启动 `4G`，`--strict-mem` 下为 `12G`）或显式值（支持最多 +20% 弹性扩容） |

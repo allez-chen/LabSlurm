@@ -82,8 +82,8 @@ def validate(req, nodes, unit, shared, tier):
     if req['sched_mode'] == 'pin' and len(nodes) != 1:
         raise ValueError('strict placement is single-node')
     exclusive = cfg.get('exclusive') is True
-    if gpus > 1 and (not exclusive or shared):
-        raise ValueError('multi-GPU jobs require exclusive whole-card mode')
+    if gpus > 1 and shared:
+        raise ValueError('multi-GPU requires ordinary CUDA or exclusive whole-card mode')
     vram = req['vram_gib']
     widths = {}
     for n in nodes:
@@ -94,6 +94,8 @@ def validate(req, nodes, unit, shared, tier):
             raise ValueError('insufficient GPUs on target node')
         width = expected(n, unit, vram, tier == 2)
         widths[n] = size // unit if exclusive else width
+    if req.get('gpus', 1 if not req['gres'].startswith('gpu:') else gpus) != gpus:
+        raise ValueError('GPU count mismatch')
     if widths != cfg.get('widths') or len(nodes) != len(widths):
         raise ValueError('node widths disagree')
     whole = all(widths[n] * unit == HARDWARE[n][0] for n in nodes)
@@ -101,7 +103,7 @@ def validate(req, nodes, unit, shared, tier):
         if shared or req['gres'] != f'gpu:{gpus}':
             raise ValueError('whole card mismatch')
     else:
-        if gpus != 1 or req['gres'] not in ['shard:' + str(w) for w in widths.values()]:
+        if req['gres'] not in ['shard:' + str(w*gpus) for w in widths.values()]:
             raise ValueError('unexpected GRES')
     if (
         shared
@@ -394,7 +396,7 @@ def initial(req, sb, script, secret, plan, now):
     sb[sb.index('-p') + 1] = ','.join(PART[n] for n in nodes)
     old = '--gres=' + req['gres']
     sb[sb.index(old)] = '--gres=' + (
-        f"gpu:{plan.get('gpus', 1)}" if plan['whole'] else 'shard:' + str(width)
+        f"gpu:{plan.get('gpus', 1)}" if plan['whole'] else 'shard:' + str(width * plan.get('gpus', 1))
     )
     first, rest = script.split('\n', 1)
     print(

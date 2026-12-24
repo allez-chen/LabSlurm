@@ -25,6 +25,10 @@ _RE_TRAILING_EXTRA = re.compile(
     r'(?:^| )--extra=(cpu1-[am]-[0-9a-f]{32}-[0-9a-f]{32}) '
     r'--qos=[a-z0-9_.-]+ --comment=LAB_OWNER=[a-zA-Z0-9_.-]+;LAB_TARGET=[a-zA-Z0-9_.-]+;[^\s]*$'
 )
+_RECOVERY_EXTRA = re.compile(r'lab-recovery-[0-9]+-[0-9]+:(cpu1-[am]-[0-9a-f]{32}-[0-9a-f]{32})')
+_RECOVERY_SUBMIT = re.compile(
+    r'^\S*/sbatch --nice=-20000 --extra=lab-recovery-[0-9]+-[0-9]+:(cpu1-[am]-[0-9a-f]{32}-[0-9a-f]{32}) '
+)
 _RE_JOB_CGROUP = re.compile(r'job_([0-9]+)')
 _RE_STEP_DIR = re.compile(r'step_(?:batch|extern|interactive|[0-9]+)')
 _RE_TASK_DIR = re.compile(r'task_(?:special|[0-9]+)')
@@ -103,7 +107,7 @@ def queue():
 
 
 def trailing_marker(line):
-    m = _RE_TRAILING_EXTRA.search(line)
+    m = _RECOVERY_SUBMIT.match(line) or _RE_TRAILING_EXTRA.search(line)
     return m[1] if m else ''
 
 
@@ -128,7 +132,10 @@ def markers(q, wanted, secret):
             continue
         # Some slurmdbd versions omit Extra. Accept only the final broker
         # argument next to QoS and the ownership comment, with the same HMAC.
-        if not extra:
+        ticket = _RECOVERY_EXTRA.fullmatch(extra)
+        if ticket:
+            extra = ticket[1]
+        elif not extra:
             extra = trailing_marker(submit_line)
         result[j] = cpu.verify(extra, secret, acct, r['profile'], r['request'])
     return result

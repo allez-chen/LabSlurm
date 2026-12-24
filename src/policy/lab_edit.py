@@ -29,7 +29,7 @@ def parse(args):
     )
     parser.add_argument('job')
     parser.add_argument('--vram', type=int, help='GPU budget in GiB')
-    parser.add_argument('--gpus', type=int, help='Whole GPU count (1..16) for exclusive/multi-GPU jobs')
+    parser.add_argument('--gpus', type=int, help='Physical GPU count for whole or multi-GPU jobs (1..16)')
     parser.add_argument('--cpus', help='CPU count or auto')
     parser.add_argument('--mem', help='RAM, e.g. 12G, 4096M or auto')
     parser.add_argument('--time', help='Time limit, minutes or [days-]hh:mm:ss')
@@ -120,6 +120,8 @@ def apply_edit(payload, token, j, node, secret, signature):
     payload['targets'] = record['targets']
     payload['cpu_auto'] = record['cpu_auto']
     payload['gpu_count'] = record['plan'].get('gpus', 1)
+    payload['multi_widths'] = (record['plan']['widths'] if payload['gpu_count'] > 1
+                               and not record['plan']['whole'] else {})
     prefix, env, command = unwrap(payload['cmd'])
     if env:
         width = record['plan']['widths'][node]
@@ -229,7 +231,7 @@ def reconcile_age(markers, jobs, secret, now, epoch):
                 if admin(j) != markers[j]:
                     continue
                 gres = (
-                    'shard:' + str(job['width'])
+                    'shard:' + str(job['width'] * job.get('gpus',1))
                     if job['width']
                     else 'gpu:' + str(job.get('gpus', 1))
                 )

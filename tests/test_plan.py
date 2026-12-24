@@ -201,6 +201,33 @@ class Submission(unittest.TestCase):
                             if unit == 2:
                                 self.assertNotEqual(unit * w, size - 2)
 
+    def test_multi_default_and_opt_out(self):
+        req = dry('source', '--vram', '7', '--gpus', '2')
+        self.assertEqual(req['gres'], 'shard:4')
+        self.assertFalse(req['use_mps'])
+        self.assertFalse(req['placement']['exclusive'])
+        self.assertEqual(set(req['placement']['widths'].values()), {2})
+        rc, call = broker('source', req)
+        self.assertEqual(rc,0)
+        args=call.call_args.args[0]
+        self.assertIn('--gres=shard:4',args)
+        self.assertIn('LAB_MPS=0;LAB_VRAM=7;LAB_GPUS=2;',args[-1])
+        for bad in [dict(req,gres='shard:3'), dict(req,gpus=3)]:
+            rc,call=broker('source',bad)
+            self.assertNotEqual(rc,0)
+            call.assert_not_called()
+        full=dry('source','--vram','7','--gpus','2','--exclusive-gpu')
+        self.assertEqual(full['gres'],'gpu:2')
+        self.assertEqual(broker('source',full)[0],0)
+
+    def test_validate_share_shape_before_execution(self):
+        import lab_launch_trace as trace
+        def slots(row):
+            return trace.shard_slots('   Nodes=test CPU_IDs=1 Mem=12 GRES=shard:4('+row+')','test',2,2)
+        self.assertEqual(slots('2/8,0/8,2/8,0/8'),['0','2'])
+        for wrong in ['3/8,1/8','4/8,0/8','2/8','2/8,2/1','2/8,x/8']:
+            self.assertIsNone(slots(wrong))
+
     def test_exclusive_budget_is_not_card_size(self):
         req = dry('source', '--vram', '12', '--exclusive-gpu')
         self.assertEqual(req['vram_gib'], 12)

@@ -1363,6 +1363,17 @@
       "worker",
       "edge"
     ],
+    "path": "/opt/lab-slurm/bin/lab_xid.py",
+    "source": "src/policy/lab_xid.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
     "path": "/opt/lab-slurm/bin/lab_launch_trace.py",
     "source": "src/telemetry/lab_launch_trace.py",
     "mode": "0o644"

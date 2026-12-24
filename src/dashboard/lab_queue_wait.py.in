@@ -208,6 +208,13 @@ def capacity(job, node, status, telemetry, now):
                 detail = "暂无空闲整卡" if need == 1 else f"需要同机 {need} 张整卡，当前空闲 {empty} 张"
                 return "whole_busy", f"{node} · {detail}"
         count = req.get("req_shards", 0)
+        cards = job.get('share_count',1)
+        if cards > 1:
+            width = (count + cards - 1) // cards
+            fit = sum(v >= width for v in free)
+            if fit < cards:
+                return 'short', f"{node} · 需要同机 {cards} 张卡各 {width} 片，目前 {fit} 张满足分片要求"
+            return None
         if count > max(free):
             return "short", f"{node} · 需要同卡 {count} 片，当前单卡最多余 {max(free)} 片"
     except (KeyError, TypeError, IndexError, ValueError):
@@ -331,7 +338,7 @@ def whole_note(job, targets_by_node, now=None):
                     return f"{n} · 优先合并可共享作业，等待 {need} 张整卡"
                 if row["phase"] == 2:
                     ids = "、".join(map(str, sorted(devices)))
-                    note = f"{n} · 正在为此作业留出 GPU {ids}，不抢占运行中的任务"
+                    note = f"{n} · 正在为此作业留出 GPU {ids}，不抢占在跑任务，短作业可按预测回填"
                     until = row.get("retry_until", 0)
                     if type(until) is int and until > now:
                         note += "。同卡失败重试预留至 " + time.strftime("%H:%M:%S", time.localtime(until))

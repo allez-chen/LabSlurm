@@ -171,6 +171,7 @@
 !/src/policy/lab_vram.py
 !/src/policy/lab_vram_loan.py
 !/src/policy/lab_wait_reason.py
+!/src/policy/lab_xid.py
 !/src/telemetry/lab-gpu-probe.py.in
 !/src/telemetry/lab_cpu_agent.py.in
 !/src/telemetry/lab_disk_scans.py.in
@@ -293,6 +294,7 @@
 !/tests/test_web_policy.py
 !/tests/test_web_session.cjs
 !/tests/test_whole_gpu.py
+!/tests/test_xid.py
 !/tools/accounting_standby.py
 !/tools/dependencies.py
 !/tools/galera_bundle.py

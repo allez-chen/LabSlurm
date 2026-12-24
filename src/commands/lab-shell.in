@@ -253,7 +253,7 @@ def build_parser():
         description="Managed short-lived interactive GPU debugging shell (max 2h, auto-cancels on disconnect/idle)",
     )
     p.add_argument("--vram", type=int, default=8, help="Per-GPU VRAM budget in GiB (default: 8)")
-    p.add_argument("--gpus", type=int, default=1, help="Number of whole GPUs on one node (default: 1)")
+    p.add_argument("--gpus", type=int, default=1, help="Number of GPUs on one node, shared by default. Use --exclusive-gpu to reserve whole cards.")
     p.add_argument("--cpus", default="4", help="Logical CPUs or auto (default: 4)")
     p.add_argument("--mem", default="auto", help="Host RAM reservation (default: auto)")
     p.add_argument("--compute", choices=["auto", "light", "normal", "heavy"], default="auto")

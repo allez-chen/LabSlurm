@@ -57,13 +57,28 @@ static bool lab_machine_ticket(const retry_grant *r,job_record_t *j)
 {
     char expected[96];
     snprintf(expected,sizeof(expected),"lab-recovery-%u-%ld",r->job,r->end);
-    if(!j->extra || strcmp(j->extra,expected))return false;
+    if(!j->extra)return false;
+    size_t n=strlen(expected);
+    if(strncmp(j->extra,expected,n))return false;
+    const char *suffix=j->extra+n;
+    if(*suffix){
+        /* The signed CPU tag is verified by the node agent, not an
+         * authorization source for a recovery. Do not allow partial IDs. */
+        if(j->user_id!=@@DISPATCH_UID@@ || strlen(suffix)!=73 ||
+           (strncmp(suffix,":cpu1-a-",8) && strncmp(suffix,":cpu1-m-",8)) ||
+           strspn(suffix+8,"0123456789abcdef")!=32 || suffix[40]!='-' ||
+           strspn(suffix+41,"0123456789abcdef")!=32)return false;
+    }
     if(r->machine)return true;
-    char proof[65536],needle[160],*save=NULL;
-    if(!lab_read("/etc/slurm/lab-failure-credit.confirmed",proof,sizeof(proof)))return false;
+    char proof[65536],needle[160];
     snprintf(needle,sizeof(needle),"%u|%s|%ld",r->job,r->node,r->end);
-    for(char *line=strtok_r(proof,"\n",&save);line;line=strtok_r(NULL,"\n",&save))
-        if(!strcmp(line,needle))return true;
+    const char *paths[]={"/etc/slurm/lab-failure-credit.confirmed","/run/lab-mps-credit/confirmed"};
+    for(int i=0;i<(j->user_id==@@DISPATCH_UID@@?2:1);i++){
+        if(!lab_read(paths[i],proof,sizeof(proof)))continue;
+        char *save=NULL;
+        for(char *line=strtok_r(proof,"\n",&save);line;line=strtok_r(NULL,"\n",&save))
+            if(!strcmp(line,needle))return true;
+    }
     return false;
 }
 static bool lab_matches(const retry_grant *r,const retry_grant *who,job_record_t *j)
@@ -128,7 +143,7 @@ static int lab_load_state(retry_grant *out,retry_runs *runs)
         if(row[0]=='G'){
             unsigned mask=0;
             if(sscanf(row,"G %*u %*d %*s %*d %*d %*d %*s %*s %*s %*s %*s %*d %u",&mask)!=1 ||
-               r.units || __builtin_popcount(mask)<2 || __builtin_popcount(mask)>16 ||
+               (r.units && r.mps!=0) || __builtin_popcount(mask)<2 || __builtin_popcount(mask)>16 ||
                !(mask & (1U<<r.index)))continue;
             r.mask=mask;
         }
@@ -178,7 +193,7 @@ static bool lab_actual_gpu(job_record_t *j,retry_grant *r)
         if(!g || !g->node_cnt || !g->gres_bit_alloc || !g->gres_bit_alloc[0])continue;
         bitstr_t *bits=g->gres_bit_alloc[0];
         int size=bit_set_count(bits);
-        if(size<1 || size>16 || (size>1 && strcmp(gs->gres_name,"gpu")))continue;
+        if(size<1 || size>16)continue;
         if(size>1){
             unsigned mask=0;
             for(int t=0;t<32 && t<bit_size(bits);t++)
@@ -189,8 +204,10 @@ static bool lab_actual_gpu(job_record_t *j,retry_grant *r)
         r->index=bit_ffs(bits);
         if(r->index<0 || r->index>=32)continue;
         bool whole=!strcmp(gs->gres_name,"gpu");
-        if(!whole && (!g->gres_cnt_node_alloc || !g->gres_cnt_node_alloc[0] || g->gres_cnt_node_alloc[0]>96))continue;
-        r->units=whole?0:(int)g->gres_cnt_node_alloc[0];
+        if(!whole && (!g->gres_cnt_node_alloc || !g->gres_cnt_node_alloc[0] || g->gres_cnt_node_alloc[0]>96U*size))continue;
+        if(!whole && (g->gres_cnt_node_alloc[0]%size ||
+            (size>1 && lab_option(j->comment,"LAB_GPUS=",0)!=size)))continue;
+        r->units=whole?0:(int)(g->gres_cnt_node_alloc[0]/size);
         r->mps=lab_option(j->comment,"LAB_MPS=",-1);
         found=true;
         break;

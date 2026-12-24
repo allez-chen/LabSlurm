@@ -6,9 +6,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lab_billing_identity as identities
+import lab_xid
+import lab_cpu
 
 BIN = '/opt/lab-slurm/25.11.9/bin/'
 ROOT = Path('/var/lib/lab-failure-credit')
+PROOF = Path('/run/lab-mps-credit/confirmed')
 START = Path('/etc/slurm/lab-failure-credit.since')
 BOOST = -20000
 NODES = frozenset(@@NODE_NAMES@@)
@@ -70,11 +73,16 @@ def parse(line):
         return None
     # The broker supplies this option before the job name; ignore user-controlled values after -J.
     tag = (
-        re.match(r'^\S*/sbatch --nice=-20000 --extra=lab-recovery-([0-9]+)-([0-9]+) ', submitline)
+        re.match(r'^\S*/sbatch --nice=-20000 --extra=lab-recovery-([0-9]+)-([0-9]+)(?::cpu1-[am]-[a-f0-9]{32}-[a-f0-9]{32})? ', submitline)
         if uid == '@@DISPATCH_UID@@'
         else None
     )
+    # A job-name match is weaker than an owner-scoped workload fingerprint.
+    scope = identities.canonical(acct) + '/'
+    marker = re.search(r';LAB_KEY=([0-9a-f]{32});', submitline.rsplit('--comment=', 1)[-1])
     return dict(
+        profile=lab_xid.token(scope + marker[1]) if uid == '@@DISPATCH_UID@@' and marker else '',
+        family=lab_xid.token(scope + name) if name else '',
         ticket=(tag[1] + '.' + tag[2] if tag else ''),
         j=int(jid),
         owner=owner.lower(),
@@ -92,7 +100,7 @@ def parse(line):
     )
 
 
-from lab_job_events import machine, DELAY
+from lab_job_events import machine, impact_fault, DELAY
 
 
 def reconcile(state, rows, active, now, cutover, attested):
@@ -121,7 +129,7 @@ def reconcile(state, rows, active, now, cutover, attested):
                 job=j,
                 end=x['end'],
                 ready=x['end'] + DELAY,
-                cause=x['st'],
+                cause='mps_impact31' if impact_fault(x, attested) else x['st'],
                 node=x['node'],
             ),
         )
@@ -144,10 +152,13 @@ def reconcile(state, rows, active, now, cutover, attested):
             action='broker',
             phase='early' if x['sub'] < e['end'] + DELAY else 'late',
         )
-    # Sort by original creation time, then numeric job ID. One credit per submission.
+    # A new job may arrive after the failure but before the next telemetry
+    # sample. Bind a late impact proof only to a fresh subsequent submission,
+    # never to a job already queued at the time of failure.
     bound = {(v['new'], v.get('submit', 0)) for v in events.values() if 'new' in v}
     for x in sorted(latest.values(), key=lambda z: (z['sub'], z['j'])):
-        if (x['j'], x['sub']) in bound or x['sub'] < cutover or x['restarts']:
+        if ((x['j'], x['sub']) in bound or x['sub'] < cutover or x['restarts']
+                or x.get('ticket')):
             continue
         due = [
             e
@@ -155,12 +166,16 @@ def reconcile(state, rows, active, now, cutover, attested):
             if 'new' not in e
             and e['owner'] == x['owner']
             and identities.canonical(e['account']) == identities.canonical(x['acct'])
-            and now >= x['sub'] >= e['end'] + DELAY
+            and now >= x['sub'] >= e['end']
+            and (x['sub'] >= e['end'] + DELAY or
+                 (e.get('cause') == 'mps_impact31' and x['j'] != e['job']
+                  and (x['sub'] > e['end'] or x['j'] > e['job'])))
         ]
         if not due:
             continue
         e = min(due, key=lambda z: (z['end'], z['job']))
-        e.update(new=x['j'], target_acct=x['acct'], submit=x['sub'], uid=x['uid'], action='selected')
+        e.update(new=x['j'], target_acct=x['acct'], submit=x['sub'], uid=x['uid'], action='selected',
+                 phase='early' if x['sub'] < e['end'] + DELAY else 'late')
         bound.add((x['j'], x['sub']))
     actions = []
     for e in events.values():
@@ -241,6 +256,39 @@ def primary():
     )
 
 
+def update_xid_history(rows, signals, now):
+    path = ROOT / 'xid31.json'
+    previous = json.loads(path.read_text()) if path.exists() else []
+    updated = lab_xid.merge(previous, lab_xid.observations(rows, signals, NODES), now)
+    if updated != previous:
+        atomic(path, updated)
+
+
+def publish_grants(state, now):
+    """Expose only active confirmed job/node/end tuples. No user-controlled fields."""
+    records = []
+    for event in state['events'].values():
+        if (event.get('cause') == 'mps_impact31' and event['node'] in NODES
+                and event['end'] <= now < event['end'] + DELAY):
+            records.append((int(event['job']), event['node'], int(event['end'])))
+    # Private job metadata stays in the ledger. The Slurm UID reads this
+    # bounded file through the same checks as manually confirmed failures.
+    body = ''.join('%d|%s|%d\n' % r for r in sorted(records)[-512:])
+    if not body and not PROOF.exists():
+        return
+    try:
+        if PROOF.exists() and PROOF.read_text() == body:
+            return
+        with tempfile.NamedTemporaryFile(mode='w', dir=PROOF.parent, delete=False) as f:
+            f.write(body)
+            f.flush()
+            os.fchmod(f.fileno(), 0o644)
+        os.replace(f.name, PROOF)
+    except OSError:
+        # No proof means no native grant. Keep priority and normal submissions available.
+        logging.exception('MPS retry proof unavailable')
+
+
 def main():
     now = int(time.time())
     cut = int(START.read_text())
@@ -250,11 +298,18 @@ def main():
     if now < cut:
         return
     rows = recent_rows(since)
-    attested = confirmed()
+    signals = read_events()
+    attested = confirmed(signals)
     q = getq()
     ops = reconcile(state, rows, q, now, cut, attested)
     state['last'] = now
     atomic(path, state)
+    publish_grants(state, now)
+    # Diagnostic history must never block the actual priority adjustment.
+    try:
+        update_xid_history(rows, signals, now)
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
+        logging.exception('Failed to update the private Xid 31 history')
     if ops and primary():
         for e, amount in ops:
             j = e['new']
@@ -278,7 +333,7 @@ def main():
 # Serialize a successful broker submission with the periodic accounting pass.
 # The caller supplies only verified identity fields, never a requested bonus.
 import fcntl, contextlib
-from lab_job_events import confirmed, gpu_retries
+from lab_job_events import confirmed, gpu_retries, read_events
 
 
 @contextlib.contextmanager
@@ -334,6 +389,34 @@ def flags(event, now, nodes, parts):
     return result
 
 
+def impact_pending(holds, owner, account, attested, now, cut):
+    # A new submission may beat the five-second accounting timer. This
+    # hint only triggers a fresh accounting check; it never grants credit.
+    for job, h in holds.items():
+        if h.get('owner') != owner or identities.canonical(h.get('account', '')) != account:
+            continue
+        if not cut <= h['end'] <= now < h['end'] + DELAY:
+            continue
+        if any(('impact31', str(job), h['node'], at) in attested
+               for at in range(h['end'] - lab_xid.WINDOW, h['end'] + 1)):
+            return True
+    return False
+
+
+def recovery_command(sb, opts):
+    # Slurm has only one Extra field. Keep the broker's CPU signature
+    # in the recovery ticket instead of submitting two competing values.
+    tail = list(sb[1:])
+    opts = list(opts)
+    if (len(tail) >= 3 and tail[-3].startswith('--extra=') and tail[-2].startswith('--qos=')
+            and tail[-1].startswith('--comment=LAB_OWNER=')):
+        marker = tail[-3].split('=', 1)[1]
+        if lab_cpu.EXTRA.fullmatch(marker):
+            opts[1] += ':' + marker
+            del tail[-3]
+    return [sb[0], *opts, *tail]
+
+
 def submit(sb, script, owner, account, nodes, parts):
     def run(args):
         return subprocess.run(args, input=script, text=True, capture_output=True)
@@ -351,13 +434,20 @@ def submit(sb, script, owner, account, nodes, parts):
         now = int(time.time())
         state = json.loads(path.read_text()) if path.exists() else {}
         cut = int(START.read_text())
-        e = eligible(state, owner, account, now, gpu_retries(now, private=True), confirmed(), cut)
-        if not e:
+        holds = gpu_retries(now, private=True)
+        proof = confirmed()
+        e = eligible(state, owner, account, now, holds, proof, cut)
+        if not e and not impact_pending(holds, owner, account, proof, now, cut):
             return run(sb)
         # Confirm there wasn't a concurrent requeue or a submission on the
         # previous controller. Never delay/duplicate a normal submission.
-        seen = recent_rows(max(e['end'] - 2, now - 2100))
+        seen = recent_rows(max(e['end'] - 2, now - 2100) if e else now - DELAY - 2)
         active = getq()
+        if not e:
+            reconcile(state, seen, active, now, cut, proof)
+            e = eligible(state, owner, account, now, holds, proof, cut)
+            if not e:
+                return run(sb)
         fault = next((r for r in seen if r and r['j'] == e['job'] and r['end'] == e['end']), None)
         if e['job'] in active or (fault and not machine(fault, confirmed())):
             return run(sb)
@@ -367,7 +457,8 @@ def submit(sb, script, owner, account, nodes, parts):
             return run(sb)
         opts = flags(e, now, nodes, parts)
         # Leave --comment last for the authenticated ownership parser.
-        res = run([sb[0], *opts, *sb[1:]])
+        publish_grants(state, now)
+        res = run(recovery_command(sb, opts))
         if res.returncode:
             return res
         m = re.search(r'Submitted batch job (\d+)', res.stdout)
