@@ -150,6 +150,7 @@ def predict(history, existing, incoming):
 
     before = []
     after = []
+    inferred = False
     for i, key in enumerate(existing + [incoming]):
         base = durations(key, [key])
         if not base:
@@ -168,6 +169,7 @@ def predict(history, existing, incoming):
             return None
         else:
             # Sum conservative pair penalties with a 5% interaction margin.
+            inferred = True
             peers = expanded.copy()
             peers.remove(key)
             delay = 1.05
@@ -179,7 +181,7 @@ def predict(history, existing, incoming):
             after.append(1 / delay)
     gain = sum(after) / sum(before) - 1
     loss = max(1 - after[i] / before[i] for i in range(len(existing)))
-    return {'gain': gain, 'loss': loss, 'allow': gain >= 0.05 and loss <= 0.20}
+    return {'gain': gain, 'loss': loss, 'allow': gain >= 0.05 and (not inferred or loss <= 0.20)}
 
 
 def perf_key(account, name, cpus, gres, strict):

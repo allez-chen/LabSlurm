@@ -278,6 +278,10 @@ def observe(node, g, d, ram, live, alloc, now, blocked):
         cpu_pct=cpu,
         dram_activity_pct=numeric(g.get('util_mem_pct'), 100),
     )
+    gpm = g.get('gpm')
+    if isinstance(gpm, dict) and isinstance(gpm.get('p95'), dict):
+        for metric in ('smutil', 'smocc', 'mmaact'):
+            vals[metric + '_p95'] = numeric(gpm['p95'].get(metric), 100)
     host = ram.get(node, {})
     if abs(ts - host.get('ts', 0)) <= 30:
         try:
@@ -402,3 +406,116 @@ def collect(now, live, gpu, ram, alloc, blocked):
         if re.fullmatch(r'card-\d{8}\.jsonl', path.name) and path.stat().st_mtime < now - 30 * DAY:
             path.unlink()
     return dict(cards=len(observations), windows=len(reports))
+
+
+def match(weights):
+    """Rectangular maximum-weight matching with one no-op per card. No RPCs."""
+    if not weights:
+        return []
+    rows, cols = len(weights), len(weights[0])
+    if not cols or any(len(r) != cols for r in weights):
+        return []
+    # Shortest augmenting paths. Use dummy columns so an unprofitable
+    # assignment can never displace a positive one.
+    m = rows + cols
+    u, v = [0.] * (rows+1), [0.] * (m+1)
+    owner, previous = [0] * (m+1), [0] * (m+1)
+    for i in range(1, rows+1):
+        best = [math.inf] * (m+1)
+        seen = set()
+        owner[0] = i
+        j = 0
+        while owner[j]:
+            seen.add(j)
+            r = owner[j]
+            delta = math.inf
+            for k in range(1,m+1):
+                if k in seen:
+                    continue
+                w = weights[r-1][k-1] if k <= cols else 0.
+                cost = -(w if math.isfinite(w) and w > 0 else 0.) - u[r] - v[k]
+                if cost < best[k]:
+                    best[k], previous[k] = cost, j
+                if best[k] < delta:
+                    delta, nxt = best[k], k
+            for k in range(m+1):
+                if k in seen:
+                    u[owner[k]] += delta
+                    v[k] -= delta
+                else:
+                    best[k] -= delta
+            j = nxt
+        while j:
+            owner[j] = owner[previous[j]]
+            j = previous[j]
+    return [(i-1,j-1) for j,i in enumerate(owner[1:cols+1],1)
+            if i and math.isfinite(weights[i-1][j-1]) and weights[i-1][j-1] > 0]
+
+
+def global_shadow(now, jobs, live, cards, protected, fit, hardware, signals=None):
+    """Private counterfactual. No file from this function is an admission input."""
+    pairs = {}
+    counts = collections.Counter()
+    order = sorted(jobs, key=lambda j: (-j['priority'], j['start'], int(j['id'])))
+    for loc, card in cards.items():
+        node, idx = loc
+        if loc in protected or card['retry_until'] > now:
+            counts['protected'] += 1
+            continue
+        choices = {}
+        first = 0
+        free = card['capacity'] - card['used']
+        for j in order:
+            job = j['id']
+            width = j['width']
+            if (node not in j['nodes'] or j['gpus'] != 1 or not 0 < width <= free
+                    or not j['priority'] or not live.get(job, {}).get('auto')):
+                continue
+            counts['shapes'] += 1
+            ready = fit(node, width, 4, bool(live[job]['mps']), now, index=idx)
+            if not ready:
+                continue
+            # A normalized relative speed proxy, not measured throughput.
+            # Keep only the highest contenders per card to bound solver time.
+            if choices and j['priority'] < first - 200:
+                break
+            if not choices:
+                first = j['priority']
+            speed = hardware[node][1] / 70
+            value = speed * (1 if not card['count'] else ready / 3)
+            evidence = (signals or {}).get((job,node), {}).get(idx)
+            if evidence:
+                signature, tier, delta = map(int, evidence.split(':'))
+                if signature == card['sig']:
+                    if tier < 0 or delta <= 0:
+                        continue
+                    value = speed * delta / 100
+                    counts['measured_edges'] += 1
+            choices[job] = (round(value,5), j['start'])
+            if len(choices) >= 32:
+                break
+        if choices:
+            pairs[loc] = choices
+    locations = list(pairs)
+    ids = sorted({j for v in pairs.values() for j in v})
+    selected = []
+    if len(locations) <= 32 and len(ids) <= 1024:
+        matrix = [[row.get(j, (0,))[0] for j in ids] for row in pairs.values()]
+        for i,j in match(matrix):
+            loc, job = locations[i], ids[j]
+            selected.append(dict(job=job, submitted=pairs[loc][job][1],
+                                 node=loc[0], slot=loc[1], physical=cards[loc]['physical'],
+                                 score=matrix[i][j]))
+    return dict(ts=now, mode='observe', objective='predicted_gain_or_capacity_proxy',
+                pending=len(jobs), cards=len(cards), counts=dict(counts),
+                edges=sum(map(len,pairs.values())), selected=selected)
+
+
+def save_shadow(now, report):
+    # At most one record per minute over the last day. Never read by Slurm.
+    path = PRIVATE / 'global-shadow.json'
+    old = read(path)
+    rows = [r for r in old.get('minutes', []) if 0 <= now-r['ts'] < 86400
+            and r['ts']//60 != now//60]
+    rows.append(dict(ts=now, edges=report['edges'], selected=len(report['selected'])))
+    write(path, dict(report, minutes=rows[-1440:]))

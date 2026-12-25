@@ -124,3 +124,58 @@ class Test(unittest.TestCase):
         q.update(prefer=a,wait=120)
         self.assertEqual(plan.select(q,100,1,current=3,fit=f),([a],3))
 if __name__=='__main__':unittest.main()
+
+
+class SmartRoutes(unittest.TestCase):
+    def test_finish_choice_releases_and_respects_preference(self):
+        a,b='gpua','gpub'
+        item=dict(prefer='',wait=0,widths={a:3,b:3},unit=4,whole=False,mps=True)
+        estimates={a:dict(source='exact',grade='high',seconds=500),
+                   b:dict(source='repeat',grade='medium',seconds=1050)}
+        def choice(elapsed,targets=(a,b)):
+            return plan.select(item,3000,elapsed,estimates=estimates,
+                               fit=lambda n,*args: 2 if n in targets else 0)[0]
+        self.assertEqual(choice(119),[a])
+        self.assertEqual(choice(120),[a,b])
+        self.assertEqual(choice(90,(b,)),[a,b])
+        item.update(prefer=b,wait=100)
+        self.assertEqual(choice(99),[b])
+        self.assertEqual(choice(100),[a,b])
+        item.update(prefer='',wait=0)
+        estimates[b]['source']='family'
+        self.assertEqual(choice(0),[a,b])
+
+    def test_pair_specific_fit(self):
+        import lab_pending
+        with tempfile.TemporaryDirectory() as d,patch.object(plan,'STATE',Path(d)),patch.object(lab_pending,'ROOT',Path(d)):
+            p=Path(d)/'eff-42.gpua'
+            key='f'*32
+            item=dict(mps=True,widths={'gpua':2},profile=key)
+            job=dict(id='42',start=100,tag=';LAB_AUTO=1;LAB_KEY='+key+';')
+            p.write_text('190 100 '+key+' 876:2:30 0:0:0 0:0:0 0:0:0\n')
+            pairs=lab_pending.pair_signals(job,item,200,{p})['gpua']
+            self.assertFalse(lab_pending.pair_signals(job,item,221,{p}))
+            self.assertFalse(lab_pending.pair_signals(dict(job,start=98),item,200,{p}))
+            (Path(d)/'gpua.slots').write_text('v1 199 191 1\n0 2 1 1 24000 110 300 100 876 110 97 0 2 20 32000 0 0 1 7 80000 70000 10000 1 97 0\n')
+            check=plan.tick_fit()
+            self.assertEqual(check('gpua',2,4,True,200,pairs=pairs),.5)
+            self.assertEqual(check('gpua',2,4,True,200,pairs=((0,888),)),0)
+            self.assertEqual(check('gpua',2,4,True,200),0)
+
+    def test_wait_estimates_cannot_shrink_without_reliable_release(self):
+        import lab_pending
+        item = dict(mps=True,whole=False,prefer='',wait=0,widths={'gpua':3,'gpub':3},unit=4)
+        history={n:dict(source='exact',grade='high',seconds=s)
+                 for n,s in [('gpua',500),('gpub',700)]}
+        cards={('gpua',i):dict(ready=[5000]*8,reliable=True)
+               for i in range(plan.NODE_GPUS['gpua'])}
+        def choice():
+            est=lab_pending.finish_estimates(item,history,cards,3000)
+            return plan.select(item,3000,30,estimates=est,
+                               fit=lambda n,*args: 0 if n=='gpua' else 3)[0]
+        self.assertEqual(choice(),['gpub'])
+        cards['gpua',0]['reliable']=False
+        self.assertEqual(choice(),['gpua','gpub'])
+        self.assertNotIn('wait_seconds',history['gpua'])
+        self.assertIsNone(lab_pending.next_spec(
+            dict(priority=1,start=2950,tag='a;LAB_MODE=pin;'),item,3000,{},set(),history))

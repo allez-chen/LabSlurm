@@ -37,8 +37,11 @@ LABEL = {
     "load_five": "已有至少 4 项，等待满 5 分钟低负载记录",
     "fourth_unproven": "已有 3 项，暂无支持第 4 项的性能记录，等待满 5 分钟低负载记录",
     "poor_trio": "历史预测不支持当前三项组合提前并行",
-    "poor_pair": "历史记录显示同卡降速过大",
-    "card_limit": "账号已达用卡门槛，等待资源释放",
+    "poor_pair": "历史记录未显示足够的同卡总吞吐收益",
+    "pair_unproven": "计算单元有余量，尚无匹配的双任务总吞吐增益证据",
+    "card_limit": "已达常规配额，等待释放或满足短任务借用条件",
+    "quota_guard": "临时借用条件变化，等待重新检查",
+    "rollout_guard": "升级前在跑任务受保护，暂停高负载共享",
     "shards_or_allocation_mismatch": "暂时无法分配所需分片",
     "incompatible_mode": "无法确认新作业的 MPS 模式",
     "mixed_gpu_busy": "近期 GPU 平均利用率超过 50%，暂不新增异模式混跑",
@@ -76,6 +79,7 @@ SHARING = {
     "poor_trio",
     "count_or_power",
     "poor_pair",
+    "pair_unproven",
     "manual_count",
     "manual_power",
     "manual_efficiency",
@@ -286,6 +290,8 @@ def explanation(job, history, nodes, devices=None, now=0):
             summary = "等待负载采样"
         elif codes == {"load_gpu"}:
             summary = "等待 GPU 降载"
+        elif codes == {"pair_unproven"}:
+            summary = "等待同卡吞吐验证"
         elif codes == {"load_cpu"}:
             summary = "等待 CPU 降载"
         elif codes and codes <= {"load_ram", "ram_auto_floor", "ram_manual_floor"}:

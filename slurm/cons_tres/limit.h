@@ -55,8 +55,15 @@ static bool lab_owner_key(job_record_t *job, char *key, size_t size)
 
 /* Use the same bound primary account as lab-submit. Never count dispatcher UID
  * as a person. An existing allocation contributes once per (node, GRES index). */
-static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_t demand)
+static unsigned lab_limits(job_record_t *job,const char *node,uint64_t demand,
+                           unsigned *spare,unsigned *incumbents)
 {
+    if(spare)*spare=0;
+    if(incumbents)*incumbents=0;
+    char epoch[32],tail;
+    long since=0;
+    if(incumbents && lab_read("/etc/slurm/lab-v09.since",epoch,sizeof(epoch)) &&
+       sscanf(epoch,"%ld %c",&since,&tail)!=1)since=LONG_MAX;
     char owner[256], other[256];
     if (!lab_owner_key(job,owner,sizeof(owner)))
         return job->account && !strcmp(job->account,"lab") ? 0 : ~0U;
@@ -96,7 +103,8 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
         bool mine=lab_owner_key(j,other,sizeof(other)) && !strcmp(other,owner);
         int k=0;
         for(idx=0;(nr=next_node_bitmap(j->node_bitmap,&idx));idx++,k++){
-            if(!mine && !loan && (idx>=LAB_MAX_CARDS || !masks[idx]))continue;
+            bool protect=incumbents && since && j->start_time<=since && !strcmp(nr->name,node);
+            if(!mine && !loan && !protect && (idx>=LAB_MAX_CARDS || !masks[idx]))continue;
             list_itr_t *gi=list_iterator_create(j->gres_list_alloc);
             gres_state_t *gs;
             while((gs=list_next(gi))){
@@ -106,6 +114,7 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
                 if(!g || k>=g->node_cnt || !g->gres_bit_alloc || !g->gres_bit_alloc[k]){
                     if(idx<LAB_MAX_CARDS)masks[idx]=0;
                     if(loan && !strcmp(nr->name,node)) loans=~0U;
+                    if(protect)*incumbents=~0U;
                     if(mine) incomplete=true;
                     continue;
                 }
@@ -114,6 +123,7 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
                     if(!bit_test(bits,t))continue;
                     if(idx<LAB_MAX_CARDS)masks[idx]&=~(1U<<t);
                     if(loan && !strcmp(nr->name,node))loans|=1U<<t;
+                    if(protect)*incumbents|=1U<<t;
                     if(!mine)continue;
                     struct lab_card item={idx,t,j->start_time,j->job_id,
                                           !strcmp(nr->name,node),NULL};
@@ -127,7 +137,34 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
     unsigned idle=0;
     for(unsigned i=0;i<LAB_MAX_CARDS && idle<LAB_IDLE_RELAX;i++)
         for(unsigned bits=masks[i];bits;bits&=bits-1)idle++;
-    return lab_retained(cards,used,idle,incomplete,demand) & ~loans;
+    unsigned normal=lab_retained(cards,used,idle,incomplete,demand);
+    if(spare && !normal && !incomplete && demand==1 && used<=LAB_MAX_CARDS)
+        *spare=~loans;
+    return normal & ~loans;
+}
+
+static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_t demand)
+{
+    return lab_limits(job,node,demand,NULL,NULL);
+}
+
+/* An arrival after the resource snapshot invalidates a surplus-only decision.
+ * This scan is only reached for a matching, otherwise eligible ticket. */
+static bool lab_quota_fresh(job_record_t *job, long stamp)
+{
+    if(!job_list)return false;
+    list_itr_t *it=list_iterator_create(job_list);
+    job_record_t *other;
+    bool valid=true;
+    while((other=list_next(it))){
+        if(other!=job && IS_JOB_PENDING(other) && other->priority && other->details &&
+           other->details->submit_time>=stamp && other->gres_list_req) {
+            valid=false;
+            break;
+        }
+    }
+    list_iterator_destroy(it);
+    return valid;
 }
 
 static unsigned lab_allowed_cards(job_record_t *job,const char *node)

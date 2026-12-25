@@ -194,6 +194,8 @@ def histories(past):
     # Count concurrent repetitions of the same profile once. No retroactive relabeling.
     pools = defaultdict(list)
     for r in sorted(past, key=lambda x: x['end']):
+        if r.get('success') is False or r.get('pressure'):
+            continue
         for key, group in [('key', 'group'), ('perf', 'perf_group')]:
             if group not in r:
                 continue
@@ -220,7 +222,7 @@ def memory_pressure(v, job, items, now):
             and elastic.get('node') == v['node'] and lab_ram.sustained_wait(elastic, row, now))
 
 
-def update(state, live, now, ram, gpu, alloc, completed=None):
+def update(state, live, now, ram, gpu, alloc, completed=None, history=None):
     running = state.setdefault('active', {})
     past = state.setdefault('past', {})
     # Keep attempts independently of GPU visibility (including short,
@@ -266,7 +268,9 @@ def update(state, live, now, ram, gpu, alloc, completed=None):
                                                             end=r['start'] + int(dur))
             del retiring[key]
     state['past'] = {j: r for j, r in past.items() if r['end'] > now - 30 * 86400}
-    history = histories(state["past"].values())
+    if history is None:
+        history = {}
+    history.update(histories(state["past"].values()))
     bykey = defaultdict(list)
     for r in state['past'].values():
         if r.get('reconciled'):
@@ -381,6 +385,8 @@ def update(state, live, now, ram, gpu, alloc, completed=None):
                 continue
             if g['power_limit_w'] <= 0:
                 continue
+            if not history:
+                continue
             for j, v in live.items():
                 if v['st'] != 'PD' or not v['auto'] or v['mps'] != mps:
                     continue
@@ -435,7 +441,10 @@ def main():
     allocations = query_slurm_gres_allocations(timeout=3)
     completed = {}
     tracked = {}
-    index, offers, counts = update(state, live, now, ram, gpu, allocations, completed)
+    shadow_inputs = None
+    signals = {}
+    history = {}
+    index, offers, counts = update(state, live, now, ram, gpu, allocations, completed, history)
     try:
         import lab_cpu
 
@@ -500,8 +509,9 @@ def main():
             save(ROOT / 'forecast.json', dict(ts=now, jobs=forecasts))
         except Exception:
             logging.exception('release forecast unavailable; retaining deadline fallback')
-        lab_pending.tick(now, 4, snapshot=snapshot, resources=(live, gpu, allocations),
-                         forecasts=forecasts)
+        shadow_inputs = lab_pending.tick(
+            now, 4, snapshot=snapshot, resources=(live, gpu, allocations), forecasts=forecasts
+        )
         try:
             lab_forecast.record_accuracy(ROOT / 'eta.sqlite3', live, forecasts, completed, now)
         except Exception:
@@ -511,9 +521,11 @@ def main():
     try:
         import lab_efficiency
         scores = read(ROOT / 'efficiency.json')
-        lab_efficiency.publish(now,live,gpu,allocations,tracked,histories(state['past'].values()),
-                               scores,OFFERS,save,blocked)
+        signals = lab_efficiency.publish(now, live, gpu, allocations, tracked, history,
+                                         scores, OFFERS, save, blocked)
         save(ROOT / 'efficiency.json',scores)
+        pauses = {k: v['until'] for k,v in scores['feedback'].items() if v['until'] > now}
+        save(OFFERS / 'cooldown.json', dict(ts=now, cards=pauses), True)
     except Exception:
         logging.exception('Efficiency signals expired, preserving normal admission')
     # Run advisory work last. A bad sample must not suppress the existing
@@ -548,6 +560,16 @@ def main():
         lab_vram_loan.dispatch(now, queue_parser, live, report, ram, queue, replay)
     except Exception:
         logging.exception('VRAM observation or loan reconciliation skipped')
+    # Last and independent: never pass its output to pending, quota or VRAM.
+    try:
+        import lab_plan
+        import lab_observations as obs
+        if shadow_inputs and now - read(ROOT/'global-shadow.json').get('ts', 0) >= 60:
+            jobs, cards, protected, fit = shadow_inputs
+            report = obs.global_shadow(now, jobs, live, cards, protected, fit, lab_plan.HARDWARE, signals)
+            obs.save_shadow(now, report)
+    except Exception:
+        logging.exception('Global observation skipped')
 
 
 if __name__ == '__main__':

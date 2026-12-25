@@ -80,9 +80,11 @@ def predict(history, keys, incoming):
 
 
 def grade(pred):
-    if pred['gain'] < 0.05 or pred['loss'] > 0.20:
+    # Compare the conservative sum of solo-equivalent rates. Do not reject
+    # a measured gain just because one participant progresses more slowly.
+    if not math.isfinite(pred['gain']) or pred['gain'] < 0.05:
         return -1
-    if pred['gain'] >= 0.15 and pred['loss'] <= 0.10:
+    if pred['gain'] >= 0.15:
         return 2
     return 1
 
@@ -127,7 +129,15 @@ def groups(live, gpu, alloc, now, blocked):
 def publish(now, live, gpu, alloc, tracked, past, state, root, save, blocked):
     ready = groups(live, gpu, alloc, now, blocked)
     rates = observe(state, live, ready, tracked, now)
+    state['feedback'] = feedback(now, state, ready, past)
     signals, evidence = defaultdict(dict), defaultdict(int)
+    # Every prediction needs repeated solo baselines for the incumbent
+    # and incoming keys from the SAME source. Skip impossible comparisons
+    # before expanding the pending-job x GPU product.
+    solos = {key for source in (rates, past) for (key, group), values in source.items()
+             if group == (key,) and len(values) >= 2}
+    ready = {slot: row for slot, row in ready.items()
+             if all(k in solos for k in row[1]) or all(k in solos for k in row[2])}
     predictions = {}
 
     def cached(source, peers, incoming):
@@ -136,19 +146,24 @@ def publish(now, live, gpu, alloc, tracked, past, state, root, save, blocked):
             predictions[marker] = predict(source, peers, incoming)
         return predictions[marker]
     for j, v in live.items():
+        if not ready:
+            break
         if v['st'] != 'PD' or not v['auto'] or v['mps'] != 1 or not v['submitted']:
             continue
         for (n, idx), (ids, keys, profiles) in ready.items():
-            if not 0 <= idx < 32 or n not in v.get('candidates', []):
+            if not 0 <= idx < 32 or n not in v.get('eff_candidates', v.get('candidates', [])):
                 continue
             key = auto.record_key(v['key'], n, 1)
-            pred = cached(rates, keys, key)
+            pred = cached(rates, keys, key) if key in solos else None
             source = 'progress'
-            if not pred:
+            if not pred and key in solos:
                 pred = cached(past, keys, key)
                 source = 'duration'
             if not pred:
-                pred = cached(past, profiles, auto.record_key(v['perf'], n, 1))
+                family = auto.record_key(v['perf'], n, 1)
+                if family not in solos:
+                    continue
+                pred = cached(past, profiles, family)
                 source = 'family'
             if pred:
                 evidence[source] += 1
@@ -166,7 +181,9 @@ def publish(now, live, gpu, alloc, tracked, past, state, root, save, blocked):
     for path in root.glob('eff-*'):
         if path not in wanted and re.fullmatch(r'eff-\d+\.[a-z0-9]+', path.name):
             path.unlink(missing_ok=True)
-    state.update(ts=now, hints=len(signals), sources=dict(evidence))
+    state.update(ts=now, hints=len(signals), sources=dict(evidence),
+                 solo_profiles=len(solos), cards_with_baselines=len(ready))
+    return signals
 
 
 def permits(now, state, targets, cards):
@@ -375,3 +392,88 @@ def replay_history(previous, replay):
         )
     )
     return dict(minutes=rows[-1440:])
+
+
+def feedback(now, state, ready, past):
+    """Use only synchronized rates with independent solo evidence. No job actions."""
+    old = state.get('feedback', {})
+    result = {k: v for k, v in old.items() if now < v.get('until', 0) <= now + 900}
+    records = state['rates']
+    for (node, idx), (ids, keys, _) in ready.items():
+        tag = node + '/' + str(idx)
+        if len(ids) != 2 or tag in result:
+            continue
+        card = state['cards'][tag]
+        group = ','.join(sorted(keys))
+        ratios = []
+        for (j, start), key in zip(card['ids'], keys):
+            sample = records.get(f'{j}.{start}:{group}')
+            solo = records.get(f'{j}.{start}:{key}')
+            if not sample or sample[0] != now or now - card['since'] < 390:
+                break
+            if solo and solo[0] < card['since']:
+                base = solo[3]
+            else:
+                durations = past.get((key, (key,)), [])[-16:]
+                if len(durations) < 2 or not 0 < min(durations) or max(durations) > 1.25 * min(durations):
+                    break
+                base = 1 / median(durations)
+            if base <= 0 or not math.isfinite(base):
+                break
+            ratios.append(sample[3] / base)
+        if len(ratios) < 2:
+            continue
+        last = old.get(tag, {})
+        if last.get('since') != card['since']:
+            last = {}
+        if now - last.get('ts', 0) < 360 and last:
+            result[tag] = last
+            continue
+        value = sum(ratios)
+        bad = last.get('bad', 0) + 1 if value < .95 else 0
+        result[tag] = dict(ts=now, since=card['since'], throughput=round(value, 4),
+                           bad=bad, until=now + 900 if bad >= 2 else 0)
+    return result
+
+
+def surplus(now, jobs, live, cards, used, protected, fit):
+    """At most one short-job decision per node and account per snapshot."""
+    idle = sum(not c['used'] and not c['count'] and not c['retry_until'] for c in cards.values())
+    demand = set(protected)
+    offers = []
+    for row in sorted(jobs, key=lambda r: (-r['priority'], r['start'], int(r['id']))):
+        if not row['priority']:
+            continue
+        j = row['id']
+        entry = live.get(j, {})
+        account = entry.get('owner_account') if entry.get('acct') == 'lab' else entry.get('acct')
+        locations = used.get(account, ())
+        width = row['width']
+        for loc, card in cards.items():
+            n, i = loc
+            if n not in row['nodes'] or card['retry_until'] > now or loc in demand:
+                continue
+            blocked = (len(locations) >= 4 and idle < 2) or sum(k[0] == n for k in locations) >= 3
+            if not blocked:
+                # Include multi-card, whole and mixed-mode demand conservatively.
+                if (width or card['capacity']) <= card['capacity'] - card['used']:
+                    demand.add(loc)
+                continue
+            if (row['reason'] not in ('Resources','NodeResources','Priority','None')
+                    or not account or account != entry.get('acct') or not account.startswith('u_')
+                    or entry.get('st') != 'PD' or entry.get('submitted') != row['start']
+                    or not entry.get('auto') or entry.get('mps') != 1 or not entry.get('key')
+                    or row['gpus'] != 1 or not 0 < (row['limit'] or 0) <= 5400
+                    or not 0 < width < card['capacity'] or card['count'] >= 3
+                    or card['modes'] - {1} or width + card['used'] > card['capacity']
+                    or not card.get('clean') or fit(n, width, 4, True, now, index=i) < 1):
+                continue
+            offers.append((loc, j, account, row['start'], width, card['sig'], entry['key']))
+    picks, owners = {}, set()
+    for loc, j, acct, submit, width, sig, key in offers:
+        n, i = loc
+        if loc in demand or acct in owners or n in picks:
+            continue
+        owners.add(acct)
+        picks[n] = f'v1 {now} {j} {submit} {i} {width} {sig} {acct} {key}\n'
+    return picks

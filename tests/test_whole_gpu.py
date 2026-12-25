@@ -486,7 +486,7 @@ STUB = r'''
 #include <time.h>
 #define LAB_DIR "mock/"
 #define LAB_MODE_FILE "mock/mode"
-static char mode_file[24];
+static char mode_file[24],quota_text[256];
 enum {WAIT_RESOURCES,WAIT_PRIORITY,WAIT_NO_REASON,WAIT_TIME,WAIT_NODE_NOT_AVAIL};
 typedef struct {long begin_time, submit_time; uint64_t pn_min_memory;} meta;
 #define NO_VAL16 65534
@@ -502,12 +502,16 @@ static job_record_t owner, waiter, anchor;
 static char slots[1024], fence[128], aged[256], signal_record[256], fills[320];
 static int held, second, entire;
 static int lab_read(const char *p,char *out,size_t n) {
-    char *s=strstr(p,"mock/mode")?mode_file:strstr(p,"fill.")?fills:strstr(p,"eff-")?signal_record:strstr(p,"aged.")?aged:strstr(p,"whole.")?fence:strstr(p,".slots")?slots:"";
+    char *s=strstr(p,"quota.")?quota_text:strstr(p,"mock/mode")?mode_file:strstr(p,"fill.")?fills:strstr(p,"eff-")?signal_record:strstr(p,"aged.")?aged:strstr(p,"whole.")?fence:strstr(p,".slots")?slots:"";
     return snprintf(out,n,"%s",s);
 }
 static job_record_t *find_job_record(unsigned id){return id==anchor.job_id?&anchor:id==owner.job_id?&owner:id==waiter.job_id?&waiter:NULL;}
 #define lab_allowed_cards(j,n) (~0U)
 #define lab_allowed_cards_for(j,n,d) (~0U)
+static unsigned normal=~0U,protected_mask=0;
+static bool fresh=true;
+#define lab_limits(j,n,d,s,p) (*(s)=normal?0U:~0U,*(p)=protected_mask,normal)
+#define lab_quota_fresh(j,t) fresh
 #define NO_VAL 0xfffffffeU
 static unsigned fake_demand=1;
 #define lab_shared_request(j,d,w) ((d)==fake_demand && (w)==2)
@@ -765,6 +769,38 @@ int main(void) {
     snprintf(signal_record,sizeof(signal_record),"%ld %ld 0123456789abcdef0123456789abcdef 777:2:27 0:0:0 0:0:0 0:0:0\n",now,b.submit_time);
     assert(pick(&job,false)==0);
     b.submit_time--;
+    assert(pick(&job,false)==-1);
+    b.submit_time++;
+    /* Only a strong, fresh score plus validated spare SM capacity allows a pair. */
+    memcpy(strstr(slots,"85 0\n"),"97 0\n",5);
+    assert(pick(&job,false)==-1);
+    memcpy(strstr(slots,"4 100000"),"7 100000",8);
+    assert(pick(&job,false)==0);
+    memcpy(strstr(signal_record,"777:2:"),"777:1:",6);
+    assert(pick(&job,false)==-1);
+    memcpy(strstr(signal_record,"777:1:"),"777:2:",6);
+    b.submit_time--;assert(pick(&job,false)==-1);b.submit_time++;
+    memcpy(strstr(slots,"97 0\n"),"97 1\n",5);
+    assert(pick(&job,false)==-1);
+    memcpy(strstr(slots,"97 1\n"),"97 2\n",5);
+    assert(pick(&job,false)==0);
+    protected_mask=1;assert(pick(&job,false)==-1);protected_mask=0;
+    memcpy(strstr(slots,"4 1 1"),"4 2 1",5);
+    assert(pick(&job,false)==-1);
+    normal=0;
+    job.account="u_test";job.time_limit=90;
+    snprintf(slots,sizeof(slots),
+      "v1 %ld %ld 1\n0 4 1 1 60000 118 300 45 777 118 45 1 1 2 97887 0 0 1 1 100000 90000 0 1 45 0\n",now,now);
+    assert(pick(&job,false)==-1);
+    snprintf(quota_text,sizeof(quota_text),"v1 %ld 17 %ld 0 2 777 u_test 0123456789abcdef0123456789abcdef\n",now,b.submit_time);
+    assert(pick(&job,false)==0);
+    job.time_limit=91;assert(pick(&job,false)==-1);job.time_limit=90;
+    protected_mask=1;assert(pick(&job,false)==-1);protected_mask=0;
+    fresh=false;assert(pick(&job,false)==-1);fresh=true;
+    b.submit_time--;assert(pick(&job,false)==-1);b.submit_time++;
+    job.account="u_other";assert(pick(&job,false)==-1);job.account="u_test";
+    memcpy(strstr(quota_text,"777"),"776",3);assert(pick(&job,false)==-1);
+    snprintf(quota_text,sizeof(quota_text),"v1 %ld 17 %ld 0 2 777 u_test 0123456789abcdef0123456789abcdef\n",now-22,b.submit_time);
     assert(pick(&job,false)==-1);
     return 0;
 }

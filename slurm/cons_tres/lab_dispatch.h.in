@@ -1,6 +1,7 @@
 /* Dispatch-only filter for Slurm 25.11.9 select/cons_tres. Only job-local
  * bitmaps are narrowed. No shell, RPC, network or waiting on a producer. */
 #include <stdio.h>
+#include <limits.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -428,6 +429,30 @@ static bool lab_should_log(job_record_t *job, const char *node, int candidate,
         info("lab-placement job=%u node=%s prior_skipped=%u reject=%s",job->job_id,node,skipped,why); \
 } while(0)
 
+/* Capability for one normal-width, bounded, single-card Auto MPS job.
+ * Never used by the reservation planner or as authority to oversubscribe GRES. */
+static unsigned lab_quota_ticket(job_record_t *job,const char *node,time_t now,
+                                 uint64_t request,unsigned *signature)
+{
+    char path[160],buf[256],key[33],account[80],tail;
+    unsigned id,slot,width,sig;
+    long stamp,submit;
+    const char *tag=job->comment ? strstr(job->comment,";LAB_KEY=") : NULL;
+    if(!job->details || !job->priority || job->user_id!=@@DISPATCH_UID@@ ||
+       !job->account || strncmp(job->account,"u_",2) || !tag || strlen(tag+9)<33 ||
+       tag[41]!=';' || !job->time_limit || job->time_limit>90 || job->restart_cnt ||
+       (job->admin_comment && *job->admin_comment))return 0;
+    if(snprintf(path,sizeof(path),"/run/lab-auto/quota.%s",node)>=(int)sizeof(path) ||
+       !lab_read(path,buf,sizeof(buf)) ||
+       sscanf(buf,"v1 %ld %u %ld %u %u %u %79[a-z0-9_.-] %32[0-9a-f] %c",
+              &stamp,&id,&submit,&slot,&width,&sig,account,key,&tail)!=8 ||
+       stamp>now || now-stamp>20 || id!=job->job_id || submit!=job->details->submit_time ||
+       slot>=32 || !sig || !width || width!=request || strcmp(account,job->account) ||
+       strlen(key)!=32 || strncmp(tag+9,key,32) || !lab_quota_fresh(job,stamp))return 0;
+    *signature=sig;
+    return 1U<<slot;
+}
+
 static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool whole, uint64_t allocated, unsigned *eligible)
 {
     const lab_hw_t *hw = lab_node_hw;
@@ -484,7 +509,11 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
        lid!=job->job_id || job->details->submit_time!=lsubmit || strcmp(lnode,node) ||
        expires<now || expires>now+25 || li>=32 || lwidth<=borrowed || lwidth>LAB_MAX_SHARDS ||
        js->gres_per_node!=lwidth-borrowed || (vram+3)/4!=lwidth))return -1;
-    unsigned allowed=lab_allowed_cards_for(job,node,gang);
+    unsigned spare=0,incumbents=0,quota_sig=0;
+    unsigned allowed=lab_limits(job,node,gang,&spare,&incumbents);
+    if(!allowed && spare && !loan && !whole && gang==1 && mps==1 && auto_mode)
+        allowed=spare & lab_quota_ticket(job,node,now,js->gres_per_node,&quota_sig);
+    bool quota=allowed && quota_sig;
     if (eligible) *eligible=0;
     retry_grant grants[LAB_RETRIES],who={0};
     int length=lab_load_grants(grants);
@@ -546,6 +575,11 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
         /* A live retry consumes its original budget first, without borrowing
          * any additional shares from a two-hour waiter. */
         unsigned waiting=aged.held[t];
+        bool incumbent=incumbents & (1U<<t);
+        if(quota && (incumbent || sig!=quota_sig || held || waiting || claim>=0 ||
+           fence.stage || external || (n && (mode!=1 || load_state!=1 || n>=3)) ||
+           observed>now || now-observed>20 || js->gres_per_node>=hw->vram_gib/4))
+            LAB_DENY("quota_guard")
         bool lent=false;
         int grade=0,delta=0;
         if(t<32 && sig && eff.sig[t]==sig && n && mode==1 && mps==1){
@@ -609,9 +643,27 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
                     LAB_DENY("load_warmup")
                 load_state=1;
             }
+            /* A high duty cycle can be produced by very narrow kernels.
+             * State 7 proves sustained spare SM capacity, not throughput.
+             * Require a fresh, exact, high-gain pair prediction as well. */
+            if(incumbent && (load_state==7 || load_state==4)) LAB_DENY("rollout_guard")
+            if(load_state==7){
+                if(!auto_mode || mps!=1 || mode!=1 || n!=1 || gang!=1 ||
+                   loan || external==1 || mixed_gpu<95 || mixed_gpu>100 ||
+                   src!=1 || bw<0 || bw>=25 || avg_w<=0 || 100L*avg_w>=65L*limit ||
+                   100L*w>=65L*limit || held || waiting || fence.stage)
+                    LAB_DENY("load_gpu")
+                if(grade!=2) LAB_DENY("pair_unproven")
+                load_state=1;
+            }
             if(load_state==4){
+                /* Devices without GPM need an exact, strong pair result. The
+                 * alternate memory activity counter is not DRAM throughput. */
+                bool measured_pair=src==2 && grade==2 && n==1 && !external &&
+                    mixed_gpu>=80 && mixed_gpu<90 && avg_w>0 && 100L*avg_w<65L*limit &&
+                    100L*w<65L*limit && !held && !waiting && !fence.stage;
                 if(mode!=1 || mps!=1 || n>2 || loan || external==1 || !auto_mode ||
-                   !lab_busy_fit(grade,mixed_gpu,bw,src,avg_w,limit))
+                   (!measured_pair && !lab_busy_fit(grade,mixed_gpu,bw,src,avg_w,limit)))
                     LAB_DENY("load_gpu")
                 load_state=1;
             }
@@ -665,7 +717,13 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
             queue.demand>cap/2 && queue.demand<=cap && js->gres_per_node<queue.demand &&
             (shards+held+queue.demand>cap || shards+held+queue.demand+js->gres_per_node<=cap))
             bonus=3000.0;
-        double rank=bonus+300*space+250*power+2*(100-sm)+150*dram+100*host;
+        double resources=300*space+250*power+2*(100-sm)+150*dram+100*host;
+        double rank=bonus+resources;
+        /* Compare additional solo-equivalent work on compatible occupied
+         * cards. One percentage point outweighs hardware tie breakers.
+         * Stay below the idle-card bonus and outside reserved priorities. */
+        if(!mixed && !whole && n && claim<0 && grade>0 && delta>0)
+            rank=bonus+1000.0+4.0*delta+resources/400.0;
         /* A valid original-card retry outranks opportunistic packing
          * within its mode tier. The mixed-mode last tier still applies. */
         bool beneficiary=aged.mine[t] && aged.mine[t]==
@@ -684,12 +742,12 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
          * homogeneous placements. The normal load checks have already run. */
         if (pack) rank+=8000.0+(!fence.stage ? 4500.0 : 0.0)+2400.0*shards/cap;
         if (whole && job->job_id==fence.id) rank+=6000.0;
-        if(!mixed && !whole && n && claim<0 && !beneficiary) rank+=6.0*delta;
         if(lent){
             rank-=18000;
             info("lab-backfill job=%u owner=%u node=%s slot=%d limit=%u begin=%ld kind=aged",
                  job->job_id,aged.beneficiary[t],node,t,job->time_limit,(long)aged.loan_until[t]);
         }
+        if(quota) LAB_TRACE(" %d/%d:quota_surplus",t,physical)
         LAB_TRACE(" %d/%d:score=%.2f,free=%.3f,W=%d/%d,sm=%d,bw=%d,src=%d,cpu=%d,low=%d,retry=%d,mix=%d",t,physical,rank,space,w,limit,sm,bw,src,cpu,low,claim>=0,mixed)
         ranks[t]=rank;
         /* Mixed cards form the last tier even if packing or retry points

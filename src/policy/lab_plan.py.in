@@ -157,13 +157,13 @@ def tick_fit():
     context = (lines, read_json(HOME / 'whole.json'), read_json(HOME / 'aged.json'))
 
     @lru_cache(maxsize=None)
-    def fit(node, width, unit, mps, now, *, index=None, count_needed=1):
+    def fit(node, width, unit, mps, now, *, index=None, count_needed=1, pairs=()):
         return read_fit(node, width, unit, mps, now, index=index,
-                        count_needed=count_needed, context=context)
+                        count_needed=count_needed, context=context, pairs=pairs)
     return fit
 
 
-def read_fit(n, width, unit, mps, now, *, index=None, count_needed=1, context=None):
+def read_fit(n, width, unit, mps, now, *, index=None, count_needed=1, context=None, pairs=()):
     """Advisory only. Slurm repeats all admission, quota and GRES checks."""
     try:
         header, *rows = context[0](n) if context else (STATE / (n + '.slots')).read_text().splitlines()
@@ -217,6 +217,14 @@ def read_fit(n, width, unit, mps, now, *, index=None, count_needed=1, context=No
                 continue
             if num == 0 and mode == 0:
                 fit = max(fit, 3)
+            elif (pairs and count_needed == 1 and mps and num == 1 and mode == 1
+                  and sig and (i, sig) in pairs and not reserved[i]
+                  and 0 <= now - int(observed) <= 25 and len(rest) >= 13
+                  and rest[6] == 7 and 95 <= rest[11] <= 100 and external in (0, 2)
+                  and rest[5] == 1 and 0 <= rest[0] < 25 and 0 < watts * 100 < cap * 65):
+                # Between ordinary homogeneous sharing and mixed-mode fallback.
+                # The native picker repeats the checks against current allocations.
+                fit = 0.5
             elif (
                 mode in (1, 2, 3)
                 and num > 0
@@ -266,6 +274,29 @@ def advice(plan, now, data=None):
     return out
 
 
+def finish_candidates(plan, nodes, now, estimates, fit, disabled=()):
+    """Prefer a materially earlier finish only among verified, comparable targets."""
+    if len(nodes) < 2 or plan['whole'] or plan.get('gpus', 1) != 1:
+        return nodes
+    durations = {}
+    for node in nodes:
+        row = estimates.get(node, {})
+        if (row.get('grade') not in ('medium', 'high') or row.get('source') not in ('exact', 'repeat')
+                or type(row.get('seconds')) is not int or not 0 < row['seconds'] <= 30*86400):
+            return nodes
+        durations[node] = row['seconds']
+    ready = {n for n in nodes if n not in disabled and
+             fit(n, plan['widths'][n], plan['unit'], plan['mps'], now) >= 1}
+    if not ready:
+        return nodes
+    best = min(durations[n] for n in ready)
+    # Only add independently verified release estimates. Missing information
+    # leaves an unavailable but potentially fast host in contention.
+    finish = {n: cost + (0 if n in ready else estimates[n].get('wait_seconds', 0))
+              for n, cost in durations.items()}
+    return [n for n in nodes if finish[n] <= best + max(60, best * .15)]
+
+
 def select(
     plan, now, elapsed, *, current=None, disabled=(), pressure=None, estimates=None, fit=read_fit
 ):
@@ -278,7 +309,10 @@ def select(
         return list(options), next(iter(options.values()))
     by = groups(options)
     if len(by) == 1:
-        return list(options), next(iter(by))
+        nodes = list(options)
+        if not preferred and elapsed < 120:
+            nodes = finish_candidates(plan, nodes, now, estimates or {}, fit, disabled)
+        return nodes, next(iter(by))
 
     from functools import lru_cache
     @lru_cache(maxsize=None)
@@ -287,15 +321,18 @@ def select(
         avail = 0 if n in disabled else fit(n, options[n], plan['unit'], plan['mps'], now, **kw)
         loaded = bool((pressure or {}).get(n)) and options[n] * plan['unit'] < HARDWARE[n][0] / 2
         est = (estimates or {}).get(n, {})
-        runtime = est.get('seconds') if est.get('grade') in ('high', 'medium') else None
+        runtime = est.get('seconds') if (est.get('grade') in ('high', 'medium')
+                  and est.get('source') in ('exact','repeat')) else None
+        if runtime and not avail:
+            runtime += est.get('wait_seconds', 0)
         return (
             avail > 0,
             avail != MIXED_FIT,
             not loaded,
             avail,
             n == preferred,
-            options[n] == current,
             -runtime if runtime else -1e9,
+            options[n] == current,
             len(by[options[n]]),
             -options[n],
         )

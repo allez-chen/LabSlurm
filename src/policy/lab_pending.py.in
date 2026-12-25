@@ -16,6 +16,7 @@ import time
 
 import lab_plan as plan
 import lab_edit
+import lab_auto
 import lab_forecast as forecast
 from lab_wait_reason import RESOURCE_REASONS, normalize
 import lab_observations as obs
@@ -338,6 +339,10 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
             cards[node, idx] = dict(
                 curves=curves,
                 physical=int(gpu['index']),
+                clean=legacy == [] and seen == occupants,
+                reliable=all((forecasts or {}).get(j, {}).get('low_confidence') is False
+                             and ranked[j][1] for j in occupants),
+                sig=lab_auto.signature(occupants),
                 count=len(occupants),
                 used=used,
                 capacity=capacity,
@@ -643,8 +648,51 @@ def publish_pressure(rows, unit, now):
     obs.write(plan.HOME / 'pressure.json', dict(ts=now, nodes=rows))
 
 
+def pair_signals(job, item, now, published):
+    """A previous tick's hint is advisory and scoped to the signed pending attempt."""
+    result = {}
+    if not item['mps'] or item.get('gpus', 1) != 1 or ';LAB_AUTO=1;' not in job['tag']:
+        return result
+    for node in item['widths']:
+        path = ROOT / ('eff-' + job['id'] + '.' + node)
+        if path not in published:
+            continue
+        try:
+            stamp, submit, key, *slots = path.read_text().split()
+            if (not -3 <= now - int(stamp) <= 30 or int(submit) != job['start']
+                    or key != item['profile'] or ';LAB_KEY=' + key + ';' not in job['tag']
+                    or not 4 <= len(slots) <= 32):
+                continue
+            pairs = []
+            for i, slot in enumerate(slots):
+                sig, grade, delta = map(int, slot.split(':'))
+                if sig and grade == 2 and 15 <= delta <= 100:
+                    pairs.append((i, sig))
+            if pairs:
+                result[node] = tuple(pairs)
+        except (OSError, ValueError, KeyError):
+            continue
+    return result
+
+
+def finish_estimates(item, estimates, cards, now):
+    """Earliest shard release. Never infer zero queue time from missing cards."""
+    result = dict(estimates)
+    if item.get('gpus', 1) != 1 or item['whole']:
+        return result
+    for node, row in estimates.items():
+        width = item['widths'][node]
+        group = [c for (n, _), c in cards.items() if n == node]
+        if (len(group) == plan.NODE_GPUS.get(node) and group
+                and all(c['reliable'] and len(c['ready']) >= width for c in group)):
+            eta = min(c['ready'][width - 1] for c in group)
+            result[node] = dict(row, wait_seconds=max(0, eta - now))
+    return result
+
+
 def next_spec(job, item, now, press, disabled, estimates, fit=plan.read_fit):
-    if item is None or job['priority'] == 0 or now < job['start']:
+    if (item is None or job['priority'] == 0 or now < job['start']
+            or ';LAB_MODE=pin;' in job.get('tag', '')):
         return
     elapsed = now - job['start']
     if item['prefer'] and elapsed < item['wait']:
@@ -826,6 +874,18 @@ def audit_safe(*args):
         logging.exception('placement audit unavailable')
 
 
+def publish_quota(picks):
+    for n in plan.PART:
+        path = ROOT / ('quota.' + n)
+        if n not in picks:
+            path.unlink(missing_ok=True)
+            continue
+        with tempfile.NamedTemporaryFile(dir=ROOT, mode='w', delete=False) as f:
+            f.write(picks[n])
+            os.fchmod(f.fileno(), 0o644)
+        os.replace(f.name, path)
+
+
 def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
     jobs = query() if snapshot is None else list(pending(snapshot))
     press = pressure(jobs, unit, now)
@@ -845,6 +905,7 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
                     excluded.add(site)
     publish_pressure(press, unit, now)
     if not jobs:
+        publish_quota({})
         publish_whole({}, now)
         publish_shards({}, now)
         audit_safe(now, [], {}, {}, set(), {})
@@ -867,8 +928,7 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
     last = {k: t for k, t in last.items() if now - t < 90}
     estimates = plan.read_json(plan.HOME / 'duration.json')
     targets, aged, cards = {}, {}, {}
-    has_aged_shard = any(now - j['start'] >= SHARD_WAIT for j in jobs)
-    if resources and (has_aged_shard or any(j['width'] == 0 for j in jobs)):
+    if resources:
         from lab_job_events import gpu_retries
 
         held = gpu_retries(now).values()
@@ -892,7 +952,23 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
             logging.exception('Temporary lending disabled')
     publish_whole(targets, now)
     publish_shards(aged, now)
+    protected = set()
+    if not cards:
+        publish_quota({})
     if cards:
+        try:
+            # Fail closed when a pending allocation was not fully identified.
+            picks = {}
+            protected = {(r['node'], i) for r in aged.values()
+                         for i in r.get('indices', [r['index']])}
+            for n, group in targets.items():
+                protected.update((n, i) for i in plan.fence_indices(group))
+            if snapshot is not None and len(snapshot.splitlines()) == len(jobs):
+                picks = eff.surplus(now, jobs, resources[0], cards, used, protected, fit)
+            publish_quota(picks)
+        except Exception:
+            import logging
+            logging.exception('No additional quota, previous tickets expire in 20 seconds')
         try:
             replay=eff.placement(now,allowed,cards,targets,aged,resources[0],
                               resources[2],forecasts or {},fit)
@@ -909,6 +985,7 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
             logging.exception('Predictive placement unavailable, expiring old directives')
     audit_safe(now, jobs, targets, aged, disabled | excluded, cards)
     placement_fit = plan.tick_fit()
+    published = set(ROOT.glob("eff-*"))
     markers = lab_edit.pending_markers()
     lab_edit.reconcile_age(markers, jobs, secret, now, epoch)
     for job in sorted(jobs, key=lambda r: (-r['priority'], r['start'])):
@@ -919,7 +996,22 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
         if not item or item['unit'] != unit:
             continue
         j = job['id']
-        spec = next_spec(job, item, now, press, disabled, plan.advice(item, now, estimates), fit=placement_fit)
+        hints = {}
+        if resources and item['mps'] and item.get('gpus', 1) == 1:
+            current = resources[0].get(j, {})
+            if (current.get('auto') and current.get('submitted') == job['start']
+                    and current.get('key') == item.get('profile') and current.get('st') == 'PD'):
+                # Include other *authorized* width classes when computing the next
+                # tick's scores. Never expand actual Slurm partitions from a score.
+                current['eff_candidates'] = tuple(item['widths'])
+                if published:
+                    hints = pair_signals(job, item, now, published)
+
+        def fit_for_job(node, *args, **kwargs):
+            return placement_fit(node, *args, pairs=hints.get(node, ()), **kwargs)
+
+        advice = finish_estimates(item, plan.advice(item, now, estimates), cards, now)
+        spec = next_spec(job, item, now, press, disabled, advice, fit=fit_for_job)
         if not spec or j in last:
             continue
         # During failover a new controller may not have accepted its
@@ -942,3 +1034,5 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
         decisions.append(dict(job=j, result=result, spec=spec))
         print('lab-plan', j, result, *spec, flush=True)
     obs.write(plan.HOME / 'decisions.json', dict(ts=now, last=last, changes=decisions))
+    if cards:
+        return allowed, cards, protected, placement_fit
