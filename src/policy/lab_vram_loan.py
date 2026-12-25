@@ -13,6 +13,8 @@ MAX_SHARDS = Path('/etc/slurm/lab-vram-loans.max-shards')
 TAG = re.compile(
     r'lv[12]:([1-9]\d{0,8}):(\d{10}):([A-Za-z0-9_.-]{1,71}):(\d{1,2}):(\d{1,2}):(\d{1,10}):(\d{10})'
 )
+COOLDOWN = 60
+EXPIRED = re.compile(r'lv-expired:([1-9][0-9]{0,8}):([0-9]{10}):([0-9]{10})')
 BOOST = -20000
 HARD_FREE = 100 * 1024**2
 
@@ -64,6 +66,16 @@ def parse(j, tag):
             physical=width - borrowed,
             until=int(m[7]),
         )
+
+
+def loan_ready(j, submitted, marker, now):
+    """An expired marker permits re-evaluation only. It never grants a loan."""
+    if marker in ('', '(null)', 'lv-expired'):
+        # Pre-0.8.2 expiries carry no timestamp. Do not bulk edit the queue.
+        return True
+    m = EXPIRED.fullmatch(marker)
+    return bool(m and m[1] == j and int(m[2]) == submitted
+                and 0 < submitted < int(m[3]) <= now)
 
 
 def live_limit():
@@ -142,7 +154,8 @@ def recover(j, st, restarts, tag, loan, now, events, packet=None, pending=None):
     if st == 'PD' and not restarts and now > loan['until']:
         # Gracefully undo any offer that did not actually start.
         if tokens().get(j) == (st, restarts, tag):
-            update(j, *parts, 'Gres=shard:' + str(width), 'AdminComment=lv-expired')
+            marker = f"lv-expired:{j}:{loan['submit']}:{int(now) + COOLDOWN}"
+            update(j, *parts, 'Gres=shard:' + str(width), 'AdminComment=' + marker)
         return
     if st == 'PD' and restarts == 1:
         if tokens().get(j) != (st, restarts, tag):
@@ -216,14 +229,16 @@ def eligible(row, req, live, report, status, since, now, *, limit=1):
     if (
         not v.get('auto')
         or (v.get('vram', 0) + 3) // 4 != req['width']
-        or status.get(j) not in [('PD', 0, '(null)'), ('PD', 0, '')]
+        or status.get(j, ())[:2] != ('PD', 0)
+        or not loan_ready(j, req['start'], status[j][2], now)
     ):
         return False
     for peer in row['members']:
         resident = report['active'].get(peer, {})
         p = live.get(peer, {})
         if (
-            status.get(peer) not in [('R', 0, '(null)'), ('R', 0, '')]
+            status.get(peer, ())[:2] != ('R', 0)
+            or not loan_ready(peer, p.get('submitted'), status[peer][2], now)
             or not 0 < p.get('submitted', 0) <= p.get('start', 0)
             or p.get('st') != 'R'
             or p.get('start') != resident.get('start')
@@ -288,6 +303,14 @@ def dispatch(now, pending, live, report, ram, queue, replay):
         n, j = row['node'], req['id']
         if req['reason'] not in pending.RESOURCE_REASONS:
             continue
+        # Reject unavailable layouts before reading signed plans or issuing
+        # per-job RPCs. Many legacy expiries can become eligible at once.
+        borrowed = required_shards(row)
+        physical = req['width'] - borrowed
+        if (physical < 1 or not 0 <= time.time() - now <= 10
+                or pending.plan.read_fit(n, physical, 4, True, now, index=row['slot']) <= 0):
+            continue
+        req = dict(req, loan_marker=status[j][2])
         item = pending.loan_plan(req, key)
         if (
             not item
@@ -309,10 +332,6 @@ def dispatch(now, pending, live, report, ram, queue, replay):
             or 'Nice=0 ' not in detail
             or tokens().get(j) != status[j]
         ):
-            continue
-        borrowed = required_shards(row)
-        physical = req['width'] - borrowed
-        if physical < 1 or pending.plan.read_fit(n, physical, 4, True, now, index=row['slot']) <= 0:
             continue
         if not 0 <= time.time() - now <= 10:
             break

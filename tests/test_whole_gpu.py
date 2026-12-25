@@ -316,11 +316,28 @@ class Whole(unittest.TestCase):
             p.write_bytes(script)
             self.assertIsNone(pending.read_plan(job,b'key'))
             self.assertEqual(pending.loan_plan(job,b'key')['widths'],{'gpub':2})
+            with patch.object(pending.lab_edit, 'admin', return_value='lv-expired'):
+                self.assertEqual(pending.loan_plan(job,b'key')['widths'],{'gpub':2})
+                self.assertIsNone(pending.loan_plan(job,b'wrong'))
+            marker = f"lv-expired:42:{job['start']}:{NOW}"
+            with patch.object(pending.lab_edit,'admin',return_value=marker):
+                with patch.object(pending.time,'time',return_value=NOW-1):
+                    self.assertIsNone(pending.loan_plan(job,b'key'))
+                with patch.object(pending.time,'time',return_value=NOW):
+                    self.assertEqual(pending.loan_plan(job,b'key')['widths'],{'gpub':2})
             self.assertIsNone(pending.loan_plan(job,b'wrong'))
             self.assertIsNone(pending.loan_plan(dict(job,width=3),b'key'))
             self.assertIsNone(pending.loan_plan(dict(job,reason='Dependency'),b'key'))
             p.write_bytes(script.replace(b'\nexec ',b'\n# lab-placement-v1 invalid\nexec '))
             self.assertIsNone(pending.loan_plan(job,b'key'))
+
+    def test_reoffer_does_not_override_racing_admin(self):
+        job = dict(self.job, owner='x', tag='comment', loan_marker='lv-expired')
+        with patch.object(pending, 'query', return_value=[job]), patch.object(
+                pending.lab_edit, 'admin', return_value='maintenance'), patch.object(
+                    pending.subprocess, 'run') as rpc:
+            self.assertEqual(pending._amend(job, ['Gres=shard:1'], b'key', {}, 0), 'changed')
+            rpc.assert_not_called()
 
     def test_equal_shares_wait_atomically(self):
         import lab_efficiency as efficiency

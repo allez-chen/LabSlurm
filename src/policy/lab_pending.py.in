@@ -188,7 +188,8 @@ def loan_plan(row, secret):
             hmac.new(secret, m[1], hashlib.sha256).hexdigest(), m[2].decode()
         ):
             return None
-        if lab_edit.admin(j) not in ('', '(null)'):
+        from lab_vram_loan import loan_ready
+        if not loan_ready(j, row['start'], lab_edit.admin(j), time.time()):
             return None
         return dict(
             widths=dict.fromkeys(row['nodes'], width),
@@ -702,6 +703,10 @@ def _amend(job, spec, secret, submitted_plan, retries):
     if len(fresh) != 1 or any(
         fresh[0][k] != job[k] for k in ('id', 'start', 'owner', 'tag', 'width', 'nodes')
     ):
+        return 'changed'
+    # Under the pending-edit lock, never overwrite a newer administrative
+    # reservation or another loan, even if the placement itself is unchanged.
+    if 'loan_marker' in job and lab_edit.admin(job['id']) != job['loan_marker']:
         return 'changed'
     verify = loan_plan if submitted_plan.get('static_mac') else read_plan
     if fresh[0]['priority'] == 0 or verify(fresh[0], secret) != submitted_plan:

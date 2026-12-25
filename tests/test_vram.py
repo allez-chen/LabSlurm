@@ -143,6 +143,31 @@ class RealLoans(unittest.TestCase):
             l.recover('27','F',1,self.tag,grant,1700002001,[('27',1700002000,'diag:1700000120:gpu_oom')])
             call.assert_not_called()
 
+    def test_expired_offer_cools_and_never_grants(self):
+        from unittest.mock import patch
+        l = self.loan
+        for prefix in ('lv1', 'lv2'):
+            tag = self.tag.replace('lv1', prefix)
+            grant = l.parse('27', tag)
+            with patch.object(l, 'tokens', return_value={'27': ('PD', 0, tag)}), patch.object(l, 'update') as call:
+                l.recover('27', 'PD', 0, tag, grant, grant['until'], [])
+                call.assert_not_called()
+                now = grant['until'] + 1
+                l.recover('27', 'PD', 0, tag, grant, now, [])
+                marker = 'lv-expired:27:1700000000:1700000191'
+                call.assert_called_once_with('27', 'Gres=shard:3', 'AdminComment=' + marker)
+                self.assertIsNone(l.parse('27', marker))
+                self.assertFalse(l.loan_ready('27', grant['submit'], marker, now + 59))
+                self.assertTrue(l.loan_ready('27', grant['submit'], marker, now + 60))
+                self.assertFalse(l.loan_ready('28', grant['submit'], marker, now + 60))
+                self.assertFalse(l.loan_ready('27', grant['submit'] + 1, marker, now + 60))
+
+    def test_reoffer_marker_scope(self):
+        for t in ('lv-retry:27', 'lv-expired:', 'lv-expired:27', 'lv-expired.extra',
+                  self.tag, 'admin', 'lv-expired:27:1700000000:1600000000'):
+            self.assertFalse(self.loan.loan_ready('27', 1700000000, t, 1700000555))
+        self.assertTrue(self.loan.loan_ready('27', 1700000000, 'lv-expired', 1700000555))
+
     def test_admit_and_deny(self):
         row = dict(reasons=[],request=12288,reserved=24576,capacity=32607,
                    worst_free=4096,samples=301,members=['31'],node='gpua')
@@ -153,6 +178,17 @@ class RealLoans(unittest.TestCase):
         def ok(t=1100, **changes):
             return self.loan.eligible(dict(row,**changes), req, live, report, self.jobs, 100, t)
         self.assertTrue(ok())
+        self.jobs['27']=('PD',0,'lv-expired')
+        self.assertTrue(ok())
+        self.assertFalse(ok(worst_free=4095))
+        self.jobs['27']=('PD',1,'lv-expired')
+        self.assertFalse(ok())
+        self.jobs['27']=('PD',0,'(null)')
+        self.jobs['31']=('R',0,'lv-expired')
+        self.assertTrue(ok())
+        self.jobs['31']=('R',0,self.tag)
+        self.assertFalse(ok())
+        self.jobs['31']=('R',0,'(null)')
         resident=report['active']['31']
         resident['last']=1099
         self.assertFalse(ok(1099))
@@ -320,3 +356,13 @@ class RealLoans(unittest.TestCase):
             token=spec[-1].split('=',1)[1]
             self.assertEqual(l.parse('27',token)['borrowed'],2)
             self.assertEqual(l.parse('27',token)['width'],3)
+
+            for marker, ok in [('lv-expired', True), ('lv-retry:27', False),
+                               ('lv-expired:27:1700000000:1700002001', False),
+                               ('lv-expired:27:1700000000:1700002000', True)]:
+                pending.amend.reset_mock()
+                self.jobs['27']=('PD',0,marker)
+                l.dispatch(*args)
+                self.assertEqual(pending.amend.call_count, int(ok))
+                if ok:
+                    self.assertEqual(pending.amend.call_args.args[0]['loan_marker'], marker)
