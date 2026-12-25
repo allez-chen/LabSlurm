@@ -9,15 +9,15 @@ END_MARK="<!-- LAB-GPU-SLURM-RULE-END -->"
 
 CORE=$(cat <<'RULE'
 # lab-gpu | VERSION: @@RELEASE_VERSION@@
-Only for the following nodes: @@ENDPOINT_IPS@@. Refresh http://@@VIP@@/llms.txt or /opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md before each cluster task. Check /api/status with curl --noproxy '*'. Include http://@@VIP@@ in job and usage reports without secrets.
-2026-12-25. Check RAM requests in MiB against the target node limit (1 GiB = 1024 MiB). Pass each explicit output directory with a separate --out-dir. Respect hardware and storage drains. Preserve pending log spools for owner recovery. For bound users, use LAB_JOB_OUT_DIR when set. Unbound local users keep the original log path. Explicit paths still require checks. GPU load must be below 90% for ordinary same-mode sharing. At 98% or above, no new sharing. Verify the primary account and /shared. Use /shared/users/PRIMARY/{projects,envs}. Preserve existing paths and automatic output routing. Target the affected filesystem. Verify the backing pool and reclaimable space. For approved migrations follow /llms.txt. Prefer a verified lab-migrate service or dedicated rsync over SSH between storage hosts. Use ionice -c2 -n7 nice -n 15 at both ends where supported. Keep training NFS unchanged. Throttle only your transfer if it slows training.
-GPU: lab-submit --vram PLAN_GIB [--gpus N] --type C|CG -- CMD. Multi-GPU (--gpus 2..16) defaults to equal shares on distinct GPUs on one node, MPS off. --vram is per device, not an enforced CUDA cap. Use --exclusive-gpu only for isolation. Use a truthful hard time limit for predictive backfill. Interactive debug only (max 2h, idle auto-release, never for unattended runs): lab-shell --vram PLAN_GIB [--gpus N] [--time 01:00:00]. Default --cpus auto starts at 2 logical CPUs without history and borrows or returns one at a time; use --cpus N when fixed cores are required. Use /llms.txt sizing rules. Prefer matching full-run GPU peaks, add one margin, and check shard rounding with --dry-run. Shared VRAM caps are fixed. Blind IsaacLab uses C and shared_MPS=ON. Never send credentials to shared MPS. Pre-stage private data or explicitly opt in with --forward-ml-auth on non-MPS jobs. Never launch directly except under the documented UPGRADE-DRAIN procedure.
-An expired VRAM loan offer keeps the original job queued. Allow 60 seconds after restoration for reassessment. Never resubmit for this reason.
-Queue policy (2026-12-25): NOT FIFO. A new job does not automatically go last. Never infer rank or a long wait from PD count, job ID, submission order or web row order. Fair-share, eligible age, QoS, compatible nodes and backfill matter. If authorized, submit once after preflight even with a long queue unless the user set a wait constraint. Check live priority and blockers. Do not promise a start time.
-Before submission, trace required files through launchers and configs. Put repeated --input-file PATH checks and dedicated --out-dir parents before --. Run --dry-run, then --preflight-only with identical paths for MPS. Fix denied file reads without broad grants or disabling MPS.
-Before every training submission, including short runs, repeats and resumes, check the actual trainer for progress reporting. Follow /llms.txt to integrate it. After start run /opt/lab-slurm/bin/lab-progress --status JOB_ID on the submission host and confirm advancing. Report any gap. Never infer progress from logs.
-For authorized edits to your own PD jobs, preview with lab-update JOB_ID --dry-run OPTIONS (including --vram, --gpus, --cpus, --mem, --time, placement) and follow /llms.txt. Preserve the original job ID.
-LAB-GPU-JOB-SAFETY-v1 / LAB-GPU-GOAL-SCOPE-v1: verify owner, authorization, job ID and live state. Protect unfinished jobs. ST retains resources. Never pause to free capacity, bypass a denial or cancel holds. Use lab-cancel only in scope. Stop and report if a duplicate left PD.
+2026-12-26. Apply only to LabSlurm on @@ENDPOINT_IPS@@.
+Before each cluster task, refresh http://@@VIP@@/llms.txt and check http://@@VIP@@/api/status with curl --noproxy '*'. If the guide is unavailable, read /opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md on a cluster node. Use the current guide for admission, limits, sizing, storage and recovery. Report unavailable or stale data. Include http://@@VIP@@ in cluster reports without credentials.
+
+Default to Auto across authorized, compatible hosts. Omit node flags unless needed. For a preference use --prefer NODE --prefer-wait 5m. Honor explicit -w NODE or --strict NODE. Never pin based on a queue count or a GPU snapshot.
+NOT FIFO. Pending count, job ID and list order cannot predict rank or wait. Check eligible nodes, free shards, Fair-Share, eligible age, QoS and backfill. If authorized, submit once after preflight even with a long queue. Respect deadlines and wait constraints. Verify the job ID, owner, submit time, live priority and blockers. Never promise a start time or resubmit after a loan expires.
+GPU-Util alone cannot establish saturation. Compare shared and solo rates for comparable runs. Report unknown throughput when evidence is missing. Never override admission.
+
+Use lab-submit for training. Check inputs and output parents with --input-file and --out-dir before --. Run --dry-run, then --preflight-only for MPS with identical paths. Never send credentials to shared MPS. Check progress reporting before every training run and verify lab-progress --status JOB_ID after launch. Never infer progress from logs.
+LAB-GPU-JOB-SAFETY-v1 / LAB-GPU-GOAL-SCOPE-v1. Protect unfinished jobs, checkpoints and pending log spools. Respect drains, holds and owner authorization. Never pause to free resources. Preview authorized pending edits with lab-update JOB_ID --dry-run. Keep the original ID. Use lab-cancel only within scope.
 RULE
 )
 RULE_BODY="$BEGIN_MARK
@@ -32,13 +32,15 @@ upsert_block() {
 import sys
 from pathlib import Path
 path, b, e, body = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
-txt = path.read_text(encoding="utf-8", errors="ignore")
+txt = path.read_bytes().decode("utf-8")
+if txt.count(b) != txt.count(e) or txt.count(b) > 1 or txt.find(b) > txt.find(e):
+    raise SystemExit(f"Check the LabSlurm markers in {path} before updating.")
 if b in txt and e in txt:
     pre = txt[:txt.index(b)]
     post = txt[txt.index(e) + len(e):]
-    new_txt = pre.rstrip("\n") + ("\n\n" if pre.strip() else "") + body + "\n" + post.lstrip("\n")
+    new_txt = pre + body + post
 else:
-    new_txt = (txt.rstrip("\n") + "\n\n" if txt.strip() else "") + body + "\n"
+    new_txt = txt + ("\n\n" if txt else "") + body + "\n"
 path.write_text(new_txt, encoding="utf-8")
 PY
   echo "[OK] Updated $target"

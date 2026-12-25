@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 import time
 import tempfile
 from types import SimpleNamespace as NS
@@ -137,6 +138,57 @@ class Web(unittest.TestCase):
                 for invalid in ('V1.2', 'V1.2.3<script>', 'V1.2.3\nV2.3.4', '无效'):
                     marker.write_text(invalid)
                     self.assertEqual(d.installed_version(), 'dev')
+
+    def test_placement_and_performance_guidance(self):
+        source = here / 'source'
+        brief = (source / 'AGENTS.md').read_text()
+        guide = (source / 'AGENT_SLURM_GUIDE.md').read_text()
+        manual = (source / 'README_SLURM.md').read_text()
+        for text in (brief, guide, manual):
+            for token in ('2026-12-26', '/llms.txt', '/api/status', '--prefer-wait 5m',
+                          '--strict', '-w ', 'GPU-Util'):
+                self.assertIn(token, text)
+        for text in (brief, guide):
+            for token in ('Default to Auto', 'submit once after preflight', 'shared and solo',
+                          'Before each cluster task', 'Never infer progress' if text == brief
+                          else 'Do not read training logs'):
+                self.assertIn(token, text)
+        for threshold in ('90%', '98%'):
+            self.assertNotIn(threshold, brief)
+            self.assertIn(threshold, guide)
+        self.assertIn('lab-update JOB_ID --dry-run --auto', guide)
+        self.assertIn('lab-update 1234 --dry-run --auto', manual)
+
+    def test_personal_prompt_upgrade(self):
+        source = here / 'source'
+        brief = (source / 'AGENTS.md').read_text().strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            files = [root / rel for rel in ('.claude/CLAUDE.md', '.codex/AGENTS.md',
+                     '.gemini/config/rules/lab-gpu-slurm.md', '.cursor/rules/lab-gpu-slurm.mdc')]
+            (root / '.cursor').mkdir()
+            for path in files[:2]:
+                path.parent.mkdir()
+            pre, post = b'personal rules\r\n', b'\n\nkeep this too\n'
+            files[0].write_bytes(pre + b'<!-- LAB-GPU-SLURM-RULE-BEGIN -->\nold\n'
+                                 b'<!-- LAB-GPU-SLURM-RULE-END -->' + post)
+            files[1].write_bytes(pre)
+            def install():
+                return subprocess.run(['bash', str(source / 'install-ai-rule.sh')],
+                                      env=dict(os.environ, HOME=tmp), capture_output=True)
+            self.assertEqual(install().returncode, 0)
+            first = [f.read_bytes() for f in files]
+            self.assertTrue(first[0].startswith(pre) and first[0].endswith(post))
+            self.assertTrue(first[1].startswith(pre))
+            self.assertNotIn(b'\nold\n', first[0])
+            self.assertEqual(install().returncode, 0)
+            self.assertEqual(first, [f.read_bytes() for f in files])
+            for f in files:
+                self.assertEqual(f.read_text().count(brief), 1)
+            broken = pre + b'<!-- LAB-GPU-SLURM-RULE-BEGIN -->'
+            files[0].write_bytes(broken)
+            self.assertNotEqual(install().returncode, 0)
+            self.assertEqual(files[0].read_bytes(), broken)
 
     def test_queue_guidance(self):
         source = here / "source"
