@@ -2669,5 +2669,27 @@
     "path": "/opt/lab-slurm/bin/lab_efficiency.py",
     "source": "src/policy/lab_efficiency.py",
     "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-orphan-recovery.service",
+    "source": "systemd/lab-orphan-recovery.service.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/etc/systemd/system/lab-orphan-recovery.timer",
+    "source": "systemd/lab-orphan-recovery.timer",
+    "mode": "0o644"
   }
 ]

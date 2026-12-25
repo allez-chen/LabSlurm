@@ -483,6 +483,7 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
         return 1
     payload = {
         "storage_hosts": storage,
+        "storage_paths": req.get("storage_paths", []),
         "gpu_count": gpus_i,
         "multi_widths": (req["placement"]["widths"] if gpus_i > 1 and gres_s.startswith("shard:") else {}),
         "check_nccl": req.get('check_nccl') is True and gpus_i > 1,

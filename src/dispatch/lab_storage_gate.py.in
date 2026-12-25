@@ -1,5 +1,6 @@
 """Admission for declared shared paths, without opening user files as root."""
 import os
+from pathlib import Path
 import secrets
 import socket
 import struct
@@ -25,13 +26,17 @@ def hosts(cwd, paths):
     return result
 
 
-def dependencies(req):
+def paths(req):
     extra = req.get('storage_paths', [])
     if not isinstance(extra,list) or len(extra)>512:
         raise ValueError('invalid dependency manifest')
     args = [a.split('=',1)[-1] for a in req['cmd'] if isinstance(a,str)]
     paths = [v for v in args if v.startswith(('/', './','../'))]
-    return hosts(req['cwd'], [req.get('output') or '', *extra, *paths])
+    return [req.get('output') or '', *extra, *paths]
+
+
+def dependencies(req):
+    return hosts(req['cwd'], paths(req))
 
 
 def nfs_ready(ip):
@@ -65,8 +70,77 @@ def unavailable(nodes, probe=True):
         states = drain.read_nodes()
         for host in sorted(nodes):
             flags, reason = states[host]
-            if drain.storage_blocked(flags, reason) or (probe and not nfs_ready(IP[host])):
+            if (drain.storage_blocked(flags, reason) or not drain.node_ready(host, storage_only=True)
+                    or (probe and not nfs_ready(IP[host]))):
                 return True
     except (KeyError, RuntimeError, OSError, EOFError, ValueError, subprocess.SubprocessError):
         return True
     return False
+
+
+class StorageUnavailable(RuntimeError):
+    """Transient storage faults must not fall through to a different log path."""
+
+
+def resolved_hosts(paths, local):
+    """Run only after dropping credentials. Include the actual bind/NFS target."""
+    if os.geteuid() == 0:
+        raise PermissionError('resolve shared paths only as the target user')
+    actual = set()
+    for raw in paths:
+        if not raw:
+            continue
+        # New output leaves may not exist. Resolve the nearest existing
+        # parent strictly, without hiding EIO, permission errors or loops.
+        path = Path(raw).absolute()
+        try:
+            while True:
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    if path.parent == path:
+                        raise
+                    path = path.parent
+                    continue
+                actual.add(str(path.resolve(strict=True)))
+                break
+        except (OSError, RuntimeError) as exc:
+            raise StorageUnavailable('cannot resolve storage path') from exc
+    mounts = {}
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        left, right = line.split(' - ', 1)
+        mount = left.split()[4].replace(r'\040', ' ')
+        fs, source = right.split()[:2]
+        if fs != 'autofs':
+            mounts[mount] = (fs, source)
+    peers = {addr: node for node, addr in IP.items()}
+    targets = set()
+    for name in actual:
+        path = Path(name)
+        root = next((r for r in ROOTS if name == r or name.startswith(r + '/')), None)
+        if root and root not in mounts:
+            raise StorageUnavailable('required storage mount is absent')
+        for base in (path, *path.parents):
+            record = mounts.get(str(base))
+            if not record:
+                continue
+            fs, source = record
+            if fs in ('nfs', 'nfs4'):
+                peer = peers.get(source.partition(':')[0])
+                if peer:
+                    if root and peer != ROOTS[root]:
+                        raise StorageUnavailable('storage endpoint mismatch')
+                    targets.add(peer)
+                elif root:
+                    raise StorageUnavailable('unrecognized storage endpoint')
+            elif root and (local != ROOTS[root] or fs not in ('ext4', 'xfs', 'btrfs')):
+                raise StorageUnavailable('unexpected storage mount')
+            if root:
+                targets.add(ROOTS[root])
+            break
+    return targets
+
+
+def verify_routes(paths, local):
+    if unavailable(resolved_hosts(paths, local)):
+        raise StorageUnavailable('routed storage is unavailable')

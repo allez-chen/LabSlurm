@@ -1,10 +1,11 @@
 #!/usr/bin/python3
-"""Local disk policy and orphaned job-cache janitor. No changes without --apply. Units are decimal GB."""
+"""Local disk policy and orphaned job-cache janitor. Changes require --apply or --cleanup. Units are decimal GB."""
 import argparse
 import json
 import os
 from pathlib import Path
 import re
+import pwd
 import shutil
 import stat
 import subprocess
@@ -19,8 +20,7 @@ MPS_UID = @@MPS_UID@@
 SCTL = "/opt/lab-slurm/25.11.9/bin/scontrol"
 LOG_CACHE_BIN = "/usr/libexec/lab-fast-logs/lab_log_cache.py"
 REPORT = Path("/run/lab-storage-guard/status.json")
-TAG = "lab_storage_low_"
-ORPHAN_GRACE_SECONDS = 900
+ORPHAN_GRACE_SECONDS = 2 * 3600
 _RE_JOB_CGROUP = re.compile(r"^job_([1-9][0-9]{0,8})$")
 _RE_LOG_SPOOL = re.compile(r"^lab-log-([1-9][0-9]{0,8})-[a-z0-9_]+$")
 _RE_TMP_CACHE = re.compile(r"^lab-cache-([1-9][0-9]{0,8})-[A-Za-z0-9_]+$")
@@ -65,6 +65,11 @@ def active_local_jobs(cg_root=Path("/sys/fs/cgroup")):
     if not cg_root.is_dir():
         return None
     active = set()
+    if cg_root == Path('/sys/fs/cgroup') and not any(
+        (cg_root / sub).is_dir() for sub in (
+            'system.slice/slurmstepd.scope', 'system.slice/slurmd.service',
+            'memory/slurm', 'slurm')):
+        return None
     for pat in (
         "system.slice/slurmstepd.scope/job_*",
         "system.slice/slurmd.service/job_*",
@@ -91,14 +96,18 @@ def _run_as_owner(uid, gid, fn):
     pid = os.fork()
     if pid == 0:
         try:
-            os.setgroups([])
+            # Never adopt a group supplied by the directory metadata.
+            account = pwd.getpwuid(uid)
+            gid = account.pw_gid
+            os.initgroups(account.pw_name, gid)
             os.setresgid(gid, gid, gid)
             os.setresuid(uid, uid, uid)
             if os.getuid() != uid or os.geteuid() != uid:
                 os._exit(1)
             fn()
             os._exit(0)
-        except BaseException:
+        except BaseException as exc:
+            print('orphan retained', type(exc).__name__, flush=True)
             os._exit(1)
     _, status = os.waitpid(pid, 0)
     return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
@@ -109,8 +118,17 @@ def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, 
     now = time.time() if now is None else now
     active = active_local_jobs(cg_root)
     if active is None:
-        return {"logs_recovered": 0, "caches_removed": 0}
+        raise RuntimeError("cannot verify active job cgroups")
+    failures = 0
     if roots is None:
+        # An incomplete Slurm view must never be interpreted as an empty host.
+        queue = subprocess.check_output(
+            [str(Path(SCTL).with_name("squeue")), "-ah", "-w", node, "-o", "%i"],
+            text=True, timeout=6)
+        for jid in queue.split():
+            if not jid.isdigit():
+                raise RuntimeError("ambiguous job id, skipping cleanup")
+            active.add(jid)
         user_root = USER_ROOTS.get(node, NODES[node][1])
         roots = (
             Path("/var/tmp"),
@@ -121,6 +139,15 @@ def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, 
     var_tmp, tmp_dir, *mps_bases = roots
     recovered = 0
     removed = 0
+
+    def unchanged(path, before, jid):
+        current = path.lstat()
+        groups = active_local_jobs(cg_root)
+        if (groups is None or jid in groups or path.resolve(strict=True) != path
+                or not os.path.samestat(before, current) or current.st_uid != os.geteuid()
+                or current.st_ctime_ns != before.st_ctime_ns or current.st_mode & 0o077
+                or now - current.st_mtime < ORPHAN_GRACE_SECONDS):
+            raise RuntimeError("candidate changed")
 
     if var_tmp.is_dir() and not var_tmp.is_symlink():
         for entry in var_tmp.iterdir():
@@ -139,7 +166,8 @@ def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, 
             ):
                 continue
 
-            def _do_recover(target=entry):
+            def _do_recover(target=entry, before=st, jid=m[1]):
+                unchanged(target, before, jid)
                 if recover_fn is not None:
                     recover_fn(target)
                 else:
@@ -153,13 +181,15 @@ def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, 
 
             if _run_as_owner(st.st_uid, st.st_gid, _do_recover):
                 recovered += 1
+            else:
+                failures += 1
 
     candidates = []
     if tmp_dir.is_dir() and not tmp_dir.is_symlink():
         for entry in tmp_dir.iterdir():
             m = _RE_TMP_CACHE.fullmatch(entry.name)
             if m and m.group(1) not in active:
-                candidates.append(entry)
+                candidates.append((entry, m[1]))
     for mps_base in mps_bases:
         if not mps_base.is_dir() or mps_base.is_symlink():
             continue
@@ -169,9 +199,9 @@ def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, 
             for entry in user_dir.iterdir():
                 m = _RE_MPS_HOME.fullmatch(entry.name)
                 if m and m.group(1) not in active:
-                    candidates.append(entry)
+                    candidates.append((entry, m[1]))
 
-    for entry in candidates:
+    for entry, jid in candidates:
         try:
             st = entry.lstat()
         except OSError:
@@ -182,50 +212,26 @@ def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, 
             or now - st.st_mtime < ORPHAN_GRACE_SECONDS
         ):
             continue
-        if _run_as_owner(st.st_uid, st.st_gid, lambda p=entry: shutil.rmtree(p)):
+        if st.st_mode & 0o077 or not shutil.rmtree.avoids_symlink_attacks:
+            continue
+
+        def remove_cache(path=entry, before=st, ident=jid):
+            unchanged(path, before, ident)
+            shutil.rmtree(path)
+
+        if _run_as_owner(st.st_uid, st.st_gid, remove_cache):
             removed += 1
-    return {"logs_recovered": recovered, "caches_removed": removed}
-
-
-def ctl(*args):
-    return subprocess.check_output([SCTL, *args], text=True, timeout=8)
-
-
-def current(node):
-    line = ctl("show", "node", node, "-o")
-    if not line.startswith("NodeName=" + node + " "):
-        raise ValueError("wrong node")
-    state = re.search(r"\bState=(\S+)", line).group(1)
-    reason = line.partition(" Reason=")[2].split(" [")[0].strip()
-    return state, reason
-
-
-def action(disks, state, reason):
-    flags = set(state.split("+"))
-    if flags - {"IDLE", "MIXED", "ALLOCATED", "COMPLETING", "DRAIN"}:
-        return ()
-    if not flags.intersection({"IDLE", "MIXED", "ALLOCATED"}):
-        return ()
-    blocked = [k for k, v in disks.items() if v["level"] == "block"]
-    if blocked:
-        if "DRAIN" in flags or reason not in ("", "None", "(null)"):
-            return ()
-        return ("State=DRAIN", "Reason=" + TAG + "_".join(blocked))
-    if (
-        "DRAIN" in flags
-        and re.fullmatch(TAG + r"(system|data|shared)(_(system|data|shared))*", reason)
-        and all(x["level"] in ("ok", "warn") for x in disks.values())
-    ):
-        return ("State=UNDRAIN",)
-    return ()
+        else:
+            failures += 1
+    counts = {"logs_recovered": recovered, "caches_removed": removed}
+    if failures:
+        print(json.dumps(dict(counts, retained=failures)), flush=True)
+        raise RuntimeError("incomplete orphan recovery")
+    return counts
 
 
 def apply(report):
     node = report["node"]
-    try:
-        cleanup_orphans(node)
-    except Exception:
-        pass
     disks = report["disks"]
     try:
         prev = json.loads(REPORT.read_text())["disks"]
@@ -238,22 +244,20 @@ def apply(report):
     for key, d in disks.items():
         if d["level"] != prev.get(key, {}).get("level"):
             print(node, key, d, flush=True)
-    cmd = action(disks, *current(node))
-    if cmd and cmd == action(disks, *current(node)):
-        print(node, cmd, flush=True)
-        ctl("update", "NodeName=" + node, *cmd)
-        state, reason = current(node)
-        if ("DRAIN" in state.split("+")) != (cmd[0] == "State=DRAIN"):
-            raise RuntimeError("state change not confirmed: " + state + " " + reason)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("node", choices=NODES)
-    parser.add_argument("--apply", action="store_true")
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--apply", action="store_true")
+    choice.add_argument("--cleanup", action="store_true")
     args = parser.parse_args()
-    report = measure(args.node)
-    if args.apply:
-        apply(report)
+    if args.cleanup:
+        if os.geteuid() != 0:
+            raise SystemExit("cleanup requires the dedicated service")
+        print(json.dumps(cleanup_orphans(args.node)))
+    elif args.apply:
+        apply(measure(args.node))
     else:
-        print(json.dumps(report))
+        print(json.dumps(measure(args.node)))

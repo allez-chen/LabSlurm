@@ -1,0 +1,21 @@
+[Unit]
+Description=Recover inactive LabSlurm log spools and private caches as their owner
+After=slurmd.service network-online.target
+Requisite=slurmd.service
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 -ISB /usr/local/lib/lab-storage-guard/guard.py @@LOCAL_NODE@@ --cleanup
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+UMask=0077
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+TimeoutStartSec=10min

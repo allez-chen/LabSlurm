@@ -30,7 +30,10 @@ class Whole(unittest.TestCase):
         self.devices = {}
         self.alloc = {}
         for n in ('gpub', 'gpua'):
-            self.devices[n] = dict(probe_ok=True, apps_query_ok=True, timestamp=NOW,
+            self.devices[n] = dict(node=n, guard=dict(node=n, timestamp=NOW, clear=True, gpu_ok=True),
+                                   storage=dict(node=n, timestamp=NOW, disks={
+                                       k: dict(level='ok') for k in ('system','data','shared')}),
+                                   probe_ok=True, apps_query_ok=True, timestamp=NOW,
                                    data_timestamp=NOW, gpus=[])
             for i, minutes in enumerate((60, 20)):
                 j = str(len(self.live)+1)
@@ -319,6 +322,61 @@ class Whole(unittest.TestCase):
             p.write_bytes(script.replace(b'\nexec ',b'\n# lab-placement-v1 invalid\nexec '))
             self.assertIsNone(pending.loan_plan(job,b'key'))
 
+    def test_equal_shares_wait_atomically(self):
+        import lab_efficiency as efficiency
+        cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
+        row = dict(self.job, gpus=2, tag='LAB_MPS=0;', nodes=['gpua','gpub'],
+                   width=2, start=NOW-7200)
+        for (node, i), c in cards.items():
+            c['ready'] = [NOW] + [NOW + (3600 if node=='gpub' else 30)]*(c['capacity']-1)
+        def reserve(job, pool=cards):
+            return pending.joint_targets([job],NOW,pool,accruing={(job['id'],job['start'])})[1]
+        self.assertFalse(reserve(dict(row,start=NOW-7199)))
+        self.assertFalse(reserve(dict(row,tag='LAB_MPS=1;')))
+        self.assertFalse(reserve(row,{k:v for k,v in cards.items() if k[1]==0}))
+        targets=reserve(row)
+        chosen=targets['42']
+        self.assertEqual(chosen['node'],'gpua')
+        self.assertEqual(chosen['eta'],NOW+30)
+        self.assertEqual(set(chosen['indices']),{0,1})
+        self.assertEqual(set(chosen['devices']),{0,1})
+        self.assertFalse(efficiency.permits(NOW,{},targets,cards))
+        self.assertNotIn('until',chosen)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(pending,'ROOT',Path(tmp)), \
+                patch.object(lab_plan,'HOME',Path(tmp)):
+            pending.publish_shards(targets,NOW)
+            self.assertEqual(Path(tmp,'aged.gpua').read_text().splitlines()[1:],
+                             [f"G 42 {NOW-7200} 3 2"])
+            self.assertEqual(len(Path(tmp,'aged.gpub').read_text().splitlines()),1)
+        blocked = {'gpua':dict(index=0, phase=2)}
+        self.assertFalse(pending.shard_targets([dict(row,nodes=['gpua'])],NOW,cards,blocked))
+        cards['gpua',0]['physical']=cards['gpua',1]['physical']
+        self.assertFalse(reserve(dict(row,nodes=['gpua'])))
+
+    def test_lifecycle_retention(self):
+        import sqlite3
+        from contextlib import closing
+        def event(kind, us):
+            msg='select/cons_tres: lab_choose: ' + kind
+            return json.dumps(dict(MESSAGE=msg,__REALTIME_TIMESTAMP=str(us)))
+        def query(args,**kwargs):
+            ts=NOW*1000000
+            critical='lab-allocated job=42 node=gpua mask=3 submit=9'
+            noisy='lab-placement job=51 node=gpua reject=ram_admission'
+            events=([event(critical,ts-1),event(critical,ts)] if 'lab-allocated' in args[-1]
+                    else [event(noisy,ts+i) for i in range(3000)])
+            return types.SimpleNamespace(returncode=0,stdout='\n'.join(events),stderr='')
+        with tempfile.TemporaryDirectory() as tmp,patch.object(lab_plan,'HOME',Path(tmp)), \
+                patch.object(pending.subprocess,'run',side_effect=query):
+            pending.audit_plan(NOW,[],{},{},set(),{})
+            pending.audit_plan(NOW+60,[],{},{},set(),{})
+            with closing(sqlite3.connect(Path(tmp)/'placement.sqlite3')) as db:
+                self.assertEqual(db.execute('select count(*) from lifecycle').fetchone()[0],2)
+                self.assertEqual(db.execute('select count(*) from events').fetchone()[0],3)
+            pending.audit_plan(NOW+31*86400,[],{},{},set(),{})
+            with closing(sqlite3.connect(Path(tmp)/'placement.sqlite3')) as db:
+                self.assertEqual(db.execute('select count(*) from lifecycle').fetchone()[0],0)
+
     def test_shard_wait_threshold_and_packing(self):
         cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
         cards = {k:v for k,v in cards.items() if k[0]=='gpua'}
@@ -427,6 +485,8 @@ STUB = r'''
 #include <stdint.h>
 #include <time.h>
 #define LAB_DIR "mock/"
+#define LAB_MODE_FILE "mock/mode"
+static char mode_file[24];
 enum {WAIT_RESOURCES,WAIT_PRIORITY,WAIT_NO_REASON,WAIT_TIME,WAIT_NODE_NOT_AVAIL};
 typedef struct {long begin_time, submit_time; uint64_t pn_min_memory;} meta;
 #define NO_VAL16 65534
@@ -442,7 +502,7 @@ static job_record_t owner, waiter, anchor;
 static char slots[1024], fence[128], aged[256], signal_record[256], fills[320];
 static int held, second, entire;
 static int lab_read(const char *p,char *out,size_t n) {
-    char *s=strstr(p,"fill.")?fills:strstr(p,"eff-")?signal_record:strstr(p,"aged.")?aged:strstr(p,"whole.")?fence:strstr(p,".slots")?slots:"";
+    char *s=strstr(p,"mock/mode")?mode_file:strstr(p,"fill.")?fills:strstr(p,"eff-")?signal_record:strstr(p,"aged.")?aged:strstr(p,"whole.")?fence:strstr(p,".slots")?slots:"";
     return snprintf(out,n,"%s",s);
 }
 static job_record_t *find_job_record(unsigned id){return id==anchor.job_id?&anchor:id==owner.job_id?&owner:id==waiter.job_id?&waiter:NULL;}
@@ -450,6 +510,7 @@ static job_record_t *find_job_record(unsigned id){return id==anchor.job_id?&anch
 #define lab_allowed_cards_for(j,n,d) (~0U)
 #define NO_VAL 0xfffffffeU
 static unsigned fake_demand=1;
+#define lab_shared_request(j,d,w) ((d)==fake_demand && (w)==2)
 #define lab_whole_request(j,d) ((d)==fake_demand)
 #define IS_JOB_RUNNING(x) (!(x)->pending)
 #define IS_JOB_PENDING(x) ((x)->pending)
@@ -474,6 +535,11 @@ static int lab_load_grants(retry_grant *r) {
 
 CASES = r'''
 int main(void) {
+    assert(lab_mode()==-1);
+    strcpy(mode_file,"enforce\n");assert(lab_mode()==1);
+    strcpy(mode_file,"enforceX");assert(lab_mode()==-1);
+    strcpy(mode_file,"off\n");assert(lab_mode()==0);
+    strcpy(mode_file,"off extra");assert(lab_mode()==-1);
     long now=time(NULL);
     meta a={0,now-1900,1024}, b={0,now-60,1024};
     owner=(job_record_t){42,500,931,WAIT_RESOURCES,60,&a,"LAB_VRAM=96;LAB_AUTO=1;LAB_MPS=0;",true};
@@ -671,6 +737,21 @@ int main(void) {
     job.time_limit=5;allocated[0]=4;
     memcpy(strstr(slots,"0 5 1 1"),"0 4 1 1",7);
     assert(pick(&job,false)==-1);
+    /* Multi-device reservation is one validated unit. */
+    fake_demand=2;
+    snprintf(aged,sizeof(aged),"v1 %ld\nG 55 %ld 3 2\n",now,c.submit_time);
+    lab_aged_t ag=lab_aged_shares("gpub",now,&job);
+    assert(ag.held[0]==2 && ag.held[1]==2 && !ag.loan_until[0]);
+    ag=lab_aged_shares("gpub",now,&waiter);
+    assert(ag.mine[0]==2 && ag.mine[1]==2);
+    fake_demand=1;
+    ag=lab_aged_shares("gpub",now,&job);
+    assert(!ag.held[0] && !ag.held[1]);
+    unsigned skipped=0;
+    assert(lab_should_log(&job,"other",1,"same",now,&skipped));
+    for(int i=0;i<1000;i++)assert(!lab_should_log(&job,"other",1,"same",now+59,&skipped));
+    assert(lab_should_log(&job,"other",1,"same",now+60,&skipped) && skipped==1000);
+    assert(lab_should_log(&job,"other",-1,"changed",now+61,&skipped) && skipped==0);
     /* A returning cohort must not authorize arbitrary mode changes. */
     aged[0]=0;
     memcpy(strstr(slots,"1 100000"),"6 100000",8);

@@ -486,6 +486,7 @@ class Runtime:
     def release_drain(self):
         flags, reason = self.nodes()[PRIMARY]
         if 'DRAIN' in flags and reason == 'lab_reboot' and not flags & BAD_FLAGS:
+            need(drain.node_ready(PRIMARY), 'node health unavailable or blocked')
             cmd(drain.SCONTROL, 'update', 'NodeName=' + PRIMARY, 'State=UNDRAIN')
         elif flow.trigger(self.nodes()):
             flow.persist(

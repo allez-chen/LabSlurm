@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 sys.path.insert(0, '/usr/libexec')
+sys.path.insert(0, '/opt/lab-slurm/bin')
 try:
     import lab_launch_trace as trace
 except ImportError:
@@ -58,7 +59,6 @@ def main():
     phase = 'node'
     local_node = os.environ.get("SLURMD_NODENAME", "")
     if req.get('v') == 2:
-        sys.path.insert(0, '/opt/lab-slurm/bin')
         import lab_edit
 
         job = os.environ.get('SLURM_JOB_ID', '')
@@ -183,6 +183,14 @@ def main():
     }
     path = re.sub(r'%([%jJAxNunt])', lambda m: replacements[m[1]], translate(out_tmpl))
     route_notes = []
+    # Stable for one sealed submission, including a requeue of that submission.
+    instance = hashlib.sha256(payload_b64.encode('ascii')).hexdigest()[:24]
+    routed = [target_cwd, path]
+    if req.get("v") == 2:
+        routed.extend(translate(v) for v in gate.paths(req) if v)
+        if not gate.drain.node_ready(local_node):
+            sys.exit("LabSlurm: local health unavailable at launch. Training not started.")
+        gate.verify_routes(routed, local_node)
     if cmd[:2] == ['/opt/lab-slurm/bin/lab-pool-exec', '--local-first']:
         phase = 'route'
         import lab_output
@@ -193,12 +201,15 @@ def main():
                 return re.sub(r'%([%jJAxNunt])', lambda m: replacements[m[1]], item)
 
             cmd, route_notes = lab_output.prepare(
-                cmd, path, primary_user, local_node, job_id, restored, expand
+                cmd, path, primary_user, local_node, job_id, restored, expand,
+                instance=instance, routed=routed if req.get('v') == 2 else None
             )
         except (ValueError, OSError) as e:
             abort('output', e, 126, pw)
     try:
         phase = 'output'
+        if req.get('v') == 2:
+            gate.verify_routes(routed, local_node)
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOCTTY, 0o640)
         os.dup2(fd, 1)
@@ -210,7 +221,6 @@ def main():
     # Nothing from the submitter's environment is used while privileged.
     # Observation is optional; never delay exec for a missing collector.
     try:
-        sys.path.insert(0, '/opt/lab-slurm/bin')
         import lab_failure
 
         lab_failure.register(job_id, path)

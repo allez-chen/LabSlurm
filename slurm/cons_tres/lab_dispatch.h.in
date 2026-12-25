@@ -38,7 +38,7 @@ static int lab_read(const char *name, char *buf, size_t len)
     }
     close(fd);
     if(n<=0) return 0;
-    buf[n]=0;return 1;
+    buf[n]=0;return (int)n;
 }
 
 static bool lab_present(sock_gres_t *sg, int t)
@@ -280,11 +280,19 @@ static lab_aged_t lab_aged_shares(const char *node, time_t now, job_record_t *jo
     if (!row || sscanf(row,"v1 %ld",&ts)!=1 || ts>now+3 || now-ts>35)
         return result;
     while ((row=strtok_r(NULL,"\n",&save))) {
-        unsigned id, index, width;
+        unsigned id, index, width, mask;
         long submit, until=0;
-        if (sscanf(row,"%u %ld %u %u %ld",&id,&submit,&index,&width,&until)<4 ||
-            !id || index>=32 || !width || width>LAB_MAX_SHARDS || submit<=0 ||
-            submit>now-7200 || result.mine[index]) continue;
+        bool gang = row[0]=='G';
+        if (gang) {
+            char tail;
+            if (sscanf(row,"G %u %ld %u %u%c",&id,&submit,&mask,&width,&tail)!=4 ||
+                __builtin_popcount(mask)<2 || __builtin_popcount(mask)>16) continue;
+        } else {
+            if (sscanf(row,"%u %ld %u %u %ld",&id,&submit,&index,&width,&until)<4 ||
+                index>=32) continue;
+            mask=1U<<index;
+        }
+        if (!id || !width || width>LAB_MAX_SHARDS || submit<=0 || submit>now-7200) continue;
         job_record_t *owner=find_job_record(id);
         if (!owner || !IS_JOB_PENDING(owner) || IS_JOB_COMPLETING(owner) ||
             !owner->details || owner->details->submit_time!=submit ||
@@ -299,20 +307,26 @@ static lab_aged_t lab_aged_shares(const char *node, time_t now, job_record_t *jo
             allowed = lab_allowed_cards(owner, node);
             last_account = owner->account;
         }
-        if (!(allowed & (1U << index))) continue;
-        /* A beneficiary only yields to earlier reservations. A younger job
-         * must leave the entire protected balance on the same device. */
-        if (id==job->job_id)
-            result.mine[index]=width;
-        else {
-            /* Only one eligible protection, and never a rolling window.
-             * The planner publishes a cutoff after five minutes of blocking. */
-            if(!result.held[index] && until>now && until<=now+1200 &&
-               now-submit>=7500 && width>1) {
-                result.loan_until[index]=until;
-                result.beneficiary[index]=id;
-            } else result.loan_until[index]=0;
-            result.held[index]+=width;
+        if ((allowed & mask)!=mask ||
+            (gang && !lab_shared_request(owner,__builtin_popcount(mask),width))) continue;
+        /* One record covers the complete group. Never lend a member separately. */
+        for (unsigned bits=mask; bits; bits&=bits-1) {
+            index=__builtin_ctz(bits);
+            if (result.mine[index]) continue;
+            /* A beneficiary only yields to earlier reservations. A younger job
+             * must leave the entire protected balance on the same device. */
+            if (id==job->job_id)
+                result.mine[index]=width;
+            else {
+                /* Only one eligible protection, and never a rolling window.
+                 * The planner publishes a cutoff after five minutes of blocking. */
+                if(!result.held[index] && until>now && until<=now+1200 &&
+                   now-submit>=7500 && width>1) {
+                    result.loan_until[index]=until;
+                    result.beneficiary[index]=id;
+                } else result.loan_until[index]=0;
+                result.held[index]+=width;
+            }
         }
     }
     return result;
@@ -337,6 +351,42 @@ unsigned lab_shared_count(job_record_t *job)
     return count>0 && count<=16 ? (unsigned)count : 0;
 }
 
+/* Keep the first decision, every change and a heartbeat within the queue
+ * page's 90-second window. Evictions only cause additional log lines.
+ * Allocation and retry events never pass through this cache. */
+#include <pthread.h>
+static bool lab_should_log(job_record_t *job, const char *node, int candidate,
+                           const char *detail, time_t now, unsigned *suppressed)
+{
+    typedef struct {
+        uint64_t key, decision;
+        time_t submitted, at;
+        int candidate;
+        unsigned repeats;
+    } entry_t;
+    static entry_t cache[4096];
+    static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+    uint64_t key=lab_digest(node,72) ^ (UINT64_C(2654435761)*job->job_id);
+    uint64_t decision=lab_digest(detail,2048);
+    time_t submitted=job->details ? job->details->submit_time : 0;
+    entry_t *e=&cache[key%4096];
+    pthread_mutex_lock(&lock);
+    bool emit=e->key!=key || e->submitted!=submitted || e->decision!=decision ||
+              e->candidate!=candidate || now<e->at || now-e->at>=60;
+    if(emit) {
+        *suppressed=(e->key==key && e->submitted==submitted) ? e->repeats : 0;
+        *e=(entry_t){key,decision,submitted,now,candidate,0};
+    } else if(e->repeats<UINT32_MAX) e->repeats++;
+    pthread_mutex_unlock(&lock);
+    return emit;
+}
+
+#define LAB_REJECT(why) do { \
+    unsigned skipped; \
+    if (lab_should_log(job,node,-2,why,time(NULL),&skipped)) \
+        info("lab-placement job=%u node=%s prior_skipped=%u reject=%s",job->job_id,node,skipped,why); \
+} while(0)
+
 static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool whole, uint64_t allocated, unsigned *eligible)
 {
     const lab_hw_t *hw = lab_node_hw;
@@ -359,14 +409,14 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
     char file[160],buf[2048],*save=NULL,*row;
     if(strlen(node)>70 || strchr(node,'/')) return -1;
     snprintf(file,sizeof(file),LAB_DIR "%s.slots",node);
-    if(!lab_read(file,buf,sizeof(buf))) {info("lab-placement job=%u node=%s reject=no_snapshot",job->job_id,node);return -1;}
+    if(!lab_read(file,buf,sizeof(buf))) {LAB_REJECT("no_snapshot");return -1;}
     row=strtok_r(buf,"\n",&save);
     long stamp,observed;
     int slots=0;
     time_t now=time(NULL);
     if(!row || sscanf(row,"v1 %ld %ld %d",&stamp,&observed,&slots)!=3 ||
        stamp<now-30 || stamp>now+5 || observed<now-60 || observed>now+5 ||
-       slots<1 || slots>32) {info("lab-placement job=%u node=%s reject=stale_snapshot",job->job_id,node);return -1;}
+       slots<1 || slots>32) {LAB_REJECT("stale_snapshot");return -1;}
     bool auto_mode=lab_option(job->comment,"LAB_AUTO=",0)==1;
     int mps=lab_option(job->comment,"LAB_MPS=",-1);
     int manual=auto_mode ? -1 : lab_option(job->comment,"LAB_TIER=",1);
@@ -418,7 +468,7 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
         unsigned int sig=0;
         int t,shards,n,mode,free_mb,w,limit,sm,avg_w=-1,avg_sm=-1,low=0;
         row=strtok_r(NULL,"\n",&save);
-        if(!row || sscanf(row,"%d %d %d %d %d %d %d %d %u %d %d %d %d %d %d %d %d %d %d %u %u %u %d %d %d",&t,&shards,&n,&mode,&free_mb,&w,&limit,&sm,&sig,&avg_w,&avg_sm,&low,&bw,&cpu,&total,&reason,&physical,&src,&load_state,&host_mb,&left_mb,&sampled_mb,&compute_default,&mixed_gpu,&external)<8 || t!=i){info("lab-placement job=%u node=%s reject=bad_snapshot",job->job_id,node);return -1;}
+        if(!row || sscanf(row,"%d %d %d %d %d %d %d %d %u %d %d %d %d %d %d %d %d %d %d %u %u %u %d %d %d",&t,&shards,&n,&mode,&free_mb,&w,&limit,&sm,&sig,&avg_w,&avg_sm,&low,&bw,&cpu,&total,&reason,&physical,&src,&load_state,&host_mb,&left_mb,&sampled_mb,&compute_default,&mixed_gpu,&external)<8 || t!=i){LAB_REJECT("bad_snapshot");return -1;}
         if(!(allowed & (1U<<i))) LAB_DENY("card_limit")
         if(mode<0) LAB_DENY(reason==1?"disk":reason==2?"legacy":reason==3?"exclusive_hold":"process_mismatch")
         if(mode>3 || (mode==3 && n<2) || n<0 || shards<0 || limit<=0 || w<0 || sm<0 || sm>100 || free_mb<0 || !lab_present(sg,t)) LAB_DENY("invalid_or_unavailable")
@@ -622,14 +672,28 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
     }
 #undef LAB_TRACE
 #undef LAB_DENY
-    info("lab-placement job=%u node=%s candidate=%d sample=%ld slots=%s",job->job_id,node,best,observed,logbuf);
+    unsigned skipped;
+    if (lab_should_log(job,node,best,logbuf,now,&skipped))
+        info("lab-placement job=%u node=%s prior_skipped=%u candidate=%d sample=%ld slots=%s",
+             job->job_id,node,skipped,best,observed,logbuf);
     return best;
+}
+
+/* Only an explicit administrative opt-out may bypass admission. */
+static int lab_mode(void)
+{
+    char mode[24];
+    int n=lab_read(LAB_MODE_FILE,mode,sizeof(mode));
+    if(n<=0 || strlen(mode)!=(size_t)n)return -1;
+    if(mode[n-1]=='\n')mode[n-1]=0;
+    if(!strcmp(mode,"enforce"))return 1;
+    if(!strcmp(mode,"off"))return 0;
+    return -1;
 }
 
 static bool lab_active(void)
 {
-    char mode[24];
-    return lab_read(LAB_MODE_FILE,mode,sizeof(mode)) && !strncmp(mode,"enforce",7);
+    return lab_mode()!=0;
 }
 
 /* Auto RAM admission. The node reserves the unused part of every grant.
@@ -655,8 +719,10 @@ static bool lab_ram_admit(job_record_t *job,const char *node,uint64_t allocated)
 
 static bool lab_filter(list_t *socks,job_record_t *job,const char *node,uint64_t allocated)
 {
-    if(!lab_active())return !lab_loan_width(job->admin_comment);
-    if(!lab_ram_admit(job,node,allocated)){info("lab-placement job=%u node=%s reject=ram_admission",job->job_id,node);return false;}
+    int mode=lab_mode();
+    if(mode<0){LAB_REJECT("policy_unavailable");return false;}
+    if(!mode)return !lab_loan_width(job->admin_comment);
+    if(!lab_ram_admit(job,node,allocated)){LAB_REJECT("ram_admission");return false;}
     list_itr_t *it=list_iterator_create(socks);
     sock_gres_t *sg;
     bool ok=true;

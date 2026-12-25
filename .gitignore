@@ -248,6 +248,8 @@
 !/systemd/lab-shared-mps-watchdog.timer
 !/systemd/lab-slurm-web.service.in
 !/systemd/lab-storage-acl.service
+!/systemd/lab-orphan-recovery.service.in
+!/systemd/lab-orphan-recovery.timer
 !/systemd/lab-storage-guard.service.in
 !/systemd/lab-storage-guard.timer
 !/systemd/lab-vram-guard.service.in
@@ -285,6 +287,7 @@
 !/tests/test_recovery.py
 !/tests/test_release.py
 !/tests/test_release_agent.py
+!/tests/test_resilience.py
 !/tests/test_retry_view.py
 !/tests/test_snapshot.py
 !/tests/test_stability.py

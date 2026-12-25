@@ -170,6 +170,8 @@ def permits(now, state, targets, cards):
     """
     result = {k: v for k, v in state.items() if 0 <= now - v['last'] <= 86400}
     for jid, entry in targets.items():
+        if entry.get('indices'):
+            continue  # no partial lending from a group
         key = str(jid) + '.' + str(entry['submitted'])
         loc = [entry['node'], entry['index']]
         card = cards.get(tuple(loc))
@@ -225,7 +227,8 @@ def placement(now, jobs, cards, groups, aged, live, allocations, forecasts, fit)
     """Build per-device candidates. Only the native plugin can grant a placement."""
     reserved = defaultdict(int)
     for entry in aged.values():
-        reserved[entry['node'], entry['index']] += entry['width']
+        for idx in entry.get('indices', [entry['index']]):
+            reserved[entry['node'], idx] += entry['width']
     protected = set()
     for node, first in groups.items():
         for g in [first] + first.get('others', []):
@@ -256,6 +259,9 @@ def placement(now, jobs, cards, groups, aged, live, allocations, forecasts, fit)
                 ]:
                     continue
                 free = c['capacity'] - c['used'] - reserved[node, i]
+                own = aged.get(j['id'], {})
+                if own.get('node') == node and i in own.get('indices', ()):
+                    free += own['width']
                 if free >= width and fit(n, width, 4, False, now, index=i) > 0:
                     choices.append((c['count'], -free, c['physical']))
             chosen = sorted(choices)[:count]

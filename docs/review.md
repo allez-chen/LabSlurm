@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 账号注册与跨机绑定 | 集中校验登录身份、目标账号、绑定版本与并发锁写入；新建密码口令哈希通过标准输入（stdin）安全传递，移除旧迁移入口 | [`test_enrollment.py`](../tests/test_enrollment.py)、[`test_links.py`](../tests/test_links.py) |
 | Web 安全策略、会话与隐藏运维台 | 统一校验表单字段、请求体长度、Same-Site Origin/Referer 来源与 CSRF；校验隐藏入口 `/admin` 的管理员会话门禁、主导航隐藏性、系统占位保护与审计落盘 | [`test_web_policy.py`](../tests/test_web_policy.py)、[`test_web_session.cjs`](../tests/test_web_session.cjs)、[`test_audit_fixes.py`](../tests/test_audit_fixes.py) |
-| 文件权限、MPS ACL 与孤儿清理 | 严格区分数据挂载点与用户根路径；校验 POSIX ACL 边界、MPS 禁止转发个人令牌，非 MPS 显式授权、大目录动态赋权、现代模型数据后缀识别、`SIGTERM` 日志强制落盘及非活跃孤儿暂存/缓存降权回收 | [`test_bound_access.py`](../tests/test_bound_access.py)、[`test_disk_walk.py`](../tests/test_disk_walk.py)、[`test_input_check.py`](../tests/test_input_check.py)、[`test_output_check.py`](../tests/test_output_check.py)、[`test_fast_logs.py`](../tests/test_fast_logs.py)、[`test_audit_fixes.py`](../tests/test_audit_fixes.py) |
+| 文件权限、MPS ACL 与孤儿清理 | 严格区分数据挂载点与用户根路径；校验 POSIX ACL 边界、MPS 禁止转发个人令牌，非 MPS 显式授权、大目录动态赋权、现代模型数据后缀识别、`SIGTERM` 增量刷盘及尾部恢复及非活跃孤儿暂存/缓存降权回收 | [`test_bound_access.py`](../tests/test_bound_access.py)、[`test_disk_walk.py`](../tests/test_disk_walk.py)、[`test_input_check.py`](../tests/test_input_check.py)、[`test_output_check.py`](../tests/test_output_check.py)、[`test_log_cache.py`](../tests/test_log_cache.py)、[`test_resilience.py`](../tests/test_resilience.py)、[`test_audit_fixes.py`](../tests/test_audit_fixes.py) |
 | MPS 运行时、多卡与异构拓扑 | 验证精确系统级 Slurm cgroup 校验与原子初始化、4–32 节点扩展、`1..16` 卡 / `8..192 GiB` 显存 / `256` 核异构规格、`--gpus 2..16` 单机多卡整卡计划及 `lab-shell` Fernet 双向认证 PTY 帧传输 | [`test_mps_runtime.py`](../tests/test_mps_runtime.py)、[`test_topology.py`](../tests/test_topology.py)、[`test_plan.py`](../tests/test_plan.py)、[`test_whole_gpu.py`](../tests/test_whole_gpu.py)、[`test_audit_fixes.py`](../tests/test_audit_fixes.py) |
 | 排队诊断、弹性保护、借用与计费 | 验证多步/多任务 cgroup 自动 CPU 借核/归还、冷启动自动内存 `16 GiB` 保护评分、卡槽位 `slot` 归因与优雅信号显存借用回收、`slurmdbd` 离线 `lab` 账户降级、30 天排队令牌及 `1–9999` 循环作业号消歧 | [`test_cpu_auto.py`](../tests/test_cpu_auto.py)、[`test_vram_loan.py`](../tests/test_vram_loan.py)、[`test_update.py`](../tests/test_update.py)、[`test_wait_reasons.py`](../tests/test_wait_reasons.py)、[`test_queue_view.py`](../tests/test_queue_view.py)、[`test_retry_view.py`](../tests/test_retry_view.py)、[`test_direct_warning.py`](../tests/test_direct_warning.py)、[`test_mixed.py`](../tests/test_mixed.py)、[`test_release.py`](../tests/test_release.py)、[`test_audit_fixes.py`](../tests/test_audit_fixes.py) |
 | 主备 HA 快照、存储均衡与 LAN 更新 | 主备控制器共用状态打包、v2 存储池均衡器主备统一渲染与定时器校验；测试 GitHub Release 策略校验、分叉合并基线迁移、Ed25519 验签与故障回滚 | [`test_snapshot.py`](../tests/test_snapshot.py)、[`test_release_agent.py`](../tests/test_release_agent.py)、[`test_audit_fixes.py`](../tests/test_audit_fixes.py) |
@@ -26,7 +26,7 @@
 # 1. 校验示例拓扑与全角色文件渲染清单
 python3 -B tools/lab.py check
 
-# 2. 在隔离临时渲染目录运行 300 项 Python 单元测试套件
+# 2. 在隔离临时渲染目录运行 Python 单元测试套件
 python3 -B tools/test.py
 
 # 3. 校验源码白名单、Python 模块依赖与 systemd 服务单元引用

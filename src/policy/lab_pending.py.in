@@ -273,7 +273,7 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
                 type(state.get(k)) in (int, float) and 0 <= now - state[k] <= 25
                 for k in ('timestamp', 'data_timestamp')
             )
-            or any(x.get('level') == 'block' for x in state.get('storage', {}).get('disks', {}).values())
+            or not lab_drain.placement_ready(state, node, now)
         ):
             continue
         capacity = plan.HARDWARE[node][0] // unit
@@ -453,7 +453,7 @@ def reservation_heads(jobs, accruing):
 
 
 def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None, ledger=None):
-    """One contiguous-on-device budget per job. Never reserve on several nodes."""
+    """Reserve an equal per-device budget on a complete, single-node group."""
 
     @lru_cache(maxsize=None)
     def ready(node, idx, width, mode):
@@ -463,9 +463,12 @@ def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None, l
     placements = {}
     assigned = {entry['id'] for entry in whole.values() if 'id' in entry}
     for row in reservation_heads(jobs, accruing):
-        if row['id'] in assigned or row.get('gpus', 1) != 1 or now - row['start'] < SHARD_WAIT:
+        count = row.get('gpus', 1)
+        if row['id'] in assigned or not 1 <= count <= plan.MAX_GPUS or now - row['start'] < SHARD_WAIT:
             continue
         mode = int('LAB_MPS=1;' in row.get('tag', ''))
+        if count > 1 and (not row['width'] or mode):
+            continue
         row_nodes = set(row['nodes'])
         choices = []
         for key, card in cards.items():
@@ -500,24 +503,32 @@ def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None, l
             choices.append(score)
         if not choices:
             continue
-        choice = min(choices)
-        key, eta = choice[-1], choice[1]
+        # Minimize the last member's wait first. No ledger change until every
+        # member fits on distinct physical devices of the same eligible node.
+        by_node = defaultdict(list)
+        for score in sorted(choices):
+            by_node[score[-1][0]].append(score)
+        groups = [tuple(reversed(rows[:count])) for rows in by_node.values()
+                  if len(rows) >= count and len({r[-2] for r in rows}) == len(rows)]
+        if not groups:
+            continue
+        chosen = min(groups)
+        key = chosen[0][-1]
         node, idx = key
         width = row['width'] or cards[key]['capacity']
-        reserved[key] += width
-        waiting_modes.setdefault(key, mode)
-        placements[row['id']] = dict(
-            node=node,
-            index=idx,
-            physical=cards[key]['physical'],
-            submitted=row['start'],
-            width=width,
-            eta=eta,
+        for score in chosen:
+            reserved[score[-1]] += width
+            waiting_modes.setdefault(score[-1], mode)
+        item = dict(
+            node=node, index=idx, physical=cards[key]['physical'],
+            submitted=row['start'], width=width, eta=max(r[1] for r in chosen),
             whole=not row['width'],
-            probabilities=(
-                cards[key]['curves'][reserved[key]] if cards[key].get('curves') else None
-            ),
+            probabilities=(cards[key]['curves'][reserved[key]]
+                           if count == 1 and cards[key].get('curves') else None),
         )
+        if count > 1:
+            item.update(indices=[r[-1][1] for r in chosen], devices=[r[-2] for r in chosen])
+        placements[row['id']] = item
     return placements
 
 
@@ -560,6 +571,10 @@ def publish_shards(targets, now):
     # pending state and submission time before counting each reservation.
     by_node = defaultdict(list)
     for j, row in targets.items():
+        if row.get('indices'):
+            mask = sum(1 << i for i in row['indices'])
+            by_node[row['node']].append(f"G {j} {row['submitted']} {mask} {row['width']}\n")
+            continue
         suffix = ' ' + str(row['until']) if row.get('until') else ''
         by_node[row['node']].append(f"{j} {row['submitted']} {row['index']} {row['width']}{suffix}\n")
     for node in plan.PART:
@@ -724,7 +739,7 @@ def audit_plan(now, jobs, targets, aged, blocked, cards):
             key = f"{g['id']}.{g['submitted']}"
             state[key] = [node, sorted(g['indices']), g['phase'], 0]
     for j,r in aged.items():
-        state[f"{j}.{r['submitted']}"] = [r['node'],[r['index']],2,r['width']]
+        state[f"{j}.{r['submitted']}"] = [r['node'],sorted(r.get('indices', [r['index']])),2,r['width']]
     pending = {f"{r['id']}.{r['start']}":r for r in jobs}
     with closing(sqlite3.connect(plan.HOME/'placement.sqlite3',timeout=.2)) as db, db:
         db.execute('CREATE TABLE IF NOT EXISTS changes(t INTEGER, attempt TEXT, reason TEXT, detail TEXT)')
@@ -758,15 +773,21 @@ def audit_plan(now, jobs, targets, aged, blocked, cards):
             return
         # Timestamp overlap makes crash/restart idempotent. Persist only plugin fields.
         since = max(now-3600,last-2)
-        proc = subprocess.run(['/usr/bin/journalctl','-q','-u','slurmctld','--no-pager',
-                               '--since=@'+str(since),'--until=@'+str(now),'-o','json',
-                               '--output-fields=MESSAGE','-n','3000','-g',
-                               'lab-allocated |lab-backfill |lab retry: |lab-placement job='],
-                              capture_output=True, text=True,timeout=2)
-        if proc.returncode not in (0,1) or (proc.returncode and proc.stderr):
-            return
+        # Placement chatter cannot truncate lifecycle records in the same poll.
+        lines = []
+        for pattern in ('lab-allocated |lab retry: |lab-placement job=.* allocation=',
+                        'lab-backfill |lab-placement job='):
+            proc = subprocess.run(['/usr/bin/journalctl','-q','-u','slurmctld','--no-pager',
+                                   '--since=@'+str(since),'--until=@'+str(now),'-o','json',
+                                   '--output-fields=MESSAGE','-n','3000','-g',pattern],
+                                  capture_output=True, text=True,timeout=2)
+            if proc.returncode not in (0,1) or (proc.returncode and proc.stderr):
+                return
+            lines.extend(proc.stdout.splitlines())
+        db.execute('CREATE TABLE IF NOT EXISTS lifecycle(us INTEGER, kind TEXT, detail TEXT, '
+                   'PRIMARY KEY(us,kind,detail))')
         seen = set()
-        for line in proc.stdout.splitlines():
+        for line in lines:
             event = json.loads(line)
             text = event.get('MESSAGE','')
             if not isinstance(text,str):
@@ -775,15 +796,22 @@ def audit_plan(now, jobs, targets, aged, blocked, cards):
             if not m:
                 continue
             kind,body=m.groups()
-            fields = re.findall(r'\b(?:[Jj]ob(?:Id)?|submit|node|owner|slot|begin|limit|candidate|allocation|mask|gpu_index|shards|until|deadline|reject)=[a-zA-Z0-9_.-]+',body)
+            fields = re.findall(r'\b(?:[Jj]ob(?:Id)?|submit|node|owner|slot|begin|limit|prior_skipped|candidate|allocation|mask|gpu_index|shards|until|deadline|reject)=[a-zA-Z0-9_.-]+',body)
             fields += re.findall(r'\b[0-9]+/[0-9]+:[a-z_]+\b',body)
             detail = ' '.join(fields)[:900]
-            if not detail or (kind,detail) in seen:
+            if not detail:
+                continue
+            stamp = int(event['__REALTIME_TIMESTAMP'])
+            critical = kind in ('lab-allocated', 'lab retry:') or 'allocation=' in detail
+            if critical:
+                db.execute('INSERT OR IGNORE INTO lifecycle VALUES (?,?,?)', (stamp,kind,detail))
+            elif (kind,detail) in seen:
                 continue
             seen.add((kind,detail))
-            db.execute('INSERT OR IGNORE INTO events VALUES (?,?,?)',
-                       (int(event['__REALTIME_TIMESTAMP']),kind,detail))
-        for table,field,mult,limit in [('events','us',1000000,150000),('changes','t',1,15000)]:
+            db.execute('INSERT OR IGNORE INTO events VALUES (?,?,?)', (stamp,kind,detail))
+        for table,field,mult,limit in [('events','us',1000000,150000),
+                                       ('lifecycle','us',1000000,150000),
+                                       ('changes','t',1,15000)]:
             db.execute(f'CREATE INDEX IF NOT EXISTS {table}_time ON {table}({field})')
             db.execute(f'DELETE FROM {table} WHERE {field}<?',((now-30*86400)*mult,))
             db.execute(f'DELETE FROM {table} WHERE rowid <= (SELECT rowid FROM {table} ORDER BY rowid DESC LIMIT 1 OFFSET {limit})')

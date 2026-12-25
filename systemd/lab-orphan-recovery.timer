@@ -1,0 +1,8 @@
+[Unit]
+Description=Periodic recovery of inactive LabSlurm files
+[Timer]
+OnBootSec=15min
+OnUnitInactiveSec=15min
+RandomizedDelaySec=60s
+[Install]
+WantedBy=timers.target

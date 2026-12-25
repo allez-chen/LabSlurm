@@ -6,6 +6,7 @@ from pathlib import Path
 sys.path.insert(0, '/opt/lab-slurm/bin')
 import lab_billing_identity as billing_id
 import lab_auto
+import lab_drain
 
 sys.path.insert(0, '/usr/libexec')
 import lab_route as route
@@ -362,8 +363,6 @@ def main():
     caller_user = pwd.getpwuid(caller_uid).pw_name
     local_node = local_node_name()
     if not args.dry_run and not args.preflight_only:
-        import lab_drain
-
         try:
             lab_drain.require_submit(local_node)
         except lab_drain.SubmissionDenied as exc:
@@ -408,16 +407,10 @@ def main():
         ):
             continue
         st = states.get(n, {})
-        # lab-storage-guard v1
-        storage = st.get("storage") or {}
-        if time.time() - storage.get("timestamp", 0) < 120:
-            blocked = [k for k, v in storage.get("disks", {}).items() if v.get("level") == "block"]
-            if blocked:
-                print(
-                    "[lab-submit] Skipping %s due to low disk space (%s)" % (n, ",".join(blocked)),
-                    file=sys.stderr,
-                )
-                continue
+        if not lab_drain.placement_ready(st, n, time.time()):
+            print(f"[lab-submit] Skipping {n}: stale, missing or blocked node health.",
+                  file=sys.stderr)
+            continue
         if n not in bound_map:
             continue
         eligible_nodes.append(n)

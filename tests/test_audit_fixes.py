@@ -821,6 +821,7 @@ while True:
             return admin.handle_post(ctx, {}, dict(action='node_state', node='gpua',
                                                    state_mode=mode), 'local')[2]
         with patch.object(admin,'record_audit'), patch.object(admin.subprocess,'run') as call, \
+                patch.object(lab_drain,'node_ready',return_value=True) as healthy, \
                 patch.object(lab_drain,'read_nodes') as nodes:
             call.return_value.returncode = 0
             self.assertFalse(change('reboot'))
@@ -835,6 +836,10 @@ while True:
             nodes.return_value = {'gpua':({'DRAIN'},'disk maintenance')}
             self.assertFalse(change('resume'))
             self.assertIn('State=RESUME',call.call_args.args[0])
+            healthy.return_value=False
+            call.reset_mock()
+            self.assertTrue(change('resume'))
+            call.assert_not_called()
 
     def test_fresh_snapshot_required_for_admin_mutations(self):
         import lab_admin as admin

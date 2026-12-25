@@ -13,7 +13,6 @@ NODES = @@HOST_ALIASES@@
 LOCAL = NODES.get(socket.gethostname().split('.')[0])
 ROOT = Path('/run/lab-reserve')
 CG = Path('/sys/fs/cgroup')
-REASON = 'lab_ram_pressure'
 REAL_MIB = 0
 PAGE = os.sysconf('SC_PAGE_SIZE')
 LEDGER = Path('/var/lib/lab-ram-guard')
@@ -29,7 +28,6 @@ _RE_ELASTIC_COMMENT = re.compile(
     r'(?:LAB_TIER=[012];|(?=LAB_AUTO=1;LAB_KEY=[0-9a-f]{32};))'
     r'(?:LAB_AUTO=[01];LAB_KEY=[0-9a-f]{32};)?LAB_RAM=E[12];'
 )
-_RE_NODE_STATE = re.compile(r'\bState=(\S+)')
 _RE_CONF_MEM = re.compile(r'(?:^|\s)(NodeName|RealMemory)=([^\s]+)')
 _RE_TASK_DIR = re.compile(r'task_[0-9]+')
 
@@ -326,45 +324,6 @@ def local_set():
     return {p.name for p in CG.glob(pat)}
 
 
-def node_action(state, reason, level, healthy, disk_ok):
-    flags = set(state.split('+'))
-    if not flags & {'IDLE', 'ALLOCATED', 'MIXED'} or flags & {
-        'DOWN',
-        'FAIL',
-        'NO_RESPOND',
-        'POWERED_DOWN',
-        'FUTURE',
-        'INVALID_REG',
-        'REBOOT_REQUESTED',
-    }:
-        return ()
-    if level in ('block', 'critical') and 'DRAIN' not in flags and reason in ('', 'None', '(null)'):
-        return ('State=DRAIN', 'Reason=' + REASON)
-    if level == 'ok' and 'DRAIN' in flags and reason == REASON and healthy >= 60 and disk_ok:
-        return ('State=UNDRAIN',)
-    return ()
-
-
-def state_of(n):
-    line = cmd(BIN + 'scontrol', 'show', 'node', n, '-o')
-    if not line.startswith('NodeName=' + n + ' '):
-        raise ValueError()
-    return _RE_NODE_STATE.search(line)[1], line.partition(' Reason=')[2].split(' [')[0].strip()
-
-
-def protect(n, level, healthy):
-    disks = read(Path('/run/lab-storage-guard/status.json'))
-    ok = (
-        0 <= time.time() - disks.get('timestamp', 0) < 150
-        and len(disks.get('disks', {})) == 3
-        and all(d.get('level') in ('ok', 'warn') for d in disks['disks'].values())
-    )
-    action = node_action(*state_of(n), level, healthy, ok)
-    if action and action == node_action(*state_of(n), level, healthy, ok):
-        cmd(BIN + 'scontrol', 'update', 'NodeName=' + n, *action)
-        log('node', n, *action)
-
-
 # The Slurm reservation is independent of the current cgroup limit.
 # Only the local host can decide whether an application must be killed.
 def same(x, y):
@@ -657,8 +616,9 @@ def sample(before, apply=True):
     since = before.get('since', now) if before.get('level') == level else now
     if before.get('level') != level:
         log('memory', LOCAL, level, 'available_mib', avail // M, 'PSI', some, full)
-    if apply and (level in ('block', 'critical') or int(now) // 15 != int(before.get('ts', 0)) // 15):
-        protect(LOCAL, level, now - since if level == 'ok' else 0)
+    if apply:
+        # The node arbiter is the sole writer of automatic DRAIN / UNDRAIN.
+        save(ROOT / 'drain.json', dict(node=LOCAL, ts=now, level=level, since=since))
     global inventory
     reservations = {}
     eligible = joblist(LOCAL, reservations)

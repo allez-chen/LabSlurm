@@ -1,5 +1,5 @@
 [Unit]
-Description=Check for NVIDIA node reboot requests
+Description=Reconcile automatic GPU, disk and RAM drains
 
 [Timer]
 OnBootSec=20s

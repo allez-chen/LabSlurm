@@ -8,6 +8,8 @@ import contextlib
 import fcntl
 import hashlib
 import hmac
+import json
+import time
 import os
 from pathlib import Path
 import pwd
@@ -57,10 +59,57 @@ def is_reboot(flags, reason):
     return bool("DRAIN" in flags and _REASON.fullmatch(_reason(reason or "")))
 
 
+DISKS = ('system', 'data', 'shared')
+HEALTH = Path('/run/lab-gpu-state')
+
+
+def recent(row, node, now, ttl, field='timestamp'):
+    if not isinstance(row, dict) or row.get('node') != node:
+        return False
+    ts = row.get(field)
+    return type(ts) in (int, float) and -3 <= now - ts <= ttl
+
+
+def disk_ready(report, node, now):
+    if not recent(report, node, now, 120):
+        return False
+    disks = report.get('disks')
+    return isinstance(disks, dict) and all(
+        isinstance(disks.get(k), dict) and disks[k].get('level') in ('ok', 'warn')
+        for k in DISKS
+    )
+
+
+def placement_ready(snapshot, node, now):
+    if not isinstance(snapshot, dict) or snapshot.get('node') != node:
+        return False
+    guard = snapshot.get('guard')
+    return (recent(guard, node, now, 75) and guard.get('gpu_ok') is True
+            and guard.get('clear') is True
+            and disk_ready(snapshot.get('storage'), node, now))
+
+
+def node_ready(node, *, storage_only=False):
+    if node not in NODES:
+        return False
+    try:
+        snapshot = json.loads((HEALTH / (node + '.json')).read_bytes())
+        now = time.time()
+        if not storage_only:
+            return placement_ready(snapshot, node, now)
+        # A manual compute drain does not by itself take an export offline.
+        guard = snapshot.get('guard')
+        return (snapshot.get('node') == node and recent(guard, node, now, 75)
+                and guard.get('gpu_ok') is True and disk_ready(snapshot.get('storage'), node, now))
+    except (OSError, AttributeError, ValueError, TypeError):
+        return False
+
+
 def storage_blocked(flags, reason):
     # Hardware isolation must not itself initiate planned controller handoff.
     flags = _flags(flags)
     return (is_reboot(flags, reason)
+            or _reason(reason or '').startswith('lab_storage_low_')
             or _reason(reason or '') in {'lab_xid154_node_reboot_required', 'lab_gpu_inventory_fault'}
             or bool(flags & {'DOWN', 'NOT_RESPONDING', 'NO_RESPOND', 'FAIL', 'FAILING', 'UNKNOWN'}))
 

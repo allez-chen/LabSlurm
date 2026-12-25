@@ -169,6 +169,7 @@ def main():
                 and not flags & {'REBOOT_REQUESTED', 'REBOOT_ISSUED'},
                 'cannot clear a native reboot request or unrelated maintenance',
             )
+            need(drain.node_ready(args.node), 'node health unavailable or blocked')
             cmd(drain.SCONTROL, 'update', 'NodeName=' + args.node, 'State=UNDRAIN')
         print(json.dumps(inspect(rt, args.node), ensure_ascii=False, indent=2))
         if args.node == flow.PRIMARY and rt.local == flow.PRIMARY:

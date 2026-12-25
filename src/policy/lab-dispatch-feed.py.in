@@ -4,6 +4,7 @@ import json, math, os, sys, tempfile, time, subprocess
 from pathlib import Path
 
 sys.path.insert(0, '/opt/lab-slurm/bin')
+import lab_drain
 from lab_auto import signature
 from lab_gpu_admit import blocked as legacy_blocked
 from lab_slurm_gres import query_slurm_gres_allocations
@@ -430,8 +431,7 @@ def main():
                 or not -5 <= now - ts <= 60
             ):
                 raise ValueError('stale/invalid GPU samples')
-            storage = d.get('storage', {})
-            blocked = any(x.get('level') == 'block' for x in storage.get('disks', {}).values())
+            blocked = not lab_drain.placement_ready(d, n, now)
             try:
                 held = set(json.loads((Path('/run/lab-gpu-holds') / (n + '.json')).read_text())['held'])
             except FileNotFoundError:

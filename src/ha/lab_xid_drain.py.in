@@ -1,4 +1,4 @@
-"""Drain only this node on a driver request for node reboot. Never reboot or resume it."""
+"""Reconcile automatic drains from independent GPU, disk and RAM samples."""
 import json
 import os
 from pathlib import Path
@@ -49,31 +49,94 @@ def detect():
     return False
 
 
+RAM = Path('/run/lab-reserve/drain.json')
+STORAGE = Path('/run/lab-storage-guard/status.json')
+DISK_REASON = re.compile(r'lab_storage_low_(?:system|data|shared)(?:_(?:system|data|shared))*')
+RAM_REASON = 'lab_ram_pressure'
+
+
+def read(path):
+    try:
+        data = json.loads(path.read_bytes())
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def decision(flags, reason, fault, gpu_ok, disks, ram, now):
+    """Never clear another operator's drain or automatically clear a hardware latch."""
+    if flags & {'FAIL', 'FAILING', 'REBOOT_REQUESTED', 'REBOOT_ISSUED', 'DOWN'}:
+        return ()
+    if flags & {'DRAIN', 'DRAINING', 'DRAINED'}:
+        if reason != RAM_REASON and not DISK_REASON.fullmatch(reason):
+            return ()
+    elif reason not in ('', 'None', '(null)'):
+        return ()
+    desired = fault
+    if not desired and drain.recent(disks, NODE, now, 120):
+        levels = disks.get('disks', {})
+        blocked = [k for k in drain.DISKS if isinstance(levels, dict)
+                   and isinstance(levels.get(k), dict) and levels[k].get('level') == 'block']
+        if blocked:
+            desired = 'lab_storage_low_' + '_'.join(blocked)
+    valid_ram = drain.recent(ram, NODE, now, 15, 'ts')
+    if not desired and valid_ram and ram.get('level') in ('block', 'critical'):
+        desired = RAM_REASON
+    if desired:
+        if flags & {'DRAIN', 'DRAINING', 'DRAINED'}:
+            return () if reason == desired else ('Reason=' + desired,)
+        return ('State=DRAIN', 'Reason=' + desired)
+    if ('DRAIN' in flags and not flags - {'DRAIN', 'MIXED', 'IDLE', 'ALLOCATED', 'COMPLETING'}
+            and flags & {'MIXED', 'IDLE', 'ALLOCATED'} and gpu_ok
+            and drain.disk_ready(disks, NODE, now) and valid_ram and ram.get('level') == 'ok'
+            and type(ram.get('since')) in (int, float) and 0 < ram['since'] <= now - 60):
+        return ('State=UNDRAIN',)
+    return ()
+
+
+def publish(fault, gpu_ok, ram, now):
+    # Only the two admission predicates leave the root-only diagnostics.
+    tmp = MARK.with_name('health.tmp')
+    tmp.write_text(json.dumps(dict(node=NODE, timestamp=now, gpu_ok=gpu_ok and not fault,
+        clear=bool(gpu_ok and not fault and drain.recent(ram, NODE, now, 15, 'ts')
+                   and ram.get('level') in ('ok', 'warn')))))
+    tmp.chmod(0o644)
+    os.replace(tmp, MARK.with_name('health'))
+
+
 def enforce():
+    gpu_ok = True
     try:
         xid = detect()
     except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
-        print("Xid detector unavailable",type(exc).__name__,file=sys.stderr)
-        xid = False
+        print("Xid detector unavailable", type(exc).__name__, file=sys.stderr)
+        xid, gpu_ok = MARK.exists(), False
     latch = MARK.with_name("inventory")
-    if not xid and not latch.exists():
-        if not recorder.fault(MARK.with_name("first_missing")):
-            return
+    if not xid and not latch.exists() and recorder.fault(MARK.with_name("first_missing")):
         latch.write_text(recorder.boot())
-    fault = REASON if xid else recorder.COUNT_REASON
-    try:
-        recorder.preserve(fault)
-    except Exception as exc:
-        print('incident storage unavailable',type(exc).__name__,file=sys.stderr)
-    flags, reason = drain.read_nodes()[NODE]
-    if flags.intersection({'DRAIN', 'DRAINING', 'DRAINED', 'FAIL', 'FAILING',
-                           'REBOOT_REQUESTED', 'REBOOT_ISSUED'}):
+    fault = REASON if xid else recorder.COUNT_REASON if latch.exists() else ''
+    sample = read(recorder.LIVE / 'latest')
+    gpu_ok = (gpu_ok and sample.get('boot') == recorder.boot()
+              and type(sample.get('mono')) in (int, float)
+              and 0 <= time.monotonic() - sample['mono'] <= 30 and sample.get('failures') == 0)
+    publish(fault, gpu_ok, read(RAM), time.time())
+    if fault:
+        try:
+            recorder.preserve(fault)
+        except Exception as exc:
+            print('incident storage unavailable', type(exc).__name__, file=sys.stderr)
+
+    def current():
+        flags, reason = drain.read_nodes()[NODE]
+        return decision(flags, reason, fault, gpu_ok, read(STORAGE), read(RAM), time.time())
+
+    action = current()
+    if not action or action != current():
         return
-    if reason and 'DOWN' in flags:
+    if action == ('State=UNDRAIN',) and (MARK.exists() or latch.exists() or detect()):
         return
-    subprocess.run([drain.SCONTROL, 'update', 'NodeName=' + NODE, 'State=DRAIN',
-                    'Reason=' + fault], check=True, timeout=5)
-    print(fault, 'stopped new placements on', NODE)
+    subprocess.run([drain.SCONTROL, 'update', 'NodeName=' + NODE, *action], check=True, timeout=5)
+    print(NODE, *action, flush=True)
 
 
 if __name__ == '__main__':

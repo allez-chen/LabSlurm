@@ -174,7 +174,8 @@ def read_fit(n, width, unit, mps, now, *, index=None):
             if 0 <= now - aged.get('ts', 0) <= 35:
                 for entry in aged.get('jobs', {}).values():
                     if entry['node'] == n:
-                        reserved[entry['index']] += entry['width']
+                        for slot in entry.get('indices', [entry['index']]):
+                            reserved[slot] += entry['width']
         fit = 0
         for line in rows:
             i, used, num, mode, free, watts, cap, util, sig, _, _, low, *rest = map(int, line.split())

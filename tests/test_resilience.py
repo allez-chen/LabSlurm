@@ -1,0 +1,166 @@
+"""Offline recovery and admission regressions. No scheduler or GPU required."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+BASE = Path(__file__).resolve().parent
+sys.path.insert(0, str(BASE / 'source'))
+import lab_drain as drain
+import lab_storage_gate as gate
+import lab_xid_drain as xid
+import lab_log_cache as logs
+import lab_output as out
+
+NODE = xid.NODE
+NOW = 1900000000
+
+
+def report():
+    return dict(node=NODE, timestamp=NOW, disks={k: dict(level='ok') for k in drain.DISKS})
+
+
+class Health(unittest.TestCase):
+    def test_storage_expiration_and_binding(self):
+        for invalid in (None, {}, dict(report(), timestamp=NOW-121),
+                        dict(report(), timestamp=NOW+5), dict(report(), node='wrong'),
+                        dict(report(), disks={'data': dict(level='ok')})):
+            self.assertFalse(drain.disk_ready(invalid, NODE, NOW))
+        for level in ['warn', 'ok', 'block', 'unknown', None]:
+            d = report()
+            d['disks']['data']['level'] = level
+            self.assertEqual(drain.disk_ready(d, NODE, NOW), level in ('warn', 'ok'))
+        snap = dict(node=NODE, storage=report(), guard=dict(node=NODE, timestamp=NOW, clear=True, gpu_ok=True))
+        self.assertTrue(drain.placement_ready(snap, NODE, NOW))
+        self.assertFalse(drain.placement_ready(snap, NODE, NOW+76))
+        snap['guard']['clear'] = False
+        self.assertFalse(drain.placement_ready(snap, NODE, NOW))
+        with patch.object(drain, 'read_nodes', return_value={NODE:({'MIXED'},'')}), \
+                patch.object(drain, 'node_ready',return_value=False):
+            self.assertTrue(gate.unavailable({NODE}, probe=False))
+
+    def test_combined_drains(self):
+        disks = report()
+        ram = dict(node=NODE, ts=NOW, level='ok', since=NOW-90)
+        disk = 'lab_storage_low_data'
+
+        def decide(reason, fault='', gpu=True):
+            return xid.decision({'MIXED','DRAIN'}, reason, fault, gpu, disks, ram, NOW)
+
+        for reason in [disk, xid.RAM_REASON]:
+            self.assertEqual(decide(reason, xid.REASON), ('Reason='+xid.REASON,))
+            self.assertFalse(decide(reason, gpu=False))
+            self.assertEqual(decide(reason), ('State=UNDRAIN',))
+        for reason in ['operator', 'lab_reboot', xid.REASON, xid.recorder.COUNT_REASON]:
+            self.assertFalse(decide(reason))
+            self.assertFalse(decide(reason, xid.REASON))
+        disks['disks']['data']['level']='block'
+        self.assertEqual(decide(xid.RAM_REASON), ('Reason='+disk,))
+        ram['level']='critical'
+        disks['disks']['data']['level']='ok'
+        self.assertEqual(decide(disk), ('Reason='+xid.RAM_REASON,))
+        ram.update(level='ok', since=NOW-59)
+        self.assertFalse(decide(disk))
+        ram.update(since=NOW-80, ts=NOW-16)
+        self.assertFalse(decide(disk))
+        ram.update(ts=NOW)
+        disks['timestamp']=NOW-130
+        self.assertFalse(decide(xid.RAM_REASON))
+
+    def test_actual_routed_mount(self):
+        with tempfile.TemporaryDirectory() as work:
+            base = Path(work)
+            pool = base / 'pool'
+            pool.mkdir()
+            (base / 'alias').symlink_to(pool)
+            other = next(n for n in gate.IP if n != NODE)
+            mounts = f'1 0 0:5 / {pool} rw - nfs4 {gate.IP[other]}:/data rw'
+            with patch.object(gate,'ROOTS',{str(pool):other}), \
+                    patch.object(Path,'read_text',return_value=mounts) as proc, \
+                    patch.object(os,'geteuid',return_value=1001), \
+                    patch.object(gate,'unavailable',return_value=True) as check:
+                with self.assertRaises(gate.StorageUnavailable):
+                    gate.verify_routes([base/'alias'/'next'],NODE)
+                check.assert_called_once_with({other})
+                proc.return_value = ''
+                with self.assertRaises(gate.StorageUnavailable):
+                    gate.resolved_hosts([pool/'out'], NODE)
+
+    def test_recycled_job_and_requeue(self):
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ,{}), \
+                patch.object(out,'SHARED',Path(work)/'users'), \
+                patch.object(out,'POOLS',Path('/shared_pools')), \
+                patch.object(os.path,'ismount',return_value=True), \
+                patch.object(gate,'unavailable',return_value=False), \
+                patch.object(out,'order',return_value=['p_5090']), \
+                patch.object(os,'geteuid',return_value=1012):
+            def launch(instance):
+                out.prepare([out.LAUNCH,'--local-first','--','train'],str(Path(work)/'test.out'),
+                            'owner',NODE,'42',{},str,instance=instance)
+                return Path(os.environ['LAB_JOB_OUT_DIR'])
+            old=launch('a'*24)
+            (old/'metrics').write_text('old')
+            self.assertEqual(launch('a'*24),old)
+            new=launch('b'*24)
+            self.assertNotEqual(new,old)
+            self.assertFalse((new/'metrics').exists())
+            self.assertEqual((old/'metrics').read_text(),'old')
+
+
+class Recovery(unittest.TestCase):
+    @staticmethod
+    def guard():
+        path = BASE/'render/head/usr/local/lib/lab-storage-guard/guard.py'
+        spec = importlib.util.spec_from_file_location('isolated_guard', path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_identity_and_age(self):
+        g=self.guard()
+        self.assertEqual(g.ORPHAN_GRACE_SECONDS,7200)
+        with patch.object(os,'geteuid',return_value=990):
+            self.assertFalse(g._run_as_owner(g.MPS_UID, g.MPS_UID, self.fail))
+        unit=(BASE/'render/head/etc/systemd/system/lab-orphan-recovery.service').read_text()
+        self.assertIn('User=root', unit)
+        self.assertIn(' --cleanup', unit)
+        self.assertIn('NoNewPrivileges=yes',unit)
+        self.assertNotIn(' --cleanup',(BASE/'render/head/etc/systemd/system/lab-storage-guard.service').read_text())
+
+    def test_signal_tail(self):
+        if not os.geteuid():
+            self.skipTest('spool recovery only runs as owner')
+        with tempfile.TemporaryDirectory() as work, patch.dict(os.environ, SLURM_JOB_ID='29'), \
+                patch.multiple(logs, BASE=Path(work),SHARED=(Path(work),),_session=None,
+                               _signals_installed=False),patch.object(logs,'local_ready',return_value=True):
+            target=Path(work)/'run-local.wandb'
+            source=Path(logs.stage(target,'wandb'))
+            spool=logs._session
+            try:
+                with source.open('wb', buffering=0) as writer:
+                    writer.write(b'begin')
+                    def previous(*_):
+                        writer.write(b'tail')
+                    with patch.object(signal,'getsignal',return_value=previous), \
+                            patch.object(signal,'signal') as register:
+                        logs._install_signal_flush()
+                    register.call_args_list[0].args[1](signal.SIGTERM,None)
+                    self.assertTrue(spool.flushed.wait(2))
+                    self.assertEqual(target.read_bytes(),b'begintail')
+                    logs.finish()
+                    writer.write(b'late')
+                    self.assertTrue(source.exists())
+                logs.recover(spool.root)
+                self.assertEqual(target.read_bytes(),b'begintaillate')
+            finally:
+                logs.finish()
+
+
+if __name__ == '__main__':
+    unittest.main()

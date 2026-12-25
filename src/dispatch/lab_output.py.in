@@ -89,14 +89,22 @@ def healthy(pool, owner):
 
 
 def order(node, owner, reserve):
+    import lab_storage_gate as gate
+
+    def available(pool):
+        host = gate.ROOTS[str(POOLS / pool)]
+        if gate.unavailable({host}):
+            return -1
+        return healthy(pool, owner)
+
     local = LOCAL.get(node)
-    if local and healthy(local, owner) >= FLOOR[local] + reserve:
+    if local and available(local) >= FLOOR[local] + reserve:
         yield local
     choices = []
     for pool in FLOOR:
         if pool == local:
             continue
-        free = healthy(pool, owner)
+        free = available(pool)
         if free >= FLOOR[pool] + reserve:
             choices.append((free, pool))
     for _, pool in sorted(choices, reverse=True):
@@ -189,7 +197,7 @@ def publish_log(path, owner, root):
         pass
 
 
-def prepare(cmd, log, owner, node, job, restored, expand):
+def prepare(cmd, log, owner, node, job, restored, expand, *, instance=None, routed=None):
     if cmd[:2] != [LAUNCH, '--local-first']:
         return cmd, []
     if (
@@ -220,8 +228,15 @@ def prepare(cmd, log, owner, node, job, restored, expand):
     info = []
     destinations = []
 
+    def check(path):
+        if routed is not None:
+            import lab_storage_gate
+            lab_storage_gate.verify_routes([path], node)
+            routed.append(str(path))
+
     def add(path, explicit=False):
         path = Path(os.path.abspath(path))
+        check(path)
         if ':' in str(path):
             return None
         rel = canonical(path, owner)
@@ -285,7 +300,12 @@ def prepare(cmd, log, owner, node, job, restored, expand):
                 destinations.append(v[1])
     root = None
     try:
-        dest = SHARED / owner / 'logs' / 'slurm' / job
+        if instance is None:
+            instance = os.urandom(12).hex()
+        if not re.fullmatch('[a-f0-9]{24}', instance):
+            raise ValueError('invalid output instance')
+        dest = SHARED / owner / 'logs' / 'slurm' / (job + '-' + instance)
+        check(dest)
         root = route_dir(dest, owner, node)
         if root:
             info.append('job=' + root[2])
@@ -296,6 +316,8 @@ def prepare(cmd, log, owner, node, job, restored, expand):
             publish_log(Path(os.path.abspath(log)), owner, root[1])
     except (OSError, ValueError) as exc:
         info.append('job fallback=' + type(exc).__name__)
+    if routed is not None:
+        routed.extend(destinations)
     first = next((primary[x] for x, _ in choices if x in primary), root)
     if first:
         os.environ.update(LAB_OUT_DIR=first[0], LAB_OUT_REAL_DIR=first[1])

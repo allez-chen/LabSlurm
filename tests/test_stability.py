@@ -131,7 +131,7 @@ class Stability(unittest.TestCase):
         )
         self.assertEqual(gate.dependencies(req), {node, gate.ROOTS["/shared_pools/p_ada"]})
         self.assertFalse(gate.hosts("/tmp", ["/shared_alt/a", "/shared/../tmp/x"]))
-        with patch.object(gate.drain, "read_nodes") as states, patch.object(
+        with patch.object(gate.drain,"node_ready",return_value=True), patch.object(gate.drain, "read_nodes") as states, patch.object(
             gate, "nfs_ready"
         ) as rpc:
             for reason in (xid.REASON, gpu.COUNT_REASON, "lab_reboot"):

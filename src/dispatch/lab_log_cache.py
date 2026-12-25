@@ -149,6 +149,8 @@ class Spool:
         self.lease = (self.root / 'lock').open('xb')
         fcntl.flock(self.lease, fcntl.LOCK_EX)
         self.stop = threading.Event()
+        self.wake = threading.Event()
+        self.flushed = threading.Event()
         self.finish_lock = threading.Lock()
         self.finished = False
         self.wandb = {}
@@ -163,9 +165,23 @@ class Spool:
 
     def run(self):
         offsets = {}
-        while not self.stop.wait(INTERVAL):
-            sync(self.root, offsets, False)
-        sync(self.root, offsets, self.can_remove)
+        while not self.stop.is_set():
+            self.wake.wait(INTERVAL)
+            self.wake.clear()
+            if not self.stop.is_set():
+                sync(self.root, offsets, False)
+                self.flushed.set()
+        # A separate W&B writer can outlive this interpreter. Only the
+        # inactive-job recovery service may unlink its transaction stream.
+        sync(self.root, offsets, self.can_remove and not self.wandb)
+
+    def request_flush(self, wait=False):
+        # Never close a writer from a handler that interrupted that writer.
+        self.can_remove = False
+        self.flushed.clear()
+        self.wake.set()
+        if wait:
+            self.flushed.wait(timeout=2)
 
     def finish(self):
         with self.finish_lock:
@@ -179,6 +195,7 @@ class Spool:
                     self.can_remove = False
                     print(f'[lab-log] writer close failed: {type(exc).__name__}', file=sys.stderr)
             self.stop.set()
+            self.wake.set()
             self.thread.join(timeout=30)
             if not self.thread.is_alive():
                 self.lease.close()
@@ -350,12 +367,17 @@ def _install_signal_flush():
 
         def _make_handler(previous):
             def _handle(signum, frame):
-                try:
-                    finish()
-                except Exception:
-                    pass
+                spool = _session
+                if spool and spool.pid == os.getpid():
+                    spool.can_remove = False
                 if callable(previous):
-                    return previous(signum, frame)
+                    try:
+                        return previous(signum, frame)
+                    finally:
+                        if spool and spool.pid == os.getpid():
+                            spool.request_flush()
+                if spool and spool.pid == os.getpid():
+                    spool.request_flush(wait=True)
                 signal.signal(signum, signal.SIG_DFL)
                 os.kill(os.getpid(), signum)
 

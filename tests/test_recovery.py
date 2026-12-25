@@ -42,7 +42,7 @@ class Recovery(unittest.TestCase):
 
     def test_no_resume_or_interruption(self):
         import lab_xid_drain as x
-        with patch.object(x,'detect',return_value=True), patch.object(x.drain,'read_nodes') as state, patch.object(x.subprocess,'run') as call:
+        with patch.object(x,'publish'), patch.object(x.recorder,'preserve'), patch.object(x,'detect',return_value=True), patch.object(x.drain,'read_nodes') as state, patch.object(x.subprocess,'run') as call:
             for flags in ['DRAIN','FAIL','DOWN','REBOOT_REQUESTED']:
                 state.return_value={x.NODE:({flags},'storage')}
                 x.enforce()
@@ -138,7 +138,7 @@ class Recovery(unittest.TestCase):
         import lab_drain
         f=dict(cwd='/tmp',exe='train',script='',output='log',files=['/shared/users/a/checkpoint'],dirs=[],inputs=[])
         node=next(iter(m.storage_hosts(f)))
-        with patch.object(lab_drain,'read_nodes') as nodes:
+        with patch.object(lab_drain,'node_ready',return_value=True), patch.object(lab_drain,'read_nodes') as nodes:
             nodes.return_value={node:({'DRAIN'},'lab_reboot')}
             self.assertTrue(m.unavailable_storage(f))
             nodes.return_value={node:({'DRAIN'},'storage')}

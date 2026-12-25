@@ -399,6 +399,8 @@ def handle_post(ctx, sess, form, client_ip):
                 cmd = [REBOOT_DRAIN, "cancel", node]
                 label = f"已撤销 {node} 的重启排空，请核对主控状态。"
             else:
+                if not lab_drain.node_ready(node):
+                    return fail(node, "节点健康采样缺失或故障尚未解除，未恢复。")
                 cmd = [f"{slurm_bin}/scontrol", "update", f"NodeName={node}", "State=RESUME"]
                 label = f"已恢复节点 {node} 正常调度上线。"
         elif mode in ("drain", "upgrade"):

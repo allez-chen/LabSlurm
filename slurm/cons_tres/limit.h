@@ -137,3 +137,22 @@ static bool lab_whole_request(job_record_t *owner, unsigned count)
     list_iterator_destroy(it);
     return match;
 }
+
+/* The planner cannot grant a stale or resized shared group. */
+static bool lab_shared_request(job_record_t *owner, unsigned cards, unsigned width)
+{
+    if (!owner->gres_list_req || lab_option(owner->comment,"LAB_GPUS=",0)!=(int)cards ||
+        lab_option(owner->comment,"LAB_MPS=",-1)!=0 || lab_loan_width(owner->admin_comment))
+        return false;
+    list_itr_t *it = list_iterator_create(owner->gres_list_req);
+    gres_state_t *gs;
+    bool match = false;
+    while ((gs = list_next(it))) {
+        if (!gs->gres_name || strcmp(gs->gres_name, "shard")) continue;
+        gres_job_state_t *req = gs->gres_data;
+        match = req && req->gres_per_node == (uint64_t)cards * width;
+        break;
+    }
+    list_iterator_destroy(it);
+    return match;
+}

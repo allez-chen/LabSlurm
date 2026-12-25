@@ -79,6 +79,10 @@ class Reasons(unittest.TestCase):
         submitted = int(w.datetime.datetime.fromisoformat(job["submitted"]).timestamp())
         entry = dict(node='gpub', width=4, submitted=submitted, physical=2)
         self.assertIn("预留 4 片", w.shard_note(job, {job["id"]:entry}))
+        multi = dict(entry, width=2, indices=[1,0], devices=[0,3])
+        self.assertIn("GPU 0、3，每卡 2 片", w.shard_note(
+            dict(job, share_count=2), {job["id"]:multi}))
+        self.assertIsNone(w.shard_note(job, {job["id"]:multi}))
         self.assertIsNone(w.shard_note(job, {job["id"]:dict(entry,width=3)}))
         self.assertIsNone(w.shard_note(job, {job["id"]:dict(entry,submitted=submitted-1)}))
 
@@ -99,6 +103,7 @@ class Reasons(unittest.TestCase):
             self.assertIn("等待可用资源", w.cells([J], {}, NOW + 110)["51262"])
 
     def test_latest_candidate_clears_past_rejection(self):
+        self.assertEqual(w.parse(event("prior_skipped=10 " + TRACE), NOW), w.parse(event(TRACE), NOW))
         positive = "candidate=0 sample=15 slots= 0/0:score=999,free=0.7"
         self.assertEqual(w.parse(event(positive) + "\n" + event(TRACE, NOW - 1), NOW)[0][-1], [])
         self.assertFalse(w.parse(event(TRACE, NOW - 120), NOW))

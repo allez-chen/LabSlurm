@@ -551,6 +551,13 @@ except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError):
     pass
 
 
+payload.pop("guard", None)
+payload.pop("storage", None)
+try:
+    payload["guard"] = json.loads(Path("/run/lab-xid-drain/health").read_bytes())
+except (OSError, ValueError):
+    pass
+
 # lab-storage-guard v1
 try:
     storage = json.loads(Path("/run/lab-storage-guard/status.json").read_text())

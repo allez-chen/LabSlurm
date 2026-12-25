@@ -52,7 +52,13 @@ def load(branch, filename):
 def dry(branch, *options, accepted=None):
     args = ['lab-submit', '--dry-run', *options, '--', 'python', 'example.py']
     prog = load(branch, 'lab-submit')
-    prog.update(local_node_name=lambda: A, load_states=lambda: {})
+    import time
+    ts = time.time()
+    states = {n: dict(node=n, guard=dict(node=n, timestamp=ts, clear=True, gpu_ok=True),
+                      storage=dict(node=n, timestamp=ts, disks={
+                          k: dict(level='ok') for k in lab_drain.DISKS}))
+              for n in plan.PART}
+    prog.update(local_node_name=lambda: A, load_states=lambda: states)
     buf = io.StringIO()
     with patch.object(sys, 'argv', args), patch.object(
         lab_auto, 'load_index', return_value={}

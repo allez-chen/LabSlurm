@@ -16,11 +16,12 @@ PRIVATE = Path("/run/lab-private-ram")
 MAX_AGE = 90
 LINE = re.compile(
     r"(?:\[[^]]{1,48}\] )?select/cons_tres: lab_(?:choose|filter): lab-placement "
-    r"job=(\d{1,10}) node=([\w-]{1,40}) (?:reject=(\w+)|candidate=(-?\d+) sample=\d+ slots=(.*))"
+    r"job=(\d{1,10}) node=([\w-]{1,40}) (?:prior_skipped=\d+ )?(?:reject=(\w+)|candidate=(-?\d+) sample=\d+ slots=(.*))"
 )
 # Trace format is Slurm slot / physical device. Never expose a raw log or a job comment.
 SLOT = re.compile(r"^\d+/(\d{1,2}):([a-z_]+)$")
 LABEL = {
+    "policy_unavailable": "派发策略不可用，暂停新增分配",
     "trio_unproven": "已有 2 项，缺少支持第 3 项并行的性能记录，低负载条件也未满足",
     "count_or_power": "暂不允许增加并行作业",
     "manual_count": "已达手动模式并行上限",
@@ -368,6 +369,15 @@ def shard_note(job, plans):
         row = plans[str(job["id"])]
         submitted = int(datetime.datetime.fromisoformat(job["submitted"]).timestamp())
         request = job.get("colocate") or {}
+        if row.get("indices"):
+            count = job.get("share_count", 1)
+            devices = row["devices"]
+            if (submitted == row["submitted"] and row["node"] in targets(job)
+                    and len(devices) == len(set(devices)) == count
+                    and request.get("req_shards") == count * row["width"]):
+                cards = "、".join(map(str, sorted(devices)))
+                return f"{row['node']} · 联合预留 GPU {cards}，每卡 {row['width']} 片，仍需同时满足负载等条件"
+            return None
         matches = (request.get("req_gpu") == 1 if row.get("whole")
                    else request.get("req_shards") == row["width"])
         if matches and row["submitted"] == submitted and row["node"] in targets(job):
