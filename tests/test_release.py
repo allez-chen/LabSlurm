@@ -138,6 +138,16 @@ class Web(unittest.TestCase):
                     marker.write_text(invalid)
                     self.assertEqual(d.installed_version(), 'dev')
 
+    def test_queue_guidance(self):
+        source = here / "source"
+        for name in ('AGENTS.md', 'AGENT_SLURM_GUIDE.md', 'install-ai-rule.sh'):
+            self.assertIn('NOT FIFO', (source / name).read_text())
+        for name in ('AGENT_SLURM_GUIDE.md','README_SLURM.md'):
+            text = (source / name).read_text()
+            self.assertIn('sprio -j 1234',text)
+            self.assertIn('%i|%P|%Q|%t|%r|%S',text)
+            self.assertIn('Resources',text)
+
     def test_content(self):
         source = here / "source"
         self.assertIn(

@@ -30,7 +30,7 @@ LABEL = {
     "load_missing": "等待有效的最新负载采样",
     "load_warmup": "同卡组合变化，通常采样 2 分钟，稳定组合恢复时最快 30 秒",
     "load_cpu": "整机 CPU 平均利用率 ≥ 80%",
-    "load_gpu": "平均利用率 ≥ 80%，未通过共享收益或余量检查",
+    "load_gpu": "GPU 平均利用率达到 90% 后需满足高负载共享条件，达到 98% 暂停新增共享",
     "load_ram": "主机内存余量不足",
     "ram_auto_floor": "Auto 内存余量不足，需留出整机内存的 20% 加 4 GiB",
     "ram_manual_floor": "手动内存余量不足，需覆盖本作业硬上限、整机内存的 5% 和 4 GiB",
@@ -328,7 +328,7 @@ def explanation(job, history, nodes, devices=None, now=0):
         return "等待目标节点可用", details
     if "trio_unproven" in codes:
         details.append(
-            "同卡组合稳定 5 分钟，CPU、GPU 平均利用率均低于 80%，主机内存余量满足申请要求 时可放宽并行数。"
+            "同卡组合稳定 5 分钟，CPU 平均利用率低于 80%、GPU 平均利用率低于 90%，主机内存余量满足申请要求时可放宽并行数。"
         )
     if not details and (job.get("colocate") or {}).get("req_gpu"):
         summary = "等待整卡资源"

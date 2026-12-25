@@ -59,7 +59,26 @@ class Test(unittest.TestCase):
             rows,old=qualify(d,[r],t,t,old,(1024,8,{}))
             self.assertEqual(next(iter(old.values()))['status'],2 if i<8 else 1)
             self.assertEqual(rows[0][-1],int(i==20))
-        self.assertEqual(admission([[i*15,10,80,70,30] for i in range(21)])[0],4)
+        for gpu,expected in ((80,1),(89.99,1),(90,4),(97.99,4),(98,4),(100,4)):
+            self.assertEqual(admission([[i*15,10,gpu,70,30] for i in range(21)])[0],expected)
+        self.assertEqual(admission([[i*15,80,85,70,30] for i in range(21)])[0],3)
+
+    def test_all_occupancies_use_raw_mean_and_keep_mixed_ceiling(self):
+        for n in (1,2,3,4):
+            for value,status,expected in [(50.01,1,51),(85,1,85),(89.99,1,90),(90,4,90),
+                                          (95,4,95),(97.99,4,97),(98,4,98),(100,4,100)]:
+                g=dict(slurm_idx=0,uuid='x',util_gpu=value,mem_total_mib=32000,mem_used_mib=6000)
+                d=dict(gpus=[g],host_metrics=dict(cpu_pct=30,interval_s=15),
+                       mem_avail_gib=100,mem_total_gib=120)
+                row=(0,4,n,1,26000,80,300,round(value),33,60,50)
+                old={}
+                for t in range(1000,1301,15):
+                    d['host_metrics']['sampled_at']=t
+                    rows,old=qualify(d,[row],t,t,old,(1024,8,{}))
+                v=next(iter(old.values()))
+                self.assertEqual((v['status'],v['mixed_gpu'],rows[0][-1]),
+                                 (status,expected,int(status==1)),(value,n))
+
     def test_time_weighted_mixed_threshold(self):
         row = (0, 4, 2, 1, 26000, 80, 300, 35, 33, 60, 50)
         g = dict(slurm_idx=0, uuid='x', mem_total_mib=32000, mem_used_mib=6000)

@@ -190,10 +190,9 @@ static lab_eff_t lab_efficiency(job_record_t *job,const char *node,time_t now)
 
 static bool lab_busy_fit(int tier,int gpu,int bw,int source,int watts,int cap)
 {
-    if(gpu<80 || gpu>=95 || tier<1 || bw<0 || source!=1 || watts<=0 || cap<=0)
-        return false;
-    if(gpu>=90)return tier==2 && bw<40 && 10L*watts<8L*cap;
-    return bw<65 && 10L*watts<9L*cap;
+    /* The feed classifies the raw rolling mean before integer conversion. */
+    return gpu>=90 && gpu<98 && tier==2 && bw>=0 && bw<40 && source==1 &&
+           watts>0 && cap>0 && 10L*watts<8L*cap;
 }
 
 
@@ -599,7 +598,7 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
              * group needs 2 minutes for ordinary sharing and 5 for overflow.
              * Only a fresh matching forecast can bridge that gap for #4. */
             if(!sig || observed>now || now-observed>25 || w<=0) LAB_DENY("load_missing")
-            /* Field 24 is ceil(time-weighted GPU percent), not the short ranking average. */
+            /* Field 24 rounds the rolling mean up for mixed-mode, down for state 4. */
             if(mixed && mixed_gpu>50) LAB_DENY("mixed_gpu_busy")
             if(mixed && mixed_gpu<0 && load_state==1) LAB_DENY("mixed_load_missing")
             if(load_state==2) LAB_DENY("load_warmup")

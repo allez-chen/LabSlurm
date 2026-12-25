@@ -95,6 +95,23 @@ class Health(unittest.TestCase):
                 with self.assertRaises(gate.StorageUnavailable):
                     gate.resolved_hosts([pool/'out'], NODE)
 
+    def test_local_login_without_shared_home(self):
+        cmd = [out.LAUNCH, '--local-first', '--', 'train']
+        with patch.object(os, 'geteuid', return_value=1111), patch.dict(os.environ, {}), \
+                patch.object(gate, 'verify_routes', side_effect=gate.StorageUnavailable('blocked')) as verify:
+            args = ('local.log', 'local', NODE, '21', {}, str)
+            routed = []
+            result, notes = out.prepare(cmd,*args,routed=routed,shared_home=False)
+            self.assertEqual(result,['train'])
+            self.assertEqual(routed,[])
+            verify.assert_not_called()
+            self.assertIn('original log path',notes[0])
+            with self.assertRaises(gate.StorageUnavailable):
+                out.prepare(cmd,*args,routed=[],shared_home=True)
+            explicit = cmd[:2]+['--out-dir','/shared/users/local/results/demo']+cmd[2:]
+            with self.assertRaises(gate.StorageUnavailable):
+                out.prepare(explicit,*args,routed=[],shared_home=False)
+
     def test_recycled_job_and_requeue(self):
         with tempfile.TemporaryDirectory() as work, patch.dict(os.environ,{}), \
                 patch.object(out,'SHARED',Path(work)/'users'), \

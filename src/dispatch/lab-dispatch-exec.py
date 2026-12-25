@@ -121,6 +121,9 @@ def main():
     if req.get('v') == 2:
         try:
             route.verify_target(req, local_node, pw)
+            # Only the controller-managed binding table can establish a
+            # shared home. Never infer one from a node-local login name.
+            shared_home = primary_user in json.loads(route.BINDINGS.read_bytes())['users']
         except (ValueError, KeyError, TypeError, OSError) as e:
             abort('binding', e, 126)
     phase = 'identity'
@@ -218,7 +221,7 @@ def main():
 
             cmd, route_notes = lab_output.prepare(
                 cmd, path, primary_user, local_node, job_id, restored, expand,
-                instance=instance, routed=routed if req.get('v') == 2 else None
+                instance=instance, routed=routed, shared_home=shared_home
             )
         except (ValueError, OSError) as e:
             abort('output', e, 126, pw)

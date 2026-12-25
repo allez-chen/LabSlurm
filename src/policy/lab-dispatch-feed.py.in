@@ -213,7 +213,7 @@ def admission(series):
     if not values or not all(math.isfinite(x) and x >= 0 for x in values):
         return 0, None
     cpu, gpu, _, ram = values
-    reason = 3 if cpu >= 80 else 4 if gpu >= 80 else 1
+    reason = 3 if cpu >= 80 else 4 if gpu >= 90 else 1
     return reason, values
 
 
@@ -304,8 +304,10 @@ def qualify(d, rows, ts, now, old, committed, fast=()):
                 updated[key] = dict(
                     samples=history,
                     stats=stats,
-                    # Round up so even 50.01% fails the inclusive mixed-mode cap.
-                    mixed_gpu=math.ceil(values[1]) if values else -1,
+                    # Round up near the inclusive mixed-mode ceiling (50%).
+                    # The high-load band is [90,98), so 97.01 must not become 98.
+                    mixed_gpu=(math.floor(values[1]) if status == 4
+                               else math.ceil(values[1]) if values else -1),
                     low=low,
                     status=status,
                     ram=[total_mib, left_mib, committed[0]],

@@ -197,7 +197,7 @@ def publish_log(path, owner, root):
         pass
 
 
-def prepare(cmd, log, owner, node, job, restored, expand, *, instance=None, routed=None):
+def prepare(cmd, log, owner, node, job, restored, expand, *, instance=None, routed=None, shared_home=True):
     automatic = cmd[:2] == [LAUNCH, '--local-first']
     if not automatic and cmd[:2] != [LAUNCH,'--explicit-only']:
         return cmd, []
@@ -300,7 +300,11 @@ def prepare(cmd, log, owner, node, job, restored, expand, *, instance=None, rout
             if ':' not in v[1] and v[1] not in destinations:
                 destinations.append(v[1])
     root = None
-    if automatic:
+    # Only the synthetic log tree is optional. Explicit output paths and
+    # launch dependencies still pass all existing route checks.
+    if automatic and not shared_home:
+        info.append('local account: original log path')
+    if automatic and shared_home:
         try:
             if instance is None:
                 instance = os.urandom(12).hex()
