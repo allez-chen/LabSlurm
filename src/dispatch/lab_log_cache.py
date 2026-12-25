@@ -78,12 +78,20 @@ def compare(src, dst, size):
             raise ValueError('log prefix changed')
 
 
-def copy_tail(folder, known=None, final=False):
+def copy_tail(folder, known=None, final=False, owner=None):
     """Advance only our reserved inode. Recheck the full prefix on recovery."""
     target, dev, ino = json.loads((folder / 'target.json').read_bytes())
     target = Path(target)
     if not NAME.fullmatch(target.name) or not shared(target.parent.resolve(strict=True)):
         raise ValueError('unexpected log destination')
+    if owner is not None:
+        parent = target.parent.resolve(strict=True)
+        if (not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9._-]*', owner)
+                or not any(root / '.access' / owner / 'files' in (parent, *parent.parents)
+                           for root in (Path('/shared/users'), *(
+                               Path('/shared_pools') / pool / 'users'
+                               for pool in ('p_5090', 'p_pro6000', 'p_ada'))))):
+            raise ValueError('log target outside verified account')
     source = folder / target.name
     flags = os.O_NOFOLLOW | os.O_NONBLOCK
     src = os.open(source, flags | os.O_RDONLY)
@@ -129,13 +137,13 @@ def copy_tail(folder, known=None, final=False):
     return size
 
 
-def sync(root, offsets, final):
+def sync(root, offsets, final, owner=None):
     failed = False
     for folder in root.glob('stream-*'):
         if folder.is_symlink() or not (folder / 'target.json').is_file():
             continue
         try:
-            offsets[folder] = copy_tail(folder, offsets.get(folder), final)
+            offsets[folder] = copy_tail(folder, offsets.get(folder), final, owner)
         except (OSError, ValueError, TypeError) as exc:
             failed = True
             print(f'[lab-log] retained {folder}: {type(exc).__name__}', file=sys.stderr)
@@ -225,7 +233,7 @@ def finish():
         _session.finish()
 
 
-def recover(root):
+def recover(root, owner=None):
     root = Path(root).absolute()
     meta = root.lstat()
     if (
@@ -239,7 +247,7 @@ def recover(root):
         raise ValueError('private spool directory required')
     with (root / 'lock').open('rb') as lease:
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not sync(root, {}, True) or any(p.name != 'lock' for p in root.iterdir()):
+        if not sync(root, {}, True, owner) or any(p.name != 'lock' for p in root.iterdir()):
             raise RuntimeError('retained unverified streams')
         (root / 'lock').unlink()
         root.rmdir()
@@ -396,6 +404,6 @@ def install():
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3 or sys.argv[1] != '--recover':
+    if len(sys.argv) not in (3, 4) or sys.argv[1] != '--recover':
         raise SystemExit('usage: lab_log_cache.py --recover /var/tmp/lab-log-JOB-RANDOM')
-    recover(sys.argv[2])
+    recover(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else None)

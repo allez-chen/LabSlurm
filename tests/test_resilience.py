@@ -133,6 +133,44 @@ class Recovery(unittest.TestCase):
         self.assertIn('NoNewPrivileges=yes',unit)
         self.assertNotIn(' --cleanup',(BASE/'render/head/etc/systemd/system/lab-storage-guard.service').read_text())
 
+    def test_mps_attempt_and_local_group(self):
+        from types import SimpleNamespace as NS
+        g = self.guard()
+        billing = NS(dispatch_owner=lambda line: 'alice', canonical=lambda a: a)
+        stamp = int(time.mktime(time.strptime('2026-12-20T13:00:30','%Y-%m-%dT%H:%M:%S')))
+        row = (f'22|931|{NODE}|COMPLETED|2026-12-20T13:00:00|2026-12-20T13:01:00|'
+               'u_alice|sbatch --comment=LAB_OWNER=alice;LAB_TARGET=auto;LAB_MPS=1;')
+        users = {'alice': {NODE: {'user':'local','uid':1001}}}
+        u = NS(pw_name='local',pw_uid=1001,pw_gid=1024)
+        def check(rows,gid=1024):
+            return g.recovery_binding(NODE,'22',stamp,gid,rows,users,billing)
+        with patch.object(g.pwd,'getpwnam',return_value=u), \
+                patch.object(g.pwd,'getpwall',return_value=[u]), \
+                patch.object(g.grp,'getgrgid',return_value=NS(gr_mem=[])) as lookup:
+            self.assertEqual(check([row]),('alice',1024))
+            for records in ([], [row,row], [row.replace('MPS=1','MPS=0')],
+                            [row.replace('13:01:00','13:00:01')], [row.replace('u_alice','u_other')],
+                            [row.replace('COMPLETED','RUNNING')], [row.replace('|931|','|1001|')]):
+                self.assertRaises(ValueError,check,records)
+            self.assertRaises(ValueError,check,[row],999)
+            lookup.return_value=NS(gr_mem=['other'])
+            self.assertRaises(ValueError,check,[row])
+
+    def test_wrong_spool_owner_keeps_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            dest=root/'run-foo.wandb'
+            stream=root/'stream-test'
+            stream.mkdir()
+            with patch.object(logs,'SHARED',(root,)):
+                logs.reserve(stream,dest)
+                source=stream/dest.name
+                source.write_bytes(b'pending')
+                with self.assertRaises(ValueError):
+                    logs.copy_tail(stream,final=True,owner='someone')
+                self.assertEqual(source.read_bytes(),b'pending')
+                self.assertEqual(dest.stat().st_size,0)
+
     def test_signal_tail(self):
         if not os.geteuid():
             self.skipTest('spool recovery only runs as owner')

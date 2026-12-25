@@ -1,6 +1,8 @@
 #!/usr/bin/python3
 """Local disk policy and orphaned job-cache janitor. Changes require --apply or --cleanup. Units are decimal GB."""
 import argparse
+import grp
+import sys
 import json
 import os
 from pathlib import Path
@@ -87,7 +89,60 @@ def _valid_cache_owner(uid):
     return uid == MPS_UID or 1000 <= uid < 60000
 
 
-def _run_as_owner(uid, gid, fn):
+def recovery_binding(node, jid, stamp, gid, rows, users, billing):
+    """Match one completed dispatch attempt and its current, unique local login."""
+    def epoch(value):
+        try:
+            return int(time.mktime(time.strptime(value, "%Y-%m-%dT%H:%M:%S")))
+        except (ValueError, OverflowError):
+            return 0
+
+    matches = []
+    for line in rows:
+        fields = line.split('|', 7)
+        if len(fields) != 8:
+            continue
+        job, uid, site, status, start, end, acct, submit = fields
+        if (job != jid or uid != '@@DISPATCH_UID@@' or site != node
+                or not status or status.split()[0] not in {
+                    'COMPLETED', 'FAILED', 'CANCELLED', 'TIMEOUT', 'OUT_OF_MEMORY',
+                    'BOOT_FAIL', 'NODE_FAIL', 'PREEMPTED', 'REQUEUED'}
+                or not 0 < epoch(start) <= stamp <= epoch(end) + 1):
+            continue
+        owner = billing.dispatch_owner(submit)
+        if (not owner or ';LAB_MPS=1;' not in submit.rsplit('--comment=', 1)[-1]
+                or (acct != 'lab' and billing.canonical('u_' + owner.lower()) != billing.canonical(acct))):
+            continue
+        matches.append(owner)
+    if len(matches) != 1:
+        raise ValueError("no unique MPS job attempt")
+    owner = matches[0]
+    entry = users[owner][node]
+    account = pwd.getpwnam(entry['user'])
+    group = account.pw_gid
+    if (account.pw_uid != int(entry['uid']) or not 1000 <= account.pw_uid < 60000
+            or group < 1000 or group != gid
+            or any(p.pw_gid == group and p.pw_uid != account.pw_uid for p in pwd.getpwall())
+            or set(grp.getgrgid(group).gr_mem) - {account.pw_name}):
+        raise ValueError("unverified local storage group")
+    return owner, group
+
+
+def mps_binding(node, jid, entry, st):
+    sys.path.insert(0, '/opt/lab-slurm/bin')
+    import lab_billing_identity as billing
+
+    born = int(subprocess.check_output(['/usr/bin/stat', '-c', '%W', str(entry)],
+                                       text=True, timeout=3))
+    rows = subprocess.check_output([
+        str(Path(SCTL).with_name('sacct')), '-aXnDP', '-j', jid, '-o',
+        'JobIDRaw,UID,NodeList,State,Start,End,Account,SubmitLine'
+    ], text=True, timeout=8).splitlines()
+    users = json.loads(Path('/etc/slurm/user_bindings.json').read_bytes())['users']
+    return recovery_binding(node, jid, born or int(st.st_ctime), st.st_gid, rows, users, billing)
+
+
+def _run_as_owner(uid, gid, fn, *, binding=None):
     if os.geteuid() != 0:
         if os.geteuid() == uid:
             fn()
@@ -99,7 +154,15 @@ def _run_as_owner(uid, gid, fn):
             # Never adopt a group supplied by the directory metadata.
             account = pwd.getpwuid(uid)
             gid = account.pw_gid
-            os.initgroups(account.pw_name, gid)
+            if binding is not None:
+                if uid != MPS_UID:
+                    raise ValueError("invalid recovery identity")
+                # Keep the service UID and only the verified per-user storage
+                # group. No credentials or general login groups are inherited.
+                os.setgroups([account.pw_gid])
+                gid = binding[1]
+            else:
+                os.initgroups(account.pw_name, gid)
             os.setresgid(gid, gid, gid)
             os.setresuid(uid, uid, uid)
             if os.getuid() != uid or os.geteuid() != uid:
@@ -166,22 +229,35 @@ def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, 
             ):
                 continue
 
+            kwargs = {}
+            if st.st_uid == MPS_UID and recover_fn is None:
+                try:
+                    kwargs["binding"] = mps_binding(node, m[1], entry, st)
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                    failures += 1
+                    print("MPS spool retained: unverified binding", m[1], flush=True)
+                    continue
+
             def _do_recover(target=entry, before=st, jid=m[1]):
                 unchanged(target, before, jid)
                 if recover_fn is not None:
                     recover_fn(target)
                 else:
+                    args = ["/usr/bin/python3", "-ISB", LOG_CACHE_BIN, "--recover", str(target)]
+                    if kwargs:
+                        args.append(kwargs["binding"][0])
                     subprocess.run(
-                        ["/usr/bin/python3", "-ISB", LOG_CACHE_BIN, "--recover", str(target)],
+                        args,
                         check=True,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                         timeout=30,
                     )
 
-            if _run_as_owner(st.st_uid, st.st_gid, _do_recover):
+            if _run_as_owner(st.st_uid, st.st_gid, _do_recover, **kwargs):
                 recovered += 1
             else:
+                print("spool retained: verification incomplete", m[1], flush=True)
                 failures += 1
 
     candidates = []
