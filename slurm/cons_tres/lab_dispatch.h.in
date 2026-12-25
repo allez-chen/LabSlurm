@@ -25,7 +25,7 @@ static int lab_option(const char *s, const char *key, int fallback)
     return (end>p && (*end==';'||!*end) && v>=0 && v<=1024)?(int)v:fallback;
 }
 
-static int lab_read(const char *name, char *buf, size_t len)
+static int lab_read_file(const char *name, char *buf, size_t len)
 {
     int fd=open(name,O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC);
     if(fd<0) return 0;
@@ -39,6 +39,41 @@ static int lab_read(const char *name, char *buf, size_t len)
     close(fd);
     if(n<=0) return 0;
     buf[n]=0;return (int)n;
+}
+
+/* A single locked filter invocation only. Never reuse admission or retry
+ * information after a job can be allocated, edited or removed. */
+typedef struct { char name[192]; char *data; int size; size_t capacity; } lab_file_t;
+typedef struct {
+    lab_file_t files[64];
+    unsigned count;
+    list_t *active;
+} lab_frame_t;
+static _Thread_local lab_frame_t *lab_frame;
+
+static int lab_read(const char *name, char *buf, size_t len)
+{
+    lab_frame_t *f=lab_frame;
+    if (!f || strlen(name)>=sizeof(f->files[0].name))
+        return lab_read_file(name,buf,len);
+    for (unsigned i=0;i<f->count;i++) {
+        lab_file_t *e=&f->files[i];
+        if (e->capacity==len && !strcmp(e->name,name)) {
+            if(e->size) memcpy(buf,e->data,e->size+1);
+            return e->size;
+        }
+    }
+    int n=lab_read_file(name,buf,len);
+    if (f->count<64) {
+        lab_file_t *e=&f->files[f->count];
+        if(n && !(e->data=malloc(n+1)))return n;
+        if(n)memcpy(e->data,buf,n+1);
+        strcpy(e->name,name);
+        e->size=n;
+        e->capacity=len;
+        f->count++;
+    }
+    return n;
 }
 
 static bool lab_present(sock_gres_t *sg, int t)
@@ -61,16 +96,21 @@ static void lab_restrict(bitstr_t *b,int t)
 /* A prediction applies only to this pending job, card and set of incumbents. */
 static bool lab_match(job_record_t *job,const char *node,int idx,unsigned int sig,bool veto)
 {
-    char path[160],buf[240],key[33];
-    unsigned int ids[4]={0};
+    char path[160],buf[512],key[33];
+    unsigned int ids[32]={0};
     long when;
     const char *tag=job->comment?strstr(job->comment,";LAB_KEY="):NULL;
-    if(!tag || idx<0 || idx>=4 || !sig || strlen(tag+9)<33) return false;
+    if(!tag || idx<0 || idx>=32 || !sig || strlen(tag+9)<33) return false;
     snprintf(path,sizeof(path),"/run/lab-auto/%s%u.%s",veto?"avoid-":"",job->job_id,node);
     if(!lab_read(path,buf,sizeof(buf))) return false;
     time_t now=time(NULL);
-    if(sscanf(buf,"%ld %32[0-9a-f] %u %u %u %u",&when,key,&ids[0],&ids[1],&ids[2],&ids[3])!=6)
-        return false;
+    int offset=0;
+    if(sscanf(buf,"%ld %32[0-9a-f]%n",&when,key,&offset)!=2)return false;
+    for(int i=0;i<=idx || i<4;i++) {
+        int size=0;
+        if(sscanf(buf+offset," %u%n",&ids[i],&size)!=1)return false;
+        offset+=size;
+    }
     return when>=now-30 && when<=now+3 && strlen(key)==32 &&
         !strncmp(tag+9,key,32) && tag[41]==';' && ids[idx]==sig;
 }
@@ -121,13 +161,13 @@ static double lab_idle_bonus(lab_pressure_t q, const job_record_t *job, time_t n
 #include "ram_floor.h"
 /* Optional score is bound to a specific attempt, strict workload key and
  * live co-tenants. Stale records can neither unlock nor demote a card. */
-typedef struct {unsigned sig[4]; int tier[4],delta[4];} lab_eff_t;
+typedef struct {unsigned sig[32]; int tier[32],delta[32];} lab_eff_t;
 
 static lab_eff_t lab_efficiency(job_record_t *job,const char *node,time_t now)
 {
     lab_eff_t out={0};
     const char *tag=job->comment ? strstr(job->comment,";LAB_KEY=") : NULL;
-    char path[160],buf[256],key[33],tail;
+    char path[160],buf[1024],key[33],tail;
     long stamp,submit;
     if(!tag || strlen(tag+9)<33 || tag[41]!=';' || !job->details) return out;
     snprintf(path,sizeof(path),"/run/lab-auto/eff-%u.%s",job->job_id,node);
@@ -136,7 +176,8 @@ static lab_eff_t lab_efficiency(job_record_t *job,const char *node,time_t now)
     if(sscanf(buf,"%ld %ld %32[0-9a-f]%n",&stamp,&submit,key,&off)!=3 ||
        stamp>now+3 || stamp<now-30 || submit!=job->details->submit_time ||
        strlen(key)!=32 || strncmp(key,tag+9,32))return out;
-    for(int i=0;i<4;i++){
+    for(int i=0;i<32;i++){
+        if(i>=4 && sscanf(buf+off," %c",&tail)!=1)break;
         int len=0;
         if(sscanf(buf+off," %u:%d:%d%n",&out.sig[i],&out.tier[i],&out.delta[i],&len)!=3 ||
            out.tier[i]<-1 || out.tier[i]>2 || out.delta[i]<-100 || out.delta[i]>100)
@@ -507,7 +548,7 @@ static int lab_choose(sock_gres_t *sg, job_record_t *job, const char *node, bool
         unsigned waiting=aged.held[t];
         bool lent=false;
         int grade=0,delta=0;
-        if(t<4 && sig && eff.sig[t]==sig && n && mode==1 && mps==1){
+        if(t<32 && sig && eff.sig[t]==sig && n && mode==1 && mps==1){
             grade=eff.tier[t];delta=eff.delta[t];
         }
         if(protected_card && job->job_id==fence.id) waiting=0;
@@ -717,7 +758,7 @@ static bool lab_ram_admit(job_record_t *job,const char *node,uint64_t allocated)
     return newer<=free_mb && request<=free_mb-newer;
 }
 
-static bool lab_filter(list_t *socks,job_record_t *job,const char *node,uint64_t allocated)
+static bool lab_filter_inner(list_t *socks,job_record_t *job,const char *node,uint64_t allocated)
 {
     int mode=lab_mode();
     if(mode<0){LAB_REJECT("policy_unavailable");return false;}
@@ -763,5 +804,16 @@ static bool lab_filter(list_t *socks,job_record_t *job,const char *node,uint64_t
         for(int i=0;sg->bits_by_sock && i<sg->sock_cnt;i++) lab_restrict(sg->bits_by_sock[i],best);
     }
     list_iterator_destroy(it);
+    return ok;
+}
+
+static bool lab_filter(list_t *socks,job_record_t *job,const char *node,uint64_t allocated)
+{
+    lab_frame_t frame={0}, *previous=lab_frame;
+    lab_frame=&frame;
+    bool ok=lab_filter_inner(socks,job,node,allocated);
+    lab_frame=previous;
+    for(unsigned i=0;i<frame.count;i++)free(frame.files[i].data);
+    if(frame.active)list_destroy(frame.active);
     return ok;
 }

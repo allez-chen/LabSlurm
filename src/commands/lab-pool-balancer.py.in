@@ -13,7 +13,7 @@ Policies:
   4. Full-Pool Overflow Eviction: if ANY pool drops below 100 GB available, migrate oldest cold pool dirs (>= 5 GiB, idle >= 2d) to the roomiest healthy
      pool (>= 1.5 TiB free) and atomically update the /shared/users/... symlink.
 """
-import argparse, base64, fcntl, hashlib, json, os, re, socket, stat, subprocess, sys, time
+import argparse, base64, fcntl, secrets, json, os, re, socket, stat, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, '/opt/lab-slurm/bin')
@@ -289,9 +289,8 @@ def transfer(local, remote, push):
 
 
 def stage_for(src, dst):
-    # Reuse only a matching source inode, account and path on retries.
-    key = [src[k] for k in ('user', 'rel', 'pool', 'ino')] + [dst]
-    token = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:40]
+    # Never reuse the token of a quarantined original, even after inode reuse.
+    token = secrets.token_hex(20)
     req = dict(user=src['user'], rel=src['rel'], pool=dst, token=token, stage=True)
     req.update(rpc(dict(req, op='prepare')))
     return req
@@ -305,26 +304,36 @@ def verify(req, source):
         raise RuntimeError('destination verification failed')
 
 
+def discard_copy(req):
+    try:
+        rpc(dict(req, op='drop'))
+    except Exception as exc:
+        log_msg('[RETAINED COPY] ' + req['token'] + ' ' + str(exc))
+
+
 def run_copy(src, dst, signature):
     local_pool = NODE_TO_POOL.get(LOCAL_NODE, PRIMARY)
     stage = stage_for(src, dst)
-    if src['pool'] == local_pool:
-        transfer(src, stage, True)
-    elif dst == local_pool:
-        transfer(stage, src, False)
-    else:
-        # Both endpoints are remote: relay via isolated local controller HDD staging.
-        if get_pool_stats()[local_pool]['avail'] < signature['bytes'] + POOLS[local_pool]['reserve']:
-            raise RuntimeError('insufficient protected relay space')
-        relay = stage_for(src, local_pool)
-        transfer(relay, src, False)
-        verify(relay, signature)
-        transfer(relay, stage, True)
+    try:
+        if src['pool'] == local_pool:
+            transfer(src, stage, True)
+        elif dst == local_pool:
+            transfer(stage, src, False)
+        else:
+            if get_pool_stats()[local_pool]['avail'] < signature['bytes'] + POOLS[local_pool]['reserve']:
+                raise RuntimeError('insufficient protected relay space')
+            relay = stage_for(src, local_pool)
+            try:
+                transfer(relay, src, False)
+                verify(relay, signature)
+                transfer(relay, stage, True)
+            finally:
+                discard_copy(relay)
         verify(stage, signature)
-        rpc(dict(relay, op='drop'))
         return stage
-    verify(stage, signature)
-    return stage
+    except BaseException:
+        discard_copy(stage)
+        raise
 
 
 def physical(pool, user, rel):
@@ -417,12 +426,18 @@ def guarded_move(cand, dst):
     if status[dst]['avail'] < max(DEST_HEALTHY_MIN, sig['bytes'] + POOLS[dst]['reserve']):
         raise RuntimeError('destination capacity guard')
     stage = run_copy(src, dst, sig)
-    if rpc(dict(src, op='digest')) != sig:
-        raise RuntimeError('source changed, original retained')
-    if not safe_to_switch(src, dst):
-        return False
-    logical_matches(src)
-    log_msg('[VERIFIED] ' + stage['token'] + ' ' + cand['logical'] + ' -> ' + dst)
+    try:
+        if rpc(dict(src, op='digest')) != sig:
+            raise RuntimeError('source changed, original retained')
+        if not safe_to_switch(src, dst):
+            discard_copy(stage)
+            return False
+        logical_matches(src)
+        log_msg('[VERIFIED] ' + stage['token'] + ' ' + cand['logical'] + ' -> ' + dst)
+    except BaseException:
+        discard_copy(stage)
+        raise
+    # From publication onwards, a timeout may hide a successful rename.
     publish(src, stage)
     log_msg('[PUBLISHED] ' + stage['token'])
     old = dict(src, token=stage['token'], stage=True)
@@ -452,7 +467,7 @@ def migrate_dir(cand, dst_pool, dry_run=False):
 def discover_candidates():
     # Discover links on the local primary tree. Never stat a foreign NFS target.
     base = worker.BASE / PRIMARY / 'raw'
-    if not base.is_dir():
+    if worker.LOCAL != PRIMARY or not base.is_dir():
         log_msg('[SKIP] primary raw ext4 tree is not local on this host; skipping symlink migration')
         return []
     results = []

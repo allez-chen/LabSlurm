@@ -76,11 +76,11 @@ static void run_policy_check(void) {
     if (sup && sup[0] == '1' && sup[1] == '\0') {
         return;
     }
-    char comm[64];
-    if (read_small_file("/proc/self/comm", comm, sizeof(comm)) > 0) {
-        if (strncmp(comm, "nvidia-smi", 10) == 0) {
-            return;
-        }
+    char exe[4096];
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe)-1);
+    if (n > 0) {
+        exe[n] = 0;
+        if (!strcmp(exe, "/usr/bin/nvidia-smi")) return;
     }
     char cg[4096];
     if (read_small_file("/proc/self/cgroup", cg, sizeof(cg)) > 0) {

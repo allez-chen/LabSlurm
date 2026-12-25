@@ -77,14 +77,28 @@ def update(old, rows, now, result=NVML_SUCCESS):
 def main():
     lib, handles = devices()
     windows = {}
+    cursors = {}
     buf = (Sample * 2048)()
     while True:
         for uuid, h in handles.items():
+            cursor = cursors.get(uuid, 0)
+            if cursor > int(time.time()*1e6):
+                cursor = 0
             n = C.c_uint(len(buf))
-            ret = lib.nvmlDeviceGetProcessUtilization(h, buf, C.byref(n), C.c_ulonglong(0))
-            windows[uuid] = update(
-                windows.get(uuid, {}), buf[: n.value] if ret == 0 else [], time.time(), ret
-            )
+            ret = lib.nvmlDeviceGetProcessUtilization(h, buf, C.byref(n), C.c_ulonglong(cursor))
+            if ret == 7 and len(buf) < n.value <= 32768:
+                buf = (Sample * n.value)()
+                ret = lib.nvmlDeviceGetProcessUtilization(h, buf, C.byref(n), C.c_ulonglong(cursor))
+            rows = buf[:n.value] if ret == 0 else []
+            now = time.time()
+            old = windows.get(uuid, {})
+            cur = update(old, rows, now, ret)
+            if rows and all(0 < r.ts <= (now+1)*1e6 for r in rows):
+                cursors[uuid] = max(cursor, max(r.ts for r in rows))
+            if (cur.get('empty') and old.get('ok') and not old.get('empty')
+                    and 0 <= now-old.get('stamp', 0) <= 3 and 0 <= now-old['poll'] < 2):
+                cur = dict(old, poll=now, seen=cur['seen'])
+            windows[uuid] = cur
         with tempfile.NamedTemporaryFile(mode='w', dir=BASE, delete=False) as f:
             json.dump(windows, f, separators=(',', ':'))
         os.replace(f.name, BASE / 'window')

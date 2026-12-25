@@ -15,7 +15,7 @@ POOLS = {
     '@@STANDBY_HOST@@': 'p_pro6000',
     '@@WORKER_HOST@@': 'p_ada',
 }
-POOL = POOLS.get(os.uname().nodename)
+POOL = POOLS.get(os.uname().nodename.split(".")[0])
 SOCK = '/run/lab-storage-acl/worker.sock'
 FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 DIR = FLAGS | os.O_DIRECTORY
@@ -194,10 +194,9 @@ def bound_acl(blob, mode, owner_uid, bound, need):
         else:
             # Adding a named entry must not silently remove fallback permissions.
             current = rows[acl.OTHER, acl.NOID]
-            for (tag, _), bits in rows.items():
-                if tag in (acl.G, acl.GROUP):
-                    current |= bits & mask
-            if current & ~need:
+            # Bound remote UIDs do not inherit this host's private group.
+            # Preserve OTHER without granting unrelated group rights.
+            if current & need == need:
                 continue
         if key not in rows or current & need != need:
             grants[key] = current | need
@@ -464,8 +463,9 @@ def prepare(root, owner, uids, mode, rel, monitor, stats, retry=None, bound=()):
                         if os.fstat(parent).st_dev != dev:
                             raise ValueError('changed device')
                     apply(parent, sub[-1], sub, recursive)
-                except (FileNotFoundError, NotADirectoryError):
-                    pass
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                        raise
                 finally:
                     os.close(parent)
         monitor.drain()
@@ -537,6 +537,14 @@ def refresh_envs():
         break
 
 
+def serialized(fn, *args):
+    # Coordinate only with offline maintenance. Keep normal worker concurrency.
+    import fcntl
+    with open('/run/lab-storage-acl-maintenance.lock', 'a') as gate:
+        fcntl.flock(gate, fcntl.LOCK_SH)
+        return fn(*args)
+
+
 def maintain():
     import threading
 
@@ -546,7 +554,7 @@ def maintain():
             with lock:
                 if any(not f.done() for _, f in jobs.values()):
                     continue
-                future = workers.submit(refresh_envs)
+                future = workers.submit(serialized, refresh_envs)
             future.result()
         except Exception as exc:
             print('runtime refresh error', type(exc).__name__, flush=True)
@@ -587,7 +595,7 @@ class Handler(socketserver.StreamRequestHandler):
                 if key not in jobs:
                     if len(jobs) > 256:
                         raise ValueError('queue full')
-                    jobs[key] = (time.monotonic() + 900, workers.submit(handle, req))
+                    jobs[key] = (time.monotonic() + 900, workers.submit(serialized, handle, req))
                 current = jobs[key][1]
             try:
                 result = current.result(timeout=1.5)

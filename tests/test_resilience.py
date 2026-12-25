@@ -87,7 +87,10 @@ class Health(unittest.TestCase):
                     patch.object(gate,'unavailable',return_value=True) as check:
                 with self.assertRaises(gate.StorageUnavailable):
                     gate.verify_routes([base/'alias'/'next'],NODE)
-                check.assert_called_once_with({other})
+                check.assert_called_once_with({other}, cached=True)
+                with self.assertRaises(gate.StorageUnavailable):
+                    gate.verify_routes([base/'alias'/'next'],NODE,fresh=True)
+                check.assert_called_with({other}, cached=False)
                 proc.return_value = ''
                 with self.assertRaises(gate.StorageUnavailable):
                     gate.resolved_hosts([pool/'out'], NODE)

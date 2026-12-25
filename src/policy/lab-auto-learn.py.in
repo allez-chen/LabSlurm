@@ -126,6 +126,8 @@ def queue_snapshot():
             mps=int(m[1]),
             req=int(mem[:-1]) / 1024 if re.fullmatch(r'\d+M', mem) else 0,
             acct=acct,
+            owner_account=('u_' + tag.split(';',1)[0][10:].lower()
+                           if tag.startswith('LAB_OWNER=') else None),
             ram_auto=';LAB_RAM=E2;' in tag,
         )
     return out, pending, "\n".join(rows)
@@ -449,7 +451,7 @@ def main():
         save(
             path,
             f"{now} {live[j.split('-')[-1]]['key']} "
-            + ' '.join(str(vals.get(i, 0)) for i in range(4))
+            + ' '.join(str(vals.get(i, 0)) for i in range(max(4, max(vals, default=0) + 1)))
             + '\n',
             True,
         )

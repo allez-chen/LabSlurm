@@ -447,6 +447,17 @@ def receive(req):
         if os.geteuid() != 0 or req['node'] != node or pw.pw_name != target['user']:
             return reply
         route.verify_target(req, node, pw)
+        original_home = '/home/' + req['origin']['user']
+        def translate(path):
+            if path == original_home or path.startswith(original_home + '/'):
+                return pw.pw_dir + path[len(original_home):]
+            return path
+        fields = dict(req['fields'])
+        for key in ('exe', 'script'):
+            fields[key] = translate(fields[key])
+        for key in ('inputs','files','dirs'):
+            fields[key] = [translate(p) for p in fields.get(key, [])]
+        req = dict(req, fields=fields)
         mode = req['fields'].get('probe', 'off')
         if mode in ('check', 'preview'):
             reply['check'] = dual_probe(req, pw)

@@ -1,4 +1,5 @@
 [Unit]
+Before=slurmd.service
 Description=Local private directory views for Slurm shared users and storage pools
 After=local-fs.target remote-fs.target network-online.target
 Wants=network-online.target

@@ -24,6 +24,8 @@ def parse(rows):
     calls = []
     for row in rows:
         m = row.get('MESSAGE', '')
+        if isinstance(m,list) and len(m)<=65536 and all(type(x) is int and 0<=x<256 for x in m):
+            m = bytes(m).decode('utf-8','replace')
         if not isinstance(m, str):
             continue
         t = int(row['__REALTIME_TIMESTAMP']) / 1e6

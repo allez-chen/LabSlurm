@@ -182,10 +182,9 @@ def main():
     exec_node = local_node_name()
     raw_dirs = []
     for item in args.out_dir:
-        for seg in str(item).split(":"):
-            seg = seg.strip()
-            if seg and seg not in raw_dirs:
-                raw_dirs.append(seg)
+        seg = str(item).strip()
+        if seg and seg not in raw_dirs:
+            raw_dirs.append(seg)
 
     real_dirs = []
     first_logical = ""
@@ -209,9 +208,10 @@ def main():
             env["LAB_MPS_OUT_DIR"] = real_dirs[0]
         cur_extra = [x for x in env.get("LAB_MPS_EXTRA_DIRS", "").split(":") if x]
         for rd in real_dirs:
-            if rd not in cur_extra:
+            if ":" not in rd and rd not in cur_extra:
                 cur_extra.append(rd)
         env["LAB_MPS_EXTRA_DIRS"] = ":".join(cur_extra)
+        env["LAB_MPS_OUTPUTS_JSON"] = json.dumps([p for p in real_dirs if ":" in p])
 
     os.execvpe(cmd[0], cmd, env)
 

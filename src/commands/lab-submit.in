@@ -382,7 +382,7 @@ def main():
     except (OSError, KeyError, TypeError, ValueError) as exc:
         p.error(f"Cannot verify job owner: {exc}")
 
-    cpu_key = lab_auto.fingerprint(primary_user, cmd, os.getcwd(), args.vram, 0, args.type, args.no_mps)
+    cpu_key = lab_auto.fingerprint(primary_user, cmd, os.getcwd(), args.vram, 0, args.type, args.no_mps, args.gpus)
     if cpu_auto:
         suggested, hist = lab_cpu.suggestion(index, cpu_key)
         args.cpus = max(suggested, 2 * args.gpus)
@@ -429,12 +429,11 @@ def main():
 
     out_dirs_abs = []
     for item in args.out_dir or []:
-        for seg in str(item).split(":"):
-            seg = seg.strip()
-            if seg:
-                ap = os.path.normpath(os.path.abspath(seg))
-                if ap not in out_dirs_abs:
-                    out_dirs_abs.append(ap)
+        seg = str(item).strip()
+        if seg:
+            ap = os.path.normpath(os.path.abspath(seg))
+            if ap not in out_dirs_abs:
+                out_dirs_abs.append(ap)
 
     req_compute = 0 if auto_compute else COMPUTE_REQ_UNITS[args.compute]
     allocations = {
@@ -494,7 +493,7 @@ def main():
     if not eligible_nodes:
         p.error("No accessible target. Check the reported paths and bindings. No job submitted.")
     key = lab_auto.fingerprint(
-        primary_user, cmd, os.getcwd(), args.vram, args.cpus, args.type, args.no_mps or args.gpus > 1
+        primary_user, cmd, os.getcwd(), args.vram, args.cpus, args.type, args.no_mps or args.gpus > 1, args.gpus
     )
     if args.gpus > 1 and not args.exclusive_gpu:
         import hashlib
@@ -650,8 +649,7 @@ def main():
     pool_prefix = []
     if out_dirs_abs or not args.no_local_output:
         pool_prefix = ["/opt/lab-slurm/bin/lab-pool-exec"]
-        if not args.no_local_output:
-            pool_prefix.append("--local-first")
+        pool_prefix.append("--explicit-only" if args.no_local_output else "--local-first")
         for od in out_dirs_abs:
             pool_prefix += ["--out-dir", od]
         pool_prefix.append("--")

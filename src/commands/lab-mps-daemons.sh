@@ -29,7 +29,11 @@ endpoints_free() {
 
 ensure_gpu() {
   local idx="$1" uuid="$2" short="$3" pipe="$4" log="$5" lock="$6"
+  for target in "$pipe" "$log" "$lock"; do
+    [[ ! -L "$target" && ( ! -e "$target" || -O "$target" ) ]] || return 1
+  done
   mkdir -p "$pipe" "$log" || return 1
+  [[ -O "$pipe" && -O "$log" && ! -L "$pipe" && ! -L "$log" ]] || return 1
   chmod 755 "$pipe" "$log" || return 1
 
   (

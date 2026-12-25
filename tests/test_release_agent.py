@@ -58,6 +58,21 @@ class Release(unittest.TestCase):
             self.assertFalse((root/'pending').exists())
             self.assertEqual((root/'version').read_text().strip(), 'V1.0.0')
 
+    def test_offline_peer_does_not_repeat_rollback(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            tx = root / 'rollback'
+            tx.mkdir()
+            (tx/'changes').write_text('{"files":{},"web":8766}')
+            (tx/'policy').write_text('{"tag":"v1.0"}')
+            (root/'pending').write_text('rollback')
+            with patch.object(agent,'ROOT',root), patch.object(agent,'VERSION_FILE',root/'v'), \
+                    patch.object(agent,'reload_web',side_effect=TimeoutError) as reload:
+                self.assertRaises(TimeoutError,agent.rollback,tx)
+                reload.assert_called_once_with(8766, local_only=True)
+            self.assertFalse((root/'pending').exists())
+            self.assertEqual((root/'v').read_text(),'V1.0.0\n')
+
     def test_success_rollback_and_noop(self):
         with tempfile.TemporaryDirectory() as work:
             root = Path(work)

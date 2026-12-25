@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <grp.h>
+#include <sys/stat.h>
 
 int main(int argc, char *argv[]) {
     uid_t caller_uid = getuid();
@@ -29,7 +31,8 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    if (setresgid(0, 0, 0) != 0 || setresuid(0, 0, 0) != 0) {
+    umask(0077);
+    if (setgroups(0, NULL) != 0 || setresgid(0, 0, 0) != 0 || setresuid(0, 0, 0) != 0) {
         perror("setresuid");
         return 1;
     }

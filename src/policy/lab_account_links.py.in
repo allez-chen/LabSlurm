@@ -220,7 +220,7 @@ def current_login(session, users):
     ]
     if hits or who in users:
         return hits == [who] and users[who][n] == login
-    return login['user'] == who
+    return (login['user'] == who and not any(k.lower() == who.lower() for k in users))
 
 
 def check_members(call, users, members):

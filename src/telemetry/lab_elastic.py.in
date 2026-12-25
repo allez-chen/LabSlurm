@@ -60,14 +60,14 @@ def _is_v1():
 def joblist(n, reservations=None):
     raw = cmd(
         BIN + 'squeue',
-        '--noconvert',
+        '--noconvert', '-r',
         '-h',
         '-w',
         n,
         '-t',
         'R,ST,S,CF,CG',
         '-o',
-        '%i|%U|%N|%m|%C|%a|%S|%V|%b|%t|%k',
+        '%A|%U|%N|%m|%C|%a|%S|%V|%b|%t|%k',
     )
     out = {}
     for line in raw.splitlines():
@@ -187,31 +187,34 @@ wake = threading.Event()
 
 
 def read_cap(root, v1):
-    return int((root / ('memory.limit_in_bytes' if v1 else 'memory.max')).read_text())
+    raw = (root / ('memory.limit_in_bytes' if v1 else 'memory.max')).read_text().strip()
+    return 2**63 - 1 if not v1 and raw == 'max' else int(raw)
 
 
 def install_cap(j, x, old, new, apply, v1=None):
     root, step, v1 = locate(j, x, v1)
-    assert old <= new
     if not apply:
         return
     mx = 'memory.limit_in_bytes' if v1 else 'memory.max'
     hi = 'memory.soft_limit_in_bytes' if v1 else 'memory.high'
-    # Recover interrupted parent-first promotions, never lower a limit.
-    child = read_cap(step, v1)
-    if read_cap(root, v1) != old or child > old or child < x['req']:
+    chain = [root, step] if v1 else [root, step.parent, step]
+    caps = [read_cap(d, v1) for d in chain]
+    if old > new or caps[0] != old or min(caps) < x['req']:
         raise ValueError('limits changed')
-    soft_str = str(((new * 9 // 10) // 4096) * 4096)
-    for d in (root, step):
-        v = read_cap(d, v1)
-        if v > new:
-            raise ValueError('unexpected cap')
-        if v < new:
+    # Inherit an unlimited intermediate cgroup. Raise only owned limits
+    # and never lower an existing hard limit during a growth pass.
+    for d, previous in zip(chain, caps):
+        if read_cap(d, v1) != previous:
+            raise ValueError('concurrent cgroup update')
+        if previous < new:
             (d / mx).write_text(str(new))
-        if read_cap(d, v1) != new:
+        if read_cap(d, v1) < new:
             raise OSError('limit readback')
-        if (d / hi).read_text().strip() != soft_str:
-            (d / hi).write_text(soft_str)
+        if not v1 and previous > new and (d / hi).read_text().strip() == 'max':
+            continue
+        soft = str(new * 9 // 10 // PAGE * PAGE) if v1 or x['pressure'] != 'ok' else 'max'
+        if (d / hi).read_text().strip() != soft:
+            (d / hi).write_text(soft)
 
 
 def growth_steps(row, cap, slope, level):
@@ -247,7 +250,8 @@ def account(now, total, avail, level, reservations, eligible, prior, apply):
             continue
         if cap < req or cap > total:
             continue
-        jobs[j] = dict(x, used=use, hard=cap, soft=(cap * 9 // 10) // PAGE * PAGE, seen=now)
+        jobs[j] = dict(x, used=use, hard=cap, pressure=level, seen=now,
+                       soft=cap if not v1 and level=='ok' else (cap * 9 // 10) // PAGE * PAGE)
         if x['state'] != 'R':
             continue
         prev = prior.get(j, {})
@@ -274,7 +278,7 @@ def account(now, total, avail, level, reservations, eligible, prior, apply):
                 if apply:
                     log('RAM growth', j, cap // M, '->', target // M, 'MiB')
                 cap = target
-                row.update(hard=cap, soft=(cap * 9 // 10) // PAGE * PAGE)
+                row.update(hard=cap, soft=cap if not v1 and level=='ok' else (cap * 9 // 10) // PAGE * PAGE)
         except (ValueError, OSError):
             row['waiting'] = True
         if row.get('waiting'):
@@ -297,7 +301,18 @@ def growth_loop():
         try:
             inventory_now = inventory
             now = time.time()
-            if inventory_now and 0 <= now - inventory_now[0] <= 5:
+            if inventory_now and 0 <= now - inventory_now[0] <= 60:
+                if now - inventory_now[0] > 5:
+                    # No stale admission or new identities during controller loss.
+                    _, reservations, cached, anchors = inventory_now
+                    checked = {}
+                    for jid, row in cached.items():
+                        try:
+                            if identity(*locate(jid, row)[:2]) == anchors.get(jid):
+                                checked[jid] = row
+                        except OSError:
+                            continue
+                    inventory_now = (inventory_now[0], reservations, checked, anchors)
                 total, avail, some, full = pressure()
                 summary = account(
                     now,
@@ -309,6 +324,8 @@ def growth_loop():
                     summary.get('jobs', {}),
                     True,
                 )
+                if now - inventory_now[0] > 5:
+                    summary['free_mib'] = 0
             else:
                 summary = {}
         except Exception as exc:
@@ -342,9 +359,9 @@ def victim(jobs):
         cold_auto = bool(x.get('stage')) and x['req'] <= 4 * G
         baseline = COLD_PROTECT_BYTES if cold_auto else x['req']
         tier = 1 if x['used'] > baseline else 0
-        excess = x['used'] - (baseline if tier else x['req'])
-        choices.append((tier, excess, x['used'], j))
-    return max(choices)[3] if choices else None
+        excess = x['used'] - x['req']
+        choices.append((tier, excess, x['used'], x.get('start', 0), int(j), j))
+    return max(choices)[-1] if choices else None
 
 
 def configured():
@@ -541,9 +558,11 @@ def emergency(inv):
         if time.monotonic() - at < 2:
             return
         # Wait for the just-killed group to exit before selecting another one.
-        if anchors.get(previous) == ino and previous in items:
+        if anchors.get(previous) == ino and previous in items and time.monotonic() - at < 10:
             return
     current = candidates(items, anchors)
+    if last_action and anchors.get(previous) == ino:
+        current.pop(previous, None)
     j = victim(current)
     if j is None:
         return
@@ -556,6 +575,8 @@ def emergency(inv):
         if inventory is not inv or not 0 <= time.time() - inv[0] <= 5:
             return False
         final = candidates(items, anchors)
+        if last_action and anchors.get(previous) == ino:
+            final.pop(previous, None)
         if victim(final) != j or not same(final[j], x):
             return False
         total, avail, some, full = pressure()

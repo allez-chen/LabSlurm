@@ -62,6 +62,7 @@ def connect():
     db.execute('PRAGMA journal_mode=WAL')
     db.execute('CREATE TABLE IF NOT EXISTS samples(id INTEGER PRIMARY KEY, boot TEXT, ts INTEGER, data TEXT)')
     db.execute('CREATE TABLE IF NOT EXISTS incidents(id INTEGER PRIMARY KEY, boot TEXT, ts INTEGER, reason TEXT, UNIQUE(boot,reason))')
+    db.execute('CREATE INDEX IF NOT EXISTS samples_boot_ts ON samples(boot,ts)')
     return db
 
 

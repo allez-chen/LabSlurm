@@ -138,7 +138,13 @@ def files(packet):
     total = 0
     buf = base64.b64decode(packet['archive'], validate=True)
     prefix = packet['repo'].split('/')[-1] + '-' + packet['commit'] + '/'
-    with tarfile.open(fileobj=io.BytesIO(buf), mode='r:gz') as archive:
+    import gzip
+    # Bound decompressed headers, extended metadata and padding as well as file bytes.
+    limit = MAX + 4 * 1024 * 1024
+    with gzip.GzipFile(fileobj=io.BytesIO(buf)) as compressed:
+        raw = compressed.read(limit + 1)
+    require(len(raw) <= limit, 'oversize release archive')
+    with tarfile.open(fileobj=io.BytesIO(raw), mode='r:') as archive:
         for member in archive:
             if member.isdir():
                 continue
@@ -217,7 +223,7 @@ def plan(policy, sources, tag=None, *, verified=None):
             verified[path] = digest(data)
         if old == data:
             continue
-        if p.suffix == '.py' or 'python' in text.splitlines()[0]:
+        if p.suffix == '.py' or (text.startswith('#!') and 'python' in text.splitlines()[0]):
             compile(text, path, 'exec')
         elif text.startswith('#!'):
             subprocess.run(['/bin/bash', '--noprofile', '--norc', '-n'], input=data, check=True, timeout=5)
@@ -229,22 +235,38 @@ def run(*args):
     return subprocess.check_output(args, text=True, timeout=20).strip()
 
 
-def healthy(web):
+def handoff_lock(directory=Path('/run/lab-controller-handoff')):
+    directory.mkdir(mode=0o700, exist_ok=True)
+    st = directory.lstat()
+    require(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and not st.st_mode & 0o022,
+            'unsafe handoff directory')
+    fd = os.open(directory/'operation.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW |
+                 os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    meta = os.fstat(fd)
+    if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != 0
+            or meta.st_nlink != 1 or meta.st_mode & 0o022):
+        os.close(fd)
+        raise ValueError('unsafe handoff lock')
+    return os.fdopen(fd, 'r+')
+
+
+def healthy(web, local_only=False):
     if not web:
         return
-    require(run('/opt/lab-slurm/25.11.9/bin/scontrol', 'ping').count('is UP') == 2, 'controller unavailable')
-    sync = json.loads(Path('/run/lab-ha-last-sync.json').read_bytes())
-    require(sync['ok'] and -5 <= time.time() - sync['ts'] < 85, 'stale HA sync')
+    if not local_only:
+        require(run('/opt/lab-slurm/25.11.9/bin/scontrol', 'ping').count('is UP') == 2, 'controller unavailable')
+        sync = json.loads(Path('/run/lab-ha-last-sync.json').read_bytes())
+        require(sync['ok'] and -5 <= time.time() - sync['ts'] < 85, 'stale HA sync')
     require(run('curl', '--noproxy', '*', '-fsS', '--max-time', '4', '-o', '/dev/null',
                 '-w', '%{http_code}', 'http://127.0.0.1:%d/api/status' % web) == '200', 'dashboard unhealthy')
 
 
-def reload_web(port):
+def reload_web(port, local_only=False):
     run('systemctl', 'restart', 'lab-slurm-web.service')
     for attempt in range(15):
         time.sleep(.5)
         try:
-            healthy(port)
+            healthy(port, local_only=local_only)
             return
         except (ValueError, subprocess.SubprocessError, OSError):
             if attempt == 14:
@@ -260,11 +282,11 @@ def rollback(tx):
         require(digest(saved) == before and digest(p.read_bytes()) in (before, after), 'rollback drift')
         if digest(p.read_bytes()) == after:
             replace_target(p, after, saved, mode, original['targets'][path]['parent'])
-    if meta['web']:
-        reload_web(meta['web'])
     atomic(ROOT / 'policy.json', (tx / 'policy').read_bytes())
     publish_version(original)
     (ROOT / 'pending').unlink()
+    if meta['web']:
+        reload_web(meta['web'], local_only=True)
 
 
 def deploy(policy, packet, changes, *, reviewed=None, verified=None):
@@ -330,7 +352,7 @@ def main():
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     policy = json.loads((ROOT / 'policy.json').read_bytes())
     if policy['web']:
-        handoff = open('/run/lab-controller-handoff/operation.lock', 'r+')
+        handoff = handoff_lock()
         fcntl.flock(handoff, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if (ROOT / 'pending').exists():
         rollback(ROOT / (ROOT / 'pending').read_text())

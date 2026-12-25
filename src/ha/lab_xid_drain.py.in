@@ -70,8 +70,9 @@ def decision(flags, reason, fault, gpu_ok, disks, ram, now):
     if flags & {'DRAIN', 'DRAINING', 'DRAINED'}:
         if reason != RAM_REASON and not DISK_REASON.fullmatch(reason):
             return ()
-    elif reason not in ('', 'None', '(null)'):
+    elif not flags.intersection({'MIXED', 'IDLE', 'ALLOCATED', 'COMPLETING'}):
         return ()
+    # An online node may still carry text from a previous, cleared drain.
     desired = fault
     if not desired and drain.recent(disks, NODE, now, 120):
         levels = disks.get('disks', {})

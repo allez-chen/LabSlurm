@@ -254,106 +254,89 @@ def format_cell(val, spec):
     return val
 
 
+def once(argv):
+    req_users, clean, _, custom, long, no_header = parse_args(argv)
+    fmt = custom if custom is not None else (
+        "%.18i %.9P %.18j %.12u %.8T %.10M %.9l %.6D %R" if long
+        else "%.10i %.10P %.24j %.12u %.3t %.10M %.5D %R")
+    fmt, specs = build_rewritten_format(fmt)
+    # The metadata and visible cells must come from the same queue snapshot.
+    marker = "\x1fLABMETA\x1f"
+    query = fmt + marker + "%i\x1f%u\x1f%U\x1f%N\x1f%n\x1f%k"
+    result = subprocess.run([REAL_SQUEUE, *strip_long_flag(clean), "-o", query],
+                            text=True, capture_output=True)
+    if result.stderr:
+        sys.stderr.write(result.stderr)
+    names = set()
+    if req_users:
+        bindings = load_bindings_users()
+        for name in req_users:
+            names.update(expand_aliases(name, bindings))
+    system = set(req_users) & {"root", "_labdispatch", "_labmps", "slurm"}
+    maps = None
+    for line in result.stdout.split("\n"):
+        if not line:
+            continue
+        visible, delim, meta = line.rpartition(marker)
+        fields = meta.split("\x1f", 5)
+        if not delim or len(fields) != 6:
+            if not req_users and not delim:
+                print(line)
+            continue
+        jid, raw, uid, node, requested, tag = (v.strip() for v in fields)
+        user = raw
+        header = jid == "JOBID" and raw == "USER"
+        if raw == "_labdispatch":
+            owner = re.match(r"LAB_OWNER=([A-Za-z0-9_.-]+);", tag)
+            if owner:
+                user = owner[1]
+        elif not header and uid.isdigit() and int(uid) >= 1000:
+            if maps is None:
+                maps = load_node_uid_maps()
+            user = maps.get(node if node in maps else requested, {}).get(int(uid), raw)
+        if req_users and not header and user not in names and raw not in system:
+            continue
+        def substitute(match):
+            i = int(match[1])
+            return format_cell(user, specs[i]) if i < len(specs) else ''
+        print(re.sub(r"\x1e(\d+):[^:\x1e]*:[^\x1e]*\x1e", substitute, visible))
+    sys.stdout.flush()
+    return result.returncode
+
+
 def main():
+    import time
     argv = sys.argv[1:]
     if os.environ.get("LAB_RAW_SQUEUE") == "1" or any(
         a in PASSTHROUGH_EXACT or a.startswith(PASSTHROUGH_PREFIX) for a in argv
     ):
         os.execv(REAL_SQUEUE, [REAL_SQUEUE, *argv])
-
-    req_users, clean_args, meta_filter_args, custom_fmt, is_long, no_header = parse_args(argv)
-
-    meta_cmd = [REAL_SQUEUE, "-h", "-o", "%i\x1f%u\x1f%U\x1f%N\x1f%n\x1f%k"] + meta_filter_args
-    meta_res = subprocess.run(meta_cmd, text=True, capture_output=True)
-    if meta_res.returncode != 0:
-        os.execv(REAL_SQUEUE, [REAL_SQUEUE, *argv])
-
-    node_uid_maps = load_node_uid_maps()
-    bindings_users = load_bindings_users()
-
-    jid_to_user = {}
-    raw_user_map = {}
-    jid_order = []
-
-    for line in meta_res.stdout.splitlines():
-        if not line:
-            continue
-        parts = line.split("\x1f", 5)
-        if len(parts) < 6:
-            continue
-        jid, raw_u, uid_s, alloc_n, req_n, comment = [p.strip() for p in parts]
-        real_u = raw_u
-        if raw_u == "_labdispatch" and "LAB_OWNER=" in comment:
-            m_o = re.search(r"LAB_OWNER=([^;]+)", comment)
-            if m_o:
-                real_u = m_o.group(1).strip()
+    args = []
+    interval = None
+    it = iter(argv)
+    for arg in it:
+        if arg in ("-i","--iterate") or re.fullmatch(r"(?:-i|--iterate=)\d+", arg):
+            val = next(it, '') if arg in ("-i","--iterate") else re.sub(r"^(-i|--iterate=)", "", arg)
+            if not val.isdigit() or int(val) <= 0:
+                raise SystemExit('Invalid squeue interval')
+            interval = int(val)
+        elif re.fullmatch(r'-[hl]+u.*',arg):
+            prefix, _, rest = arg[1:].partition('u')
+            args.extend('-'+flag for flag in prefix)
+            args.append('-u'+rest)
         else:
-            eff_n = alloc_n if alloc_n in node_uid_maps else (req_n if req_n in node_uid_maps else "")
-            if eff_n and uid_s.isdigit():
-                mapped = node_uid_maps[eff_n].get(int(uid_s))
-                if mapped:
-                    real_u = mapped
-        jid_to_user[jid] = real_u
-        jid_to_user[jid.split("_")[0]] = real_u
-        raw_user_map[jid] = raw_u
-        jid_order.append((jid, real_u))
-
-    if custom_fmt is not None:
-        base_fmt = custom_fmt
-    elif is_long:
-        base_fmt = "%.18i %.9P %.18j %.12u %.8T %.10M %.9l %.6D %R"
-    else:
-        base_fmt = "%.10i %.10P %.24j %.12u %.3t %.10M %.5D %R"
-
-    rewritten_fmt, specs = build_rewritten_format(base_fmt)
-
-    def render_output(text):
-        if not specs:
-            return text
-
-        def _sub(m):
-            idx = int(m.group(1))
-            jid_tok = m.group(2).strip()
-            raw_tok = m.group(3).strip()
-            if jid_tok == "JOBID":
-                val = "USER"
-            else:
-                val = jid_to_user.get(jid_tok) or jid_to_user.get(jid_tok.split("_")[0]) or raw_tok
-            return format_cell(val, specs[idx])
-
-        return re.sub(r"\x1e(\d+):([^:\x1e]*):([^\x1e]*)\x1e", _sub, text)
-
-    run_args = strip_long_flag(clean_args)
-
-    if req_users:
-        target_names = set()
-        for u in req_users:
-            target_names |= expand_aliases(u, bindings_users)
-        sys_req = {u for u in req_users if u in ("root", "_labdispatch", "_labmps", "slurm")}
-        matched_jids = [
-            jid for jid, ru in jid_order if (ru in target_names) or (raw_user_map.get(jid) in sys_req)
-        ]
-        if not matched_jids:
-            if no_header:
-                sys.exit(0)
-            hdr_res = subprocess.run(
-                [REAL_SQUEUE, "-n", "__lab_empty_sentinel__", "-o", rewritten_fmt],
-                text=True,
-                capture_output=True,
-            )
-            if hdr_res.stdout:
-                sys.stdout.write(render_output(hdr_res.stdout))
-            sys.exit(0)
-        run_args = strip_job_filter(run_args) + ["-j", ",".join(matched_jids)]
-
-    final_cmd = [REAL_SQUEUE] + run_args + ["-o", rewritten_fmt]
-    res = subprocess.run(final_cmd, text=True, capture_output=True)
-    if res.stdout:
-        sys.stdout.write(render_output(res.stdout))
-    if res.stderr:
-        sys.stderr.write(res.stderr)
-    sys.exit(res.returncode)
+            args.append(arg)
+            if arg in OPTS_WITH_VALUE or arg in ('-o','--format','-u','--user','--users'):
+                args.append(next(it,''))
+    try:
+        while True:
+            rc = once(args)
+            if rc or interval is None:
+                return rc
+            time.sleep(interval)
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

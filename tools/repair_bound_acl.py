@@ -26,11 +26,15 @@ def attribute(fd, key):
         return None
 
 
+class EntryChanged(RuntimeError):
+    pass
+
+
 def persist(fd, rel, owner, st, key, old, new):
     target = fd if stat.S_ISDIR(st.st_mode) else '/proc/self/fd/%d' % fd
     path = Path(os.readlink('/proc/self/fd/%d' % fd))
     if path != raw / owner / rel or attribute(target, key) != old:
-        raise RuntimeError('entry changed before ACL update')
+        raise EntryChanged('entry changed before ACL update')
     current = os.fstat(fd)
     if (st.st_uid, st.st_gid, st.st_nlink, st.st_mode & 0o7007) != (
         current.st_uid,
@@ -38,7 +42,7 @@ def persist(fd, rel, owner, st, key, old, new):
         current.st_nlink,
         current.st_mode & 0o7007,
     ):
-        raise RuntimeError('entry metadata changed')
+        raise EntryChanged('entry metadata changed')
     record = [
         owner,
         rel,
@@ -172,35 +176,16 @@ def scan(stage):
                         for e in entries:
                             if not e.is_dir(follow_symlinks=False) or e.name.startswith('.'):
                                 continue
-                            sub, st = service.opened(d, e.name, dev)
+                            try:
+                                sub, st = service.opened(d, e.name, dev)
+                            except (FileNotFoundError, NotADirectoryError):
+                                stats['changed_during_scan'] += 1
+                                continue
                             try:
                                 if st.st_uid not in ids:
                                     continue
                                 stats[section] += 1
-                                if section == 'projects':
-                                    walk(sub, section + '/' + e.name, owner, ids, dev, stats, stage)
-                                else:
-                                    stage(
-                                        sub, section + '/' + e.name, owner, st, True, 5, ids, stats
-                                    )
-                                    try:
-                                        b, bst = service.opened(sub, 'bin', dev)
-                                    except (FileNotFoundError, ValueError):
-                                        continue
-                                    try:
-                                        if stat.S_ISDIR(bst.st_mode) and bst.st_uid in ids:
-                                            stage(
-                                                b,
-                                                section + '/' + e.name + '/bin',
-                                                owner,
-                                                bst,
-                                                True,
-                                                5,
-                                                ids,
-                                                stats,
-                                            )
-                                    finally:
-                                        os.close(b)
+                                walk(sub, section + '/' + e.name, owner, ids, dev, stats, stage)
                             finally:
                                 os.close(sub)
                 finally:
@@ -228,7 +213,11 @@ def plan(fd, rel, owner, st, directory, need, ids, stats):
             stats['default' if default else 'dir_change' if directory else 'file_change'] += 1
 
             if journal is not None:
-                persist(fd, rel, owner, st, key, old, new)
+                try:
+                    persist(fd, rel, owner, st, key, old, new)
+                except EntryChanged:
+                    stats['changed_during_scan'] += 1
+                    return
 
 
 if __name__ == '__main__':
@@ -253,6 +242,9 @@ if __name__ == '__main__':
     with (folder / 'lock').open('a') as lock, (raw.parent.parent / 'lock').open('a') as gate_lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(gate_lock, fcntl.LOCK_SH)
+        if args.apply or args.rollback:
+            maintenance = open('/run/lab-storage-acl-maintenance.lock', 'a')
+            fcntl.flock(maintenance, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if users != json.loads(service.route.BINDINGS.read_bytes())['users']:
             raise ValueError('Bindings changed')
         if args.rollback:

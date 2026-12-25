@@ -663,7 +663,7 @@ def next_spec(job, item, now, press, disabled, estimates, fit=plan.read_fit):
     # Keep the initial preference for two minutes when a homogeneous fit
     # exists. Widen afterwards so a busy compatible node cannot starve a job.
     if elapsed < 120 and not item['prefer'] and len(nodes) > 1:
-        nodes = plan.first_pass(nodes, item, now, lambda n, *args: 0 if n in disabled else fit(n, *args))
+        nodes = plan.first_pass(nodes, item, now, lambda n, *args, **kw: 0 if n in disabled else fit(n, *args, **kw))
     if set(nodes) == set(job['nodes']) and (item['whole'] or width == job['width']):
         return
     # Changing a partition is itself PENDING-only. Change GRES in the
@@ -877,8 +877,9 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
         import lab_efficiency as eff
         used = eff.footprint(resources[0],resources[2])
         allowed = list(eff.reservation_candidates(jobs, cards, used))
+        fit = plan.tick_fit()
         targets, aged = joint_targets(
-            allowed, now, cards, unit, plan.read_fit, accruing=accruing_jobs(now), previous=previous_groups(now)
+            allowed, now, cards, unit, fit, accruing=accruing_jobs(now), previous=previous_groups(now)
         )
         try:
             ledger = plan.HOME / 'lending.json'
@@ -894,7 +895,7 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
     if cards:
         try:
             replay=eff.placement(now,allowed,cards,targets,aged,resources[0],
-                              resources[2],forecasts or {},plan.read_fit)
+                              resources[2],forecasts or {},fit)
             for n in plan.PART:
                 with tempfile.NamedTemporaryFile(dir=ROOT,mode='w',delete=False) as out:
                     out.write(eff.directives(replay,n))
@@ -907,6 +908,7 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
             import logging
             logging.exception('Predictive placement unavailable, expiring old directives')
     audit_safe(now, jobs, targets, aged, disabled | excluded, cards)
+    placement_fit = plan.tick_fit()
     markers = lab_edit.pending_markers()
     lab_edit.reconcile_age(markers, jobs, secret, now, epoch)
     for job in sorted(jobs, key=lambda r: (-r['priority'], r['start'])):
@@ -917,7 +919,7 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
         if not item or item['unit'] != unit:
             continue
         j = job['id']
-        spec = next_spec(job, item, now, press, disabled, plan.advice(item, now, estimates))
+        spec = next_spec(job, item, now, press, disabled, plan.advice(item, now, estimates), fit=placement_fit)
         if not spec or j in last:
             continue
         # During failover a new controller may not have accepted its

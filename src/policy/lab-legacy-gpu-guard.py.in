@@ -317,13 +317,9 @@ def main(alloc_map):
                     for jid in slot["hold_jids"]:
                         cur_acct, cur_part = running_hold_meta.get(jid, ("", ""))
                         if cur_acct and (cur_acct != exp_acct or cur_part != part):
-                            # Zero-race swap: enqueue high-priority replacement first, then cancel old hold.
-                            new_jid = submit_hold_job(node, primary, exp_acct, use_dispatch, part)
-                            if new_jid:
-                                time.sleep(0.2)
-                                subprocess.run([f"{SLURM_BIN}/scancel", jid], check=False)
-                                swapped_any = True
-                                break
+                            # A replacement cannot target an occupied GRES slot.
+                            # Preserve physical protection until the original client exits.
+                            continue
 
         pd_ids = pd_holds.get(node, [])
         unheld_need = sorted(need_sidxs - held_need_sidxs)
@@ -507,7 +503,7 @@ def update_dynamic_node_weights(now, alloc_map):
         else:
             cpu_total = float(data.get("cpu_total") or hw["max_cpus"])
             cpu_load = float(data.get("cpu_load1") or 0.0)
-            mem_avail = float(data.get("mem_avail_gib") or hw["max_mem_gb"])
+            mem_avail = float(data["mem_avail_gib"] if data.get("mem_avail_gib") is not None else hw["max_mem_gb"])
             cpu_ratio = min(1.5, cpu_load / max(cpu_total, 1.0))
             host_pen = int(round(max(0.0, (cpu_ratio - 0.65) * 40.0))) + (25 if mem_avail < 12.0 else 0)
 

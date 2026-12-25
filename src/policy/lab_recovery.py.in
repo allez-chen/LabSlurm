@@ -100,7 +100,19 @@ def parse(line):
     )
 
 
-from lab_job_events import machine, impact_fault, DELAY
+from lab_job_events import machine, impact_fault, acl_fault, mps_fault, DELAY
+
+EARLY_CAUSES = ('mps_impact31', 'mps_exit31', 'acl_fault')
+
+
+def confirmed_cause(x, attested):
+    if impact_fault(x, attested):
+        return 'mps_impact31'
+    if mps_fault(x, attested):
+        return 'mps_exit31'
+    if acl_fault(x, attested):
+        return 'acl_fault'
+    return x['st']
 
 
 def reconcile(state, rows, active, now, cutover, attested):
@@ -129,7 +141,7 @@ def reconcile(state, rows, active, now, cutover, attested):
                 job=j,
                 end=x['end'],
                 ready=x['end'] + DELAY,
-                cause='mps_impact31' if impact_fault(x, attested) else x['st'],
+                cause=confirmed_cause(x, attested),
                 node=x['node'],
             ),
         )
@@ -168,7 +180,7 @@ def reconcile(state, rows, active, now, cutover, attested):
             and identities.canonical(e['account']) == identities.canonical(x['acct'])
             and now >= x['sub'] >= e['end']
             and (x['sub'] >= e['end'] + DELAY or
-                 (e.get('cause') == 'mps_impact31' and x['j'] != e['job']
+                 (e.get('cause') in EARLY_CAUSES and x['j'] != e['job']
                   and (x['sub'] > e['end'] or x['j'] > e['job'])))
         ]
         if not due:
@@ -233,7 +245,7 @@ def reconcile(state, rows, active, now, cutover, attested):
 
 def getq():
     q = {}
-    for line in cmd('squeue', '-h', '-o', '%i|%a|%t|%V|%y|%Q|%U|%j').splitlines():
+    for line in cmd('squeue', '-h', '-r', '-o', '%A|%a|%t|%V|%y|%Q|%U|%j').splitlines():
         v = line.split('|', 7)
         if len(v) != 8 or not v[0].isdigit():
             continue
@@ -268,7 +280,7 @@ def publish_grants(state, now):
     """Expose only active confirmed job/node/end tuples. No user-controlled fields."""
     records = []
     for event in state['events'].values():
-        if (event.get('cause') == 'mps_impact31' and event['node'] in NODES
+        if (event.get('cause') in EARLY_CAUSES and event['node'] in NODES
                 and event['end'] <= now < event['end'] + DELAY):
             records.append((int(event['job']), event['node'], int(event['end'])))
     # Private job metadata stays in the ledger. The Slurm UID reads this
@@ -302,8 +314,14 @@ def main():
     attested = confirmed(signals)
     q = getq()
     ops = reconcile(state, rows, q, now, cut, attested)
-    state['last'] = now
-    atomic(path, state)
+    state['events'] = {k:v for k,v in state['events'].items()
+                       if not ('new' in v and v['end'] < now - 30*86400)}
+    # Preserve a durable checkpoint across restarts, with at most five
+    # minutes of redundant replay when the credit ledger is unchanged.
+    if now - state.get('last',0) >= 300:
+        state['last'] = now
+    if not path.exists() or json.loads(path.read_bytes()) != state:
+        atomic(path, state)
     publish_grants(state, now)
     # Diagnostic history must never block the actual priority adjustment.
     try:
@@ -314,7 +332,8 @@ def main():
         for e, amount in ops:
             j = e['new']
             y = getq().get(j)
-            if not y or y != q.get(j) or y['hold'] or not primary():
+            if (not y or not q.get(j) or y['hold'] or not primary()
+                    or any(y[k] != q[j][k] for k in ('acct','sub','uid','nice','st'))):
                 continue
             if amount and (
                 y['sub'] < e['end'] + (0 if e.get('phase') == 'early' else DELAY)
@@ -397,8 +416,10 @@ def impact_pending(holds, owner, account, attested, now, cut):
             continue
         if not cut <= h['end'] <= now < h['end'] + DELAY:
             continue
-        if any(('impact31', str(job), h['node'], at) in attested
-               for at in range(h['end'] - lab_xid.WINDOW, h['end'] + 1)):
+        if any(isinstance(key, tuple) and len(key) >= 4 and key[0] in ('impact31','mps','acl')
+               and key[1:3] == (str(job), h['node'])
+               and h['end'] - max(60, lab_xid.WINDOW) <= key[3] <= h['end'] + 1
+               for key in attested):
             return True
     return False
 
@@ -449,9 +470,9 @@ def submit(sb, script, owner, account, nodes, parts):
             if not e:
                 return run(sb)
         fault = next((r for r in seen if r and r['j'] == e['job'] and r['end'] == e['end']), None)
-        if e['job'] in active or (fault and not machine(fault, confirmed())):
+        if e['job'] in active or (fault and not machine(fault, proof)):
             return run(sb)
-        reconcile(state, seen, active, now, cut, confirmed())
+        reconcile(state, seen, active, now, cut, proof)
         if 'new' in e:
             atomic(path, state)
             return run(sb)

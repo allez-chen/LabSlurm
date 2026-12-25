@@ -395,37 +395,42 @@ def _handle_check_path_busy(req):
     paths = [os.path.normpath(str(p)) for p in (req.get("paths") or []) if str(p).startswith("/")]
     if not paths:
         return {"ok": True, "busy": []}
+    if os.geteuid() != 0:
+        return {"ok": False, "error": "incomplete process view"}
     busy = set()
+
+    def mark(name):
+        for tgt in paths:
+            if name == tgt or name.startswith(tgt + "/"):
+                busy.add(tgt)
+
     try:
         for pid_name in os.listdir("/proc"):
             if not pid_name.isdigit():
                 continue
             pdir = f"/proc/{pid_name}"
+            for link in ("cwd", "exe"):
+                try:
+                    mark(os.readlink(f"{pdir}/{link}"))
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
             try:
-                cwd = os.readlink(f"{pdir}/cwd")
-                for tgt in paths:
-                    if cwd == tgt or cwd.startswith(tgt + "/"):
-                        busy.add(tgt)
-            except Exception:
-                pass
-            if len(busy) == len(paths):
-                break
-            try:
-                fd_dir = f"{pdir}/fd"
-                for fd_name in os.listdir(fd_dir):
+                with open(pdir + '/maps', 'rb') as mappings:
+                    for line in mappings:
+                        cols = line.split(None, 5)
+                        if len(cols) == 6 and cols[5].startswith(b'/'):
+                            mark(os.fsdecode(cols[5].rstrip(b'\\n')))
+                for fd_name in os.listdir(pdir+'/fd'):
                     try:
-                        fdest = os.readlink(f"{fd_dir}/{fd_name}")
-                        for tgt in paths:
-                            if fdest == tgt or fdest.startswith(tgt + "/"):
-                                busy.add(tgt)
-                    except Exception:
+                        mark(os.readlink(f"{pdir}/fd/{fd_name}"))
+                    except (FileNotFoundError, ProcessLookupError):
                         continue
-            except Exception:
-                pass
+            except (FileNotFoundError, ProcessLookupError):
+                continue
             if len(busy) == len(paths):
                 break
-    except Exception:
-        pass
+    except OSError:
+        return {"ok": False, "error": "incomplete process view"}
     return {"ok": True, "busy": sorted(busy)}
 
 

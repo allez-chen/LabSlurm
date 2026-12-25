@@ -25,6 +25,13 @@ CONTROLLER_ENDPOINTS = [
 HOST_TO_NODE = @@HOST_ALIASES@@
 
 
+def read_request():
+    data = sys.stdin.buffer.read(262145)
+    if len(data) > 262144:
+        raise SystemExit("request exceeds size limit")
+    return data.decode('utf-8')
+
+
 def local_node_name():
     h = socket.gethostname().split(".")[0]
     return HOST_TO_NODE.get(h, h)
@@ -68,7 +75,7 @@ def forward_to_url(url, origin_node, caller_user, caller_uid, argv, stdin_text):
         },
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=20) as resp:
+    with opener.open(req, timeout=32) as resp:
         data = json.loads(resp.read().decode("utf-8", errors="replace"))
     return lab_drain.result(data, key, raw_body)
 
@@ -115,7 +122,7 @@ def main():
     caller_user = pwd.getpwuid(caller_uid).pw_name
     origin_node = local_node_name()
     argv = sys.argv[1:]
-    stdin_text = "" if (len(argv) == 2 and argv[0] == "--cancel") else sys.stdin.read()
+    stdin_text = "" if (len(argv) == 2 and argv[0] == "--cancel") else read_request()
     if argv == ['--storage-acl']:
         try:
             stdin_text = stamp_acl(stdin_text)

@@ -54,6 +54,23 @@ def regular(fd):
     return st
 
 
+def nfs_identity(fd, target):
+    """Stable backend, export, mount root and resolved path across NFS remounts."""
+    st = os.fstat(fd)
+    if os.major(st.st_dev):
+        return None
+    dev = '0:%d' % os.minor(st.st_dev)
+    for line in Path('/proc/self/mountinfo').read_text().splitlines():
+        left, right = line.split(' - ', 1)
+        fields = left.split()
+        fs, export = right.split()[:2]
+        if fields[2] == dev and fs in ('nfs', 'nfs4'):
+            resolved = target.resolve(strict=True)
+            if Path(fields[4].replace(r'\040', ' ')) in resolved.parents:
+                return [fs, export, fields[3], str(resolved)]
+    return None
+
+
 def reserve(folder, target):
     """Claim a fresh file. Never adopt an old log or replace a checkpoint."""
     if not shared(target.parent) or not NAME.fullmatch(target.name):
@@ -63,6 +80,9 @@ def reserve(folder, target):
     try:
         st = regular(fd)
         record = [str(target), st.st_dev, st.st_ino]
+        backend = nfs_identity(fd, target)
+        if backend:
+            record.append(backend)
         tmp = folder / 'target.tmp'
         tmp.write_text(json.dumps(record))
         tmp.replace(folder / 'target.json')
@@ -80,7 +100,7 @@ def compare(src, dst, size):
 
 def copy_tail(folder, known=None, final=False, owner=None):
     """Advance only our reserved inode. Recheck the full prefix on recovery."""
-    target, dev, ino = json.loads((folder / 'target.json').read_bytes())
+    target, dev, ino, *backend = json.loads((folder / 'target.json').read_bytes())
     target = Path(target)
     if not NAME.fullmatch(target.name) or not shared(target.parent.resolve(strict=True)):
         raise ValueError('unexpected log destination')
@@ -94,7 +114,23 @@ def copy_tail(folder, known=None, final=False, owner=None):
             raise ValueError('log target outside verified account')
     source = folder / target.name
     flags = os.O_NOFOLLOW | os.O_NONBLOCK
-    src = os.open(source, flags | os.O_RDONLY)
+    try:
+        src = os.open(source, flags | os.O_RDONLY)
+    except FileNotFoundError:
+        # The writer never opened its stream. Discard metadata only, and
+        # only on a verified orphan pass with an untouched empty destination.
+        if not final or known is not None or list(folder.iterdir()) != [folder / 'target.json']:
+            raise
+        dst = os.open(target, flags | os.O_RDONLY)
+        try:
+            st = regular(dst)
+            if (st.st_dev, st.st_ino, st.st_size) != (dev, ino, 0):
+                raise ValueError('missing source for non-empty or changed log')
+        finally:
+            os.close(dst)
+        (folder / 'target.json').unlink()
+        folder.rmdir()
+        return 0
     try:
         size = regular(src).st_size
         if size == known and not final:
@@ -102,7 +138,9 @@ def copy_tail(folder, known=None, final=False, owner=None):
         dst = os.open(target, flags | os.O_RDWR | os.O_APPEND)
         try:
             st = regular(dst)
-            if (st.st_dev, st.st_ino) != (dev, ino) or st.st_size > size:
+            remount = (st.st_dev != dev and final and known is None and len(backend) == 1
+                       and backend[0] and backend[0] == nfs_identity(dst, target))
+            if (st.st_dev != dev and not remount) or st.st_ino != ino or st.st_size > size:
                 raise ValueError('destination replaced or truncated input')
             pos = st.st_size
             if known is not None and pos < known:
@@ -159,6 +197,8 @@ class Spool:
         self.stop = threading.Event()
         self.wake = threading.Event()
         self.flushed = threading.Event()
+        self.requested = self.completed = 0
+        self.signalling = False
         self.finish_lock = threading.Lock()
         self.finished = False
         self.wandb = {}
@@ -177,7 +217,9 @@ class Spool:
             self.wake.wait(INTERVAL)
             self.wake.clear()
             if not self.stop.is_set():
+                generation = self.requested
                 sync(self.root, offsets, False)
+                self.completed = generation
                 self.flushed.set()
         # A separate W&B writer can outlive this interpreter. Only the
         # inactive-job recovery service may unlink its transaction stream.
@@ -186,10 +228,23 @@ class Spool:
     def request_flush(self, wait=False):
         # Never close a writer from a handler that interrupted that writer.
         self.can_remove = False
-        self.flushed.clear()
-        self.wake.set()
-        if wait:
-            self.flushed.wait(timeout=2)
+        if self.signalling or self.finished:
+            return
+        self.signalling = True
+        try:
+            self.requested += 1
+            generation = self.requested
+            self.flushed.clear()
+            self.wake.set()
+            if wait:
+                import time
+                deadline = time.monotonic() + 2
+                while self.completed < generation and time.monotonic() < deadline:
+                    self.flushed.clear()
+                    if self.completed < generation:
+                        self.flushed.wait(timeout=max(0, deadline-time.monotonic()))
+        finally:
+            self.signalling = False
 
     def finish(self):
         with self.finish_lock:
@@ -356,6 +411,9 @@ def attach(module):
 
 def reset_after_fork():
     global _session, _lock
+    if _session is not None:
+        # Closing the child's duplicate leaves the parent's flock intact.
+        _session.lease.close()
     _session = None
     _lock = threading.RLock()
 

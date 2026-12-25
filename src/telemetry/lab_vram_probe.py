@@ -33,10 +33,16 @@ def job(pid):
 
 def aggregate(rows, lookup=job):
     by_pid = {}
+    unavailable = False
     for pid, used in rows:
+        if used == 2**64-1 and pid > 0:
+            unavailable = True
+            continue
         if pid <= 0 or used < 0 or used >= 2**50:
             raise ValueError('invalid NVML sample')
         by_pid[pid] = max(by_pid.get(pid, 0), used)
+    if unavailable and not by_pid:
+        raise ValueError('no usable NVML samples')
     out = {}
     for pid, used in by_pid.items():
         j = lookup(pid)

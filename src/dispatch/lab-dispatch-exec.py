@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import base64, hashlib, hmac, json, os, pwd, sys, time
+import hashlib, hmac, json, os, pwd, sys, time
 from pathlib import Path
 import re
 
@@ -49,15 +49,16 @@ def main():
         sys.exit(1)
 
     phase = 'payload'
-    if payload_b64.startswith('gAAAA'):
-        req = json.loads(route.unpack(key, b"lab/job/v2", payload_b64))
-        if req.get("v") != 2:
-            sys.exit("invalid dispatch format")
-    else:
-        req = json.loads(base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8"))
+    if not payload_b64.startswith('gAAAA'):
+        sys.exit("unsealed dispatch format")
+    req = json.loads(route.unpack(key, b"lab/job/v2", payload_b64))
+    if req.get("v") != 2:
+        sys.exit("invalid dispatch format")
 
     phase = 'node'
-    local_node = os.environ.get("SLURMD_NODENAME", "")
+    local_node = route.local()
+    if os.environ.get('SLURMD_NODENAME') != local_node:
+        sys.exit("unexpected Slurm execution node")
     if req.get('v') == 2:
         import lab_edit
 
@@ -149,6 +150,17 @@ def main():
             return pw.pw_dir + path[len(origin_home) :]
         return path
 
+    def translate_arg(arg):
+        key, eq, value = arg.partition('=')
+        if eq and key in ('LAB_INPUT_FILES_V1', 'LAB_OUTPUT_PARENTS_V1'):
+            return key + '=' + json.dumps([translate(name) for name in json.loads(value)], separators=(',', ':'))
+        if eq and key in ('LAB_MPS_EXTRA_DIRS', 'LAB_MPS_SHARED_READ'):
+            return key + '=' + ':'.join(translate(v) for v in value.split(':'))
+        if eq and (key.startswith('--') or key == 'LAB_MPS_OUT_DIR'):
+            return key + '=' + translate(value)
+        return translate(arg)
+
+    cmd = [translate_arg(v) for v in cmd]
     restored = route.environment(req.get('environment', {}))
     for k in ('PATH', 'PYTHONPATH', 'LD_LIBRARY_PATH', 'CONDA_PREFIX', 'VIRTUAL_ENV'):
         if k in restored:
@@ -191,7 +203,11 @@ def main():
         if not gate.drain.node_ready(local_node):
             sys.exit("LabSlurm: local health unavailable at launch. Training not started.")
         gate.verify_routes(routed, local_node)
-    if cmd[:2] == ['/opt/lab-slurm/bin/lab-pool-exec', '--local-first']:
+    if cmd[:2] == ['/opt/lab-slurm/bin/lab-pool-exec', '--out-dir']:
+        # Older queued payloads did not carry a routing mode.
+        cmd.insert(1, '--explicit-only')
+    if (cmd[:1] == ['/opt/lab-slurm/bin/lab-pool-exec'] and len(cmd)>1
+            and cmd[1] in ('--local-first','--explicit-only')):
         phase = 'route'
         import lab_output
 
@@ -209,7 +225,7 @@ def main():
     try:
         phase = 'output'
         if req.get('v') == 2:
-            gate.verify_routes(routed, local_node)
+            gate.verify_routes(routed, local_node, fresh=True)
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOCTTY, 0o640)
         os.dup2(fd, 1)

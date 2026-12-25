@@ -111,8 +111,6 @@ def pre_primary_start():
         ub = handoff_bindings(pulled)
         raw = base64.b64decode(pulled["ctld_tar_gz"], validate=True)
         stamp = role.install(raw, pulled["ctld_sha256"])
-        role.write(role.ACK, st["promotion"])
-        print("[lab-ha] verified failback", stamp, flush=True)
         if isinstance(ub, dict) and "users" in ub:
             fd, tmp = tempfile.mkstemp(dir=str(BINDINGS_PATH.parent), prefix=".ub.")
             try:
@@ -136,6 +134,8 @@ def pre_primary_start():
             finally:
                 if os.path.exists(tmp):
                     os.unlink(tmp)
+        role.write(role.ACK, st["promotion"])
+        print("[lab-ha] verified failback", stamp, flush=True)
         _write_last_sync(
             {"ok": True, "mode": "failback_pull", "ts": time.time(), "sha256": pulled["ctld_sha256"]}
         )

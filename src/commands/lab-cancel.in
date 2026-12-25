@@ -6,15 +6,15 @@ if [[ $# -lt 1 ]]; then
   echo "Usage: lab-cancel <JOB_ID> [JOB_ID ...]" >&2
   exit 1
 fi
-HOST=$(hostname -s)
+status=0
 for jid in "$@"; do
-  if [[ "$HOST" == "@@HEAD@@" ]]; then
-    if /opt/lab-slurm/25.11.9/bin/scancel "$jid" 2>/dev/null; then
-      echo "Cancelled job $jid"
-    else
-      /usr/libexec/lab-submit-broker --cancel "$jid" && echo "Cancelled bound job $jid"
-    fi
+  if [[ ! "$jid" =~ ^[1-9][0-9]{0,8}$ ]]; then
+    echo "Invalid job ID" >&2
+    status=1
+  elif /usr/libexec/lab-submit-broker --cancel "$jid"; then
+    echo "Cancelled job $jid"
   else
-    /usr/libexec/lab-submit-broker --cancel "$jid" && echo "Cancelled job $jid"
+    status=1
   fi
 done
+exit "$status"

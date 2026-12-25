@@ -38,6 +38,33 @@ class LogSpool(unittest.TestCase):
         self.assertIn(self.ssd, p.parents)
         return p
 
+    def test_recover_remounted_export(self):
+        import json
+        folder = self.ssd / 'stream-x'
+        folder.mkdir()
+        with patch.object(logs,'nfs_identity',return_value=['nfs4','server:/data','/',str(self.dest)]) as endpoint:
+            logs.reserve(folder,self.dest)
+            src = folder / self.dest.name
+            src.write_bytes(b'head tail')
+            self.dest.write_bytes(b'head')
+            meta = folder / 'target.json'
+            record = json.loads(meta.read_text())
+            record[1] += 1
+            meta.write_text(json.dumps(record))
+            with patch.object(logs,'nfs_identity',return_value=['nfs4','another:/data','/',str(self.dest)]):
+                self.assertRaises(ValueError,logs.copy_tail,folder,None,True)
+            self.assertTrue(endpoint.called)
+            logs.copy_tail(folder,None,True)
+        self.assertEqual(self.dest.read_bytes(),b'head tail')
+
+    def test_empty_unstarted_stream(self):
+        folder = self.ssd / 'stream-w'
+        folder.mkdir()
+        logs.reserve(folder,self.dest)
+        self.assertEqual(logs.copy_tail(folder,None,True),0)
+        self.assertEqual(self.dest.read_bytes(),b'')
+        self.assertFalse(folder.exists())
+
     def test_interval_and_final(self):
         with patch.object(logs, 'INTERVAL', .05):
             p = self.stage()

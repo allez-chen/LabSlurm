@@ -24,6 +24,7 @@ def annotate(payload):
 
 def collect():
     history = {}
+    last_write = -1
     with subprocess.Popen(
         ['/usr/bin/stdbuf', '-oL', '/usr/bin/nvidia-smi', 'dmon', '-s', 'u', '--gpm-metrics', '10'],
         stdout=subprocess.PIPE,
@@ -44,6 +45,10 @@ def collect():
             history[idx] = [(t, x) for t, x in history.get(idx, []) if 0 <= now - t < 60] + [
                 (now, value)
             ]
+            # dmon emits one line per card. Publish a single snapshot per sweep.
+            if time.monotonic() - last_write < .8:
+                continue
+            last_write = time.monotonic()
             data = {}
             for i, series in history.items():
                 v = sorted(x for t, x in series)

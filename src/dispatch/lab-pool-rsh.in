@@ -5,7 +5,7 @@ import os, sys
 if os.getuid() != 0:
     sys.exit(1)
 ip = os.environ['LAB_POOL_IP']
-if ip not in ('@@WORKER_IP@@', '@@STANDBY_IP@@'):
+if ip not in ('@@HEAD_IP@@', '@@WORKER_IP@@', '@@STANDBY_IP@@'):
     sys.exit(2)
 os.execv(
     '/usr/bin/ssh',

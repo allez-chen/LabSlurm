@@ -234,7 +234,7 @@ def poll():
         text=True,
     )
     now = int(time.time())
-    seenfile = Path('seen.json')
+    seenfile = DB.parent / 'seen.json'
     seen = json.loads(seenfile.read_text()) if seenfile.exists() else {}
     seen = {k: v for k, v in seen.items() if v > now - 3 * 86400}
     for row in lines.splitlines():
@@ -281,7 +281,10 @@ def poll():
             try:
                 began = int(datetime.datetime.fromisoformat(start).timestamp())
                 finished = int(datetime.datetime.fromisoformat(end).timestamp())
-                notices = json.loads((Path('/run/lab-policy-oom') / node).read_text())
+                try:
+                    notices = json.loads((Path('/run/lab-policy-oom') / node).read_text())
+                except (OSError, ValueError):
+                    notices = []
                 if any(j == jid and s == began and s <= t <= finished + 3 for j, s, t in notices):
                     kind = 'oom'
                 elif now - finished < 45:
@@ -326,10 +329,10 @@ def render(s, form, css, js, nav):
     is_active = False
     try:
         is_active = active()
-        if form and not is_active:
+        if not is_active:
             return (
                 header
-                + '<div class="alert-err">当前为备控节点，请从 <a style="color:#fff;text-decoration:underline" href="http://@@VIP@@/account/email">集群主入口</a> 修改邮箱设置。</div>'
+                + '<div class="alert-err">当前为备控节点，请从 <a style="color:#fff;text-decoration:underline" href="http://@@VIP@@/account/email">集群主入口</a> 查看或修改邮箱设置。</div>'
                 + tail
             )
         uid = identity(s['login_node'], s['uid'], s['login_user'], *identities())

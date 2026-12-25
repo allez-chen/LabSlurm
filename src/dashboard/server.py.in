@@ -272,12 +272,13 @@ def _prune_sessions_and_fails_locked(now):
             else:
                 fstore.pop(k, None)
         if len(fstore) > 2048:
-            fstore.clear()
+            for old in sorted(fstore, key=lambda k: fstore[k][-1])[:len(fstore)-2048]:
+                fstore.pop(old, None)
 
 
 def check_rate_limit(client_ip, username=""):
     now = time.time()
-    ukey = (username or "").strip().lower()[:64]
+    ukey = (client_ip, username.strip().lower()[:64]) if username else None
     with STATE_LOCK:
         _prune_sessions_and_fails_locked(now)
         ts_list = [t for t in AUTH_FAILS.get(client_ip, []) if now - t < 60.0]
@@ -300,7 +301,7 @@ def check_rate_limit(client_ip, username=""):
 
 def record_auth_fail(client_ip, username=""):
     now = time.time()
-    ukey = (username or "").strip().lower()[:64]
+    ukey = (client_ip, username.strip().lower()[:64]) if username else None
     with STATE_LOCK:
         _prune_sessions_and_fails_locked(now)
         AUTH_FAILS.setdefault(client_ip, []).append(now)
@@ -371,7 +372,7 @@ def _verify_ssh_login_impl(host_ip, username, password, check_sudo=False, probe_
                 "-o",
                 "LogLevel=ERROR",
                 f"{username}@{host_ip}",
-                remote_cmd if not need_sudo_stdin else "read -r LAB_SUDO_PW; " + remote_cmd,
+                remote_cmd if not need_sudo_stdin else "echo LAB_SUDO_READY; IFS= read -r LAB_SUDO_PW || exit 1; " + remote_cmd,
             ]
             os.execv("/usr/bin/ssh", args)
         except Exception:
@@ -397,17 +398,12 @@ def _verify_ssh_login_impl(host_ip, username, password, check_sudo=False, probe_
                     os.write(master_fd, (password + "\n").encode("utf-8"))
                     pw_sent = True
                     buf = b""
-                elif need_sudo_stdin and pw_sent and not sudo_sent and b"permission denied" not in low:
-                    # Wait briefly after password prompt accepted, then send password for `read -r LAB_SUDO_PW`
-                    if b"lab_auth_ok:" not in low:
-                        time.sleep(0.15)
-                        os.write(master_fd, (password + "\n").encode("utf-8"))
-                        sudo_sent = True
+                elif need_sudo_stdin and pw_sent and not sudo_sent and b"LAB_SUDO_READY" in buf:
+                    os.write(master_fd, (password + "\n").encode("utf-8"))
+                    sudo_sent = True
+                    buf = b""
                 if b"lab_auth_ok:" in buf.lower():
                     break
-            elif pw_sent and need_sudo_stdin and not sudo_sent:
-                os.write(master_fd, (password + "\n").encode("utf-8"))
-                sudo_sent = True
             # Check if child exited
             wpid, _ = os.waitpid(pid, os.WNOHANG)
             if wpid == pid:
@@ -506,7 +502,7 @@ def get_web_session(headers, fallback_sid=""):
                 WEB_SESSIONS.pop(sk, None)
                 _save_web_sessions_locked()
             return None
-        return sess
+        return dict(sess)
 
 
 def fmt_session_remaining(exp_ts):
@@ -2098,7 +2094,7 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
         )
         jkind = jc.get("kind", "")
         j_sh = jc.get("req_shards", 0)
-        j_max = jc.get("max_shards", 2)
+        j_max = jc.get("max_shards", 2) * j.get("share_count", 1)
         j_free = jc.get("free_shards", 0)
         j_vram = jc.get("free_vram_gib", 0.0)
         j_peers = [identity_label.peer(v, j.get("node", "")) for v in jc.get("peers") or []]
@@ -2452,7 +2448,7 @@ def query_personal_accounting_with_benchmark(primary_user, login_node=None, logi
             bill_val = float(m_bill.group(1)) if m_bill else 0.0
             cpu_val = int(m_cpu.group(1)) if m_cpu else 0
             mem_gib = _parse_mem_gib(m_mem.group(1), m_mem.group(2)) if m_mem else 0.0
-            if bill_val > cpu_val + 0.5:
+            if m_bill:
                 eq_gpus = bill_val / 100.0
             else:
                 if m_gpu:
@@ -2461,7 +2457,7 @@ def query_personal_accounting_with_benchmark(primary_user, login_node=None, logi
                     gpu_pts = float(int(m_sh.group(1))) * shard_weight_map.get(node, 0.5) * 100.0
                 else:
                     gpu_pts = 0.0
-                eq_gpus = (gpu_pts + cpu_val * 1.0 + mem_gib * 0.25) / 100.0
+                eq_gpus = max(gpu_pts, cpu_val * 1.0, mem_gib * 0.25) / 100.0
             eq_gpus = eq_gpus * coloc_avg
             gh = (sec / 3600.0) * eq_gpus
         v2 = new_hours.get((str(h["id"]), je.epoch(h["start"])))
@@ -4367,6 +4363,14 @@ class Handler(BaseHTTPRequestHandler):
             )
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", ctype)
+        # Only compress public, session-independent responses.
+        if (code == 200 and self.command == 'GET' and self.path in ('/api/status', '/metrics')
+                and len(body_bytes) > 1024):
+            self.send_header('Vary', 'Accept-Encoding')
+            if 'gzip' in {v.strip().lower() for v in self.headers.get('Accept-Encoding','').split(',')}:
+                import gzip
+                body_bytes = gzip.compress(body_bytes, compresslevel=2)
+                self.send_header('Content-Encoding','gzip')
         self.send_header("Content-Length", str(len(body_bytes)))
         if extra_headers:
             for k, v in extra_headers:
@@ -4786,7 +4790,10 @@ class Handler(BaseHTTPRequestHandler):
                             role.validate(raw, ctld_sha)
                         finally:
                             subprocess.Popen(
-                                ["/bin/bash", "-c", "sleep 3 && systemctl start slurmctld"],
+                                ["/bin/bash", "-c",
+                                 'for i in {1..20}; do '
+                                 'if [ "$(/usr/bin/timeout 2 /opt/lab-slurm/bin/lab-ctl-probe 0)" = active ]; '
+                                 'then break; fi; sleep 2; done; exec systemctl start slurmctld'],
                                 stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL,
                                 start_new_session=True,
@@ -4819,6 +4826,9 @@ class Handler(BaseHTTPRequestHandler):
                         )
                         return
 
+        if path.startswith("/api/internal/"):
+            self._send(404, b"Not Found", "text/plain")
+            return
         if not web_policy.valid_post_origin(self.headers, ALLOWED_WEB_HOSTS):
             self._send(403, b"Forbidden origin", "text/plain; charset=utf-8")
             return
@@ -5023,6 +5033,9 @@ class Handler(BaseHTTPRequestHandler):
                 "exp": now + ttl,
                 "remember": remember,
             }
+            if is_personal and not accounts.links.current_login(sess_obj, load_bindings()['users']):
+                self._send(403, "账号绑定与登录身份不匹配，请核对绑定。".encode(), "text/plain; charset=utf-8")
+                return
             old_sid = _extract_sid(self.headers, "lab_sid", fallback_sid=form.get("__sid", ""))
             with STATE_LOCK:
                 if old_sid:
@@ -5240,6 +5253,7 @@ class Handler(BaseHTTPRequestHandler):
             import lab_admin
 
             tab, ok_m, err_m = lab_admin.handle_post(globals(), sess, form, client_ip)
+            _status.invalidate()
             page = lab_admin.render_admin_page(
                 globals(), sess, qs={"tab": [tab]}, msg_ok=ok_m, msg_err=err_m
             )

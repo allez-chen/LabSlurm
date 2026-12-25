@@ -61,6 +61,12 @@ class Bound(unittest.TestCase):
         self.assertEqual(bound_acl(fixed, 0o700, 2000, (2000, 2001), 5), fixed)
         self.assertEqual(bound_acl(raw, 0o700, 2000, (), 7), raw)
 
+    def test_private_group_is_not_remote_membership(self):
+        for mode, need in ((0o750, 1), (0o770, 5), (0o660, 4)):
+            fixed = bound_acl(None, mode, 2000, (2000, 2001), need)
+            self.assertEqual(effective(fixed), {2001: need})
+            self.assertEqual(bound_acl(fixed, mode, 2000, (2001,), need), fixed)
+
     def test_mode_and_mask(self):
         raw = bound_acl(None, 0o400, 2000, (2000, 2001), 7)
         self.assertEqual(effective(raw), {2001: 4})

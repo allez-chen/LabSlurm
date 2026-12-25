@@ -1,6 +1,6 @@
 [Unit]
 Description=Slurm node daemon
-After=munge.service network-online.target remote-fs.target
+After=lab-share-guard.service lab-shared-mps-daemons.service munge.service network-online.target remote-fs.target
 Wants=network-online.target
 ConditionPathExists=/etc/slurm/slurm.conf
 

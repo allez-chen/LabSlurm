@@ -18,12 +18,38 @@ static int is_allowed_step_env(const char *e) {
     return 0;
 }
 
+static int inside_batch(void) {
+    const char *job=getenv("SLURM_JOB_ID");
+    if(!job || !job[0] || job[0]=='0' || strlen(job)>10 ||
+       strspn(job,"0123456789")!=strlen(job)) return 0;
+    FILE *f=fopen("/proc/self/cgroup","re");
+    if(!f)return 0;
+    static const char *roots[]={"/system.slice/slurmstepd.scope","/system.slice/slurmd.service",
+                                "/slurm/uid_@@DISPATCH_UID@@","/slurm",NULL};
+    int found=0;
+    char line[4096],prefix[256];
+    while(fgets(line,sizeof(line),f)) {
+        char *p=strchr(line,':');
+        if(!p || !(p=strchr(p+1,':')))continue;
+        p++;
+        p[strcspn(p,"\n")]=0;
+        for(int k=0;roots[k];k++) {
+            int n=snprintf(prefix,sizeof(prefix),"%s/job_%s/step_batch",roots[k],job);
+            if(n>0 && (size_t)n<sizeof(prefix) && !strncmp(p,prefix,n) &&
+               (!p[n] || p[n]=='/')) found=1;
+        }
+    }
+    fclose(f);
+    return found;
+}
+
 int main(int argc, char *argv[]) {
     if (getuid() != @@DISPATCH_UID@@) {
         fprintf(stderr, "lab-dispatch-suid: only _labdispatch (uid @@DISPATCH_UID@@) is permitted\n");
         return 1;
     }
 
+    if(!inside_batch()) { fputs("LabSlurm: missing matching batch scope\n",stderr); return 1; }
     size_t cap = 64;
     size_t cnt = 0;
     char **saved = calloc(cap, sizeof(char *));

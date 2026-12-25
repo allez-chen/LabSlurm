@@ -58,7 +58,7 @@ def export(site, repo, installed, tag, out):
                     plan['targets'][path]['previous_render'] = old[role][path]['sha256']
             evidence = dict(repo=repo, node=plan['values']['LOCAL_NODE'], installed=installed,
                             revision=revision, tag=tag, commit=commit, fixed=fixed,
-                            targets=plan['targets'], manual=plan['manual'])
+                            values=plan['values'], targets=plan['targets'], manual=plan['manual'])
             path = out/(role+'.json')
             path.write_bytes(canonical(evidence))
             path.chmod(0o600)
@@ -91,6 +91,10 @@ def inspect(policy, evidence, api):
     )
     api['check_installed'](policy, metadata_only=True)
     updated = copy.deepcopy(policy)
+    if 'values' in evidence:
+        for key in ('LOCAL_NODE', 'LOCAL_USER_ROOT'):
+            require(evidence['values'][key] == policy['values'][key], 'changed site identity')
+        updated['values'] = copy.deepcopy(evidence['values'])
     updated['manual'] = evidence['manual']
     updated['local_revision'] = evidence['revision']
     changes = {}
@@ -140,7 +144,7 @@ def reconcile(evidence, apply=False):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         policy = json.loads((root/'policy.json').read_bytes())
         if policy['web']:
-            handoff = open('/run/lab-controller-handoff/operation.lock', 'r+')
+            handoff = api['handoff_lock']()
             fcntl.flock(handoff, fcntl.LOCK_EX | fcntl.LOCK_NB)
         require(not any((root/f).exists() for f in ('pending','outgoing')), 'unfinished transaction')
         require(api['digest'](Path('/usr/local/libexec/lab-release-agent.py').read_bytes())

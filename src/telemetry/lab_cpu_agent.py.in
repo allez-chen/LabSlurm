@@ -82,12 +82,15 @@ def call(name, *args):
 def queue():
     q = {}
     raw = call(
-        'squeue', '-a', '-h', '-w', NODE, '-t', 'R,ST,S,CF,CG', '-o', '%i|%U|%N|%C|%c|%t|%a|%S|%V|%k'
+        'squeue', '-a', '-r', '-h', '-w', NODE, '-t', 'R,ST,S,CF,CG', '-o', '%A|%U|%N|%C|%c|%t|%a|%S|%V|%k'
     )
     for line in raw.splitlines():
         j, uid, n, total, req, state, acct, start, submit, tag = line.split('|', 9)
-        if not j.isdigit() or n != NODE or not total.isdigit():
+        if not j.isdigit() or not total.isdigit():
             raise ValueError('unexpected allocation')
+        if n != NODE:
+            q[j] = dict(total=0, state='foreign')
+            continue
         row = dict(total=int(total), state=state)
         if (
             uid == '@@DISPATCH_UID@@'

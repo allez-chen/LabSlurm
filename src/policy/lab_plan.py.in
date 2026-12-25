@@ -146,10 +146,27 @@ def fence_indices(record, hard_only=False):
             for idx in group.get('indices', [group.get('index')]) if type(idx) is int}
 
 
-def read_fit(n, width, unit, mps, now, *, index=None):
+def tick_fit():
+    """One read per immutable planner input for this advisory pass only."""
+    from functools import lru_cache
+
+    @lru_cache(maxsize=None)
+    def lines(node):
+        return (STATE / (node + '.slots')).read_text().splitlines()
+
+    context = (lines, read_json(HOME / 'whole.json'), read_json(HOME / 'aged.json'))
+
+    @lru_cache(maxsize=None)
+    def fit(node, width, unit, mps, now, *, index=None, count_needed=1):
+        return read_fit(node, width, unit, mps, now, index=index,
+                        count_needed=count_needed, context=context)
+    return fit
+
+
+def read_fit(n, width, unit, mps, now, *, index=None, count_needed=1, context=None):
     """Advisory only. Slurm repeats all admission, quota and GRES checks."""
     try:
-        header, *rows = (STATE / (n + '.slots')).read_text().splitlines()
+        header, *rows = context[0](n) if context else (STATE / (n + '.slots')).read_text().splitlines()
         v, stamp, observed, count = header.split()
         if (
             v != 'v1'
@@ -160,7 +177,7 @@ def read_fit(n, width, unit, mps, now, *, index=None):
             return 0
         full = width * unit == HARDWARE[n][0]
         # Hints never grant backfill. Only the controller knows the live BeginTime.
-        guard = read_json(HOME / 'whole.json')
+        guard = context[1] if context else read_json(HOME / 'whole.json')
         protected = set()
         if isinstance(guard, dict) and 0 <= now - guard.get('ts', 0) <= 35:
             record = guard.get('nodes', {}).get(n, {})
@@ -170,14 +187,15 @@ def read_fit(n, width, unit, mps, now, *, index=None):
         # so it must not subtract the previous tick's reservations again.
         reserved = defaultdict(int)
         if index is None:
-            aged = read_json(HOME / 'aged.json')
+            aged = context[2] if context else read_json(HOME / 'aged.json')
             if 0 <= now - aged.get('ts', 0) <= 35:
                 for entry in aged.get('jobs', {}).values():
                     if entry['node'] == n:
                         for slot in entry.get('indices', [entry['index']]):
                             reserved[slot] += entry['width']
-        fit = 0
+        scores = {}
         for line in rows:
+            fit = 0
             i, used, num, mode, free, watts, cap, util, sig, _, _, low, *rest = map(int, line.split())
             if index is not None and index != i:
                 continue
@@ -193,7 +211,7 @@ def read_fit(n, width, unit, mps, now, *, index=None):
                 continue
             if full:
                 if not num and not mode and not used and external != 1:
-                    fit = max(fit, 3)
+                    scores[i] = 3
                 continue
             if external and free < 1024 * ((width + reserved[i]) * unit + 2):
                 continue
@@ -219,7 +237,11 @@ def read_fit(n, width, unit, mps, now, *, index=None):
                     and (mode != 3 or num >= 2)
                 ):
                     fit = max(fit, MIXED_FIT)
-        return fit
+            if fit:
+                scores[i] = fit
+        if not 1 <= count_needed <= len(scores):
+            return 0
+        return sorted(scores.values(), reverse=True)[count_needed - 1]
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         return 0
 
@@ -258,8 +280,11 @@ def select(
     if len(by) == 1:
         return list(options), next(iter(by))
 
+    from functools import lru_cache
+    @lru_cache(maxsize=None)
     def score(n):
-        avail = 0 if n in disabled else fit(n, options[n], plan['unit'], plan['mps'], now)
+        kw = {'count_needed': plan['gpus']} if plan.get('gpus',1)>1 else {}
+        avail = 0 if n in disabled else fit(n, options[n], plan['unit'], plan['mps'], now, **kw)
         loaded = bool((pressure or {}).get(n)) and options[n] * plan['unit'] < HARDWARE[n][0] / 2
         est = (estimates or {}).get(n, {})
         runtime = est.get('seconds') if est.get('grade') in ('high', 'medium') else None
@@ -316,7 +341,7 @@ def hard_seconds(value):
 
 def initial_hint(plan, now, limit, press, estimates, fit=read_fit):
     """First cycle only. Native Slurm backfill retains the final decision."""
-    if plan['prefer'] or len(plan['widths']) < 2 or plan['whole']:
+    if plan.get('gpus', 1) != 1 or plan['prefer'] or len(plan['widths']) < 2 or plan['whole']:
         return []
     hard = hard_seconds(limit)
     if not 0 < hard <= 1800 or not press:
@@ -342,7 +367,8 @@ def first_pass(nodes, plan, now, fit=read_fit):
     """Try homogeneous capacity first. Keep the signed plan for later widening."""
     if len(nodes) < 2 or plan['whole']:
         return nodes
-    scores = {n: fit(n, plan['widths'][n], plan['unit'], plan['mps'], now) for n in nodes}
+    kw = {'count_needed': plan['gpus']} if plan.get('gpus',1)>1 else {}
+    scores = {n: fit(n, plan['widths'][n], plan['unit'], plan['mps'], now, **kw) for n in nodes}
     if MIXED_FIT in scores.values() and any(v > MIXED_FIT for v in scores.values()):
         return [n for n in nodes if scores[n] != MIXED_FIT]
     return nodes
@@ -383,7 +409,7 @@ def initial(req, sb, script, secret, plan, now):
     nodes, width = select(plan, now, 0, estimates=estimates, pressure=pressure)
     if not hint and not claim:
         nodes = first_pass(nodes, plan, now)
-    if not hint and not plan['prefer'] and set(nodes) == set(plan['widths']):
+    if len(plan['widths']) == 1 and not hint and not plan['prefer'] and set(nodes) == set(plan['widths']):
         return script
     if hint:
         nodes = hint

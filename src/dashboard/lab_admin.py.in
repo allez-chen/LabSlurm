@@ -70,45 +70,16 @@ ADMIN_CSS = """
 """.strip()
 
 
+# Both native submit and delegated Ajax submission must ask exactly once.
 ADMIN_MODAL_HTML = """
-<div class="adm-modal-mask" id="adm-confirm-mask" role="dialog" aria-modal="true" aria-labelledby="adm-confirm-title">
-  <div class="adm-modal">
-    <h3 class="adm-modal-title" id="adm-confirm-title">确认执行高危运维操作</h3>
-    <p class="adm-modal-desc" id="adm-confirm-msg"></p>
-    <div class="adm-modal-acts">
-      <button type="button" class="btn btn-secondary adm-btn-sm" id="adm-confirm-cancel">取消</button>
-      <button type="button" class="btn btn-danger adm-btn-sm" id="adm-confirm-ok">确认执行</button>
-    </div>
-  </div>
-</div>
 <script>
-(function(){
-  var mask=document.getElementById('adm-confirm-mask'),msg=document.getElementById('adm-confirm-msg'),
-      btnOk=document.getElementById('adm-confirm-ok'),btnNo=document.getElementById('adm-confirm-cancel'),
-      pendingForm=null;
-  if(!mask)return;
-  document.addEventListener('submit',function(ev){
-    var f=ev.target;
-    if(!f||!f.getAttribute)return;
-    var promptTxt=f.getAttribute('data-adm-confirm');
-    if(promptTxt&&!f.dataset.confirmed){
-      ev.preventDefault();
-      pendingForm=f;
-      msg.textContent=promptTxt;
-      mask.classList.add('open');
-    }
-  });
-  btnNo.addEventListener('click',function(){mask.classList.remove('open');pendingForm=null;});
-  mask.addEventListener('click',function(ev){if(ev.target===mask){mask.classList.remove('open');pendingForm=null;}});
-  btnOk.addEventListener('click',function(){
-    if(pendingForm){
-      var f=pendingForm;pendingForm=null;
-      mask.classList.remove('open');
-      f.dataset.confirmed='1';
-      f.submit();
-    }
-  });
-})();
+document.addEventListener('submit', function(e) {
+  const question=e.target.getAttribute('data-adm-confirm');
+  if(question && !window.confirm(question)) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
+}, true);
 </script>
 """.strip()
 
@@ -299,7 +270,8 @@ def _query_slurm_accounts(slurm_bin):
                 cur = info.setdefault(
                     acct, {"share": "1", "max_jobs": "", "max_submit": "", "frozen": False}
                 )
-                if share.isdigit():
+                if share.isdigit() and (not user_col or not cur.get("account_share")):
+                    cur["account_share"] = not user_col
                     cur["share"] = share
                 if user_col == "" or not cur["max_jobs"]:
                     cur["max_jobs"] = max_jobs
@@ -700,13 +672,13 @@ def render_admin_page(ctx, admin_sess, qs=None, msg_ok="", msg_err=""):
     min_free_label = "充足"
     for n in nodes_order:
         nf = fs_nodes.get(n) or {}
-        for kind_k, kind_lbl in (("sys", "系统盘"), ("data", "数据盘")):
+        for kind_k, kind_lbl in (("system", "系统盘"), ("data", "数据盘")):
             fobj = nf.get(kind_k)
             if not isinstance(fobj, dict):
                 continue
             lvl = str(fobj.get("level") or "ok")
             avail_b = int(fobj.get("avail_bytes", 0))
-            if lvl in ("block", "warn") or (kind_k == "sys" and avail_b < 25 * 1024**3):
+            if lvl in ("block", "warn") or (kind_k == "system" and avail_b < 25 * 1024**3):
                 disk_alerts.append((n, kind_lbl, avail_b, lvl))
     if disk_alerts:
         worst = min(disk_alerts, key=lambda x: x[2])
@@ -1029,7 +1001,7 @@ def _render_nodes_tab(
         alloc_mem = int(sn.get("alloc_mem_mib", 0))
         mem_str = f"{round(alloc_mem / 1024, 1)} / {round(real_mem / 1024, 1)} GiB" if real_mem else "—"
 
-        sys_fs = nf.get("sys") or {}
+        sys_fs = nf.get("system") or {}
         dat_fs = nf.get("data") or {}
         disk_str = (
             f"系统余 {fmt_bytes(int(sys_fs['avail_bytes'])) if sys_fs.get('avail_bytes') is not None else '—'}"

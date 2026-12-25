@@ -49,6 +49,67 @@ class AuditFixesTests(unittest.TestCase):
             if k.startswith(('t_', 'lab_')) or k == 'topology':
                 sys.modules[k] = v
 
+    def test_inherited_memory_limit_and_intermediate_step(self):
+        e = load_module('t_limits', SRC/'lab_elastic.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            e.CG = Path(tmp)
+            row = dict(req=4*e.G,pressure='ok')
+            root, leaf, _ = e.locate('13',row,False)
+            leaf.mkdir(parents=True)
+            for d in (root, leaf.parent, leaf):
+                (d/'memory.max').write_text('max' if d == leaf else str(row['req']))
+                (d/'memory.high').write_text(str(3*e.G))
+            e.install_cap('13',row,4*e.G,5*e.G,True,False)
+            self.assertEqual(e.read_cap(leaf.parent,False),5*e.G)
+            self.assertEqual((leaf/'memory.max').read_text(),'max')
+            for d in (root, leaf.parent, leaf):
+                self.assertEqual((d/'memory.high').read_text(),'max')
+            with self.assertRaises(ValueError):
+                e.install_cap('13',row,4*e.G,6*e.G,True,False)
+
+    def test_consistent_heterogeneous_bindings(self):
+        m = load_module('t_bindings', SRC/'lab_identity.py')
+        a,b = list(m.NODES)[:2]
+        users = {'alpha': {a:dict(user='alpha',uid=1201,gid=1203),
+                           b:dict(user='other',uid=3201,gid=3203)}}
+        self.assertIsNotNone(m.index({}))
+        self.assertEqual(m.resolve(users,b,'other',3201,3203),'alpha')
+        self.assertIsNone(m.resolve(users,b,'other',1201,1203))
+        users['beta'] = {a:dict(user='beta',uid=1201,gid=1207)}
+        self.assertIsNone(m.index(users))
+
+    def test_ecc_physical_limit_is_not_slot_count(self):
+        m = load_module('t_loan', SRC/'lab_vram_loan.py')
+        for size,n in ((46068,12),(91800,24)):
+            row = dict(reserved=4096*(n-2),request=3*4096,capacity=size,slots=n)
+            self.assertEqual(m.required_shards(row),1)
+
+    def test_array_and_multinode_inventory(self):
+        m = load_module('t_inv', SRC/'lab_cpu_agent.py')
+        data = '4101|12|%s|2|2|R|a|1|1|x\n4102|12|gpu[1-2]|4|2|R|a|1|1|x'%m.NODE
+        with patch.object(m,'call',return_value=data) as call:
+            q=m.queue()
+            self.assertIn('-r',call.call_args[0])
+            self.assertTrue(call.call_args[0][-1].startswith('%A|'))
+            self.assertEqual(q['4101']['total'],2)
+            self.assertEqual(q['4102']['state'],'foreign')
+
+    def test_failed_relay_drops_only_unpublished_copies(self):
+        m = load_module('t_pool', SRC/'lab-pool-balancer.py')
+        m.LOCAL_NODE = m.POOLS[m.PRIMARY]['node']
+        src=dict(user='test',rel='dataset',pool='p_ada',ino=42)
+        calls=[]
+        def rpc(r):
+            calls.append(r)
+            return dict(ino=100+len(calls))
+        with patch.object(m,'rpc',side_effect=rpc), patch.object(m,'transfer',side_effect=OSError), \
+                patch.object(m,'get_pool_stats',return_value={m.PRIMARY:dict(avail=10**15)}):
+            with self.assertRaises(OSError):
+                m.run_copy(src,'p_pro6000',dict(bytes=1))
+        self.assertEqual([r['op'] for r in calls],['prepare','prepare','drop','drop'])
+        self.assertEqual([r['ino'] for r in calls[2:]],[102,101])
+        self.assertEqual(calls[0]['token'],calls[-1]['token'])
+
     def test_p0_1_cuda_hook_exact_cgroup_and_atomic_sync(self):
         c_src = (RENDER / 'build-input/src/native/lab_cuda_hook.c').read_text()
         self.assertIn('__atomic_compare_exchange_n', c_src)

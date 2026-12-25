@@ -134,7 +134,8 @@ def run_worker(argv):
         ready = recv_frame(sock, key)
         if ready.get("t") != "ready" or ready.get("job") != job_id:
             sys.exit("[lab-shell] client handshake failed")
-        sock.settimeout(None)
+        sock.settimeout(15)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
 
         master_fd, slave_fd = pty.openpty()
         set_pty_winsize(master_fd, ready.get("rows", 24), ready.get("cols", 80))
@@ -157,6 +158,8 @@ def run_worker(argv):
             os._exit(127)
 
         os.close(slave_fd)
+        os.set_blocking(master_fd, False)
+        queued = bytearray()
         last_input = time.monotonic()
         exit_code = 0
         reason = "exited"
@@ -164,7 +167,7 @@ def run_worker(argv):
             while True:
                 done_pid, status = os.waitpid(pid, os.WNOHANG)
                 if done_pid == pid:
-                    exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128
+                    exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
                     break
                 if time.monotonic() - last_input >= idle_limit:
                     notice = (
@@ -177,7 +180,13 @@ def run_worker(argv):
                     except OSError:
                         pass
                     break
-                rlist, _, _ = select.select([master_fd, sock], [], [], 1.0)
+                readers = [master_fd] if len(queued) >= MAX_FRAME_BYTES else [master_fd, sock]
+                rlist, writable, _ = select.select(readers, [master_fd] if queued else [], [], 1.0)
+                if writable:
+                    try:
+                        del queued[:os.write(master_fd, queued)]
+                    except BlockingIOError:
+                        pass
                 if master_fd in rlist:
                     try:
                         chunk = os.read(master_fd, 16384)
@@ -188,7 +197,7 @@ def run_worker(argv):
                             raise
                     if not chunk:
                         _, status = os.waitpid(pid, 0)
-                        exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 0
+                        exit_code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status)
                         break
                     send_frame(sock, key, {"t": "out", "d": base64.b64encode(chunk).decode("ascii")})
                 if sock in rlist:
@@ -198,7 +207,7 @@ def run_worker(argv):
                         raw = base64.b64decode(msg.get("d", ""))
                         if raw:
                             last_input = time.monotonic()
-                            os.write(master_fd, raw)
+                            queued.extend(raw)
                     elif kind == "winch":
                         set_pty_winsize(master_fd, msg.get("rows", 24), msg.get("cols", 80))
                         try:
@@ -238,13 +247,18 @@ def _job_state(job_id):
             capture_output=True,
             timeout=5,
             check=False,
-        ).stdout.strip()
+        )
+        if out.returncode:
+            raise RuntimeError('queue query failed')
+        out = out.stdout.strip()
         if not out:
             return None
         parts = out.split("|", 2)
-        return parts if len(parts) == 3 else None
-    except Exception:
-        return None
+        if len(parts) != 3:
+            raise RuntimeError('incomplete queue reply')
+        return parts
+    except (OSError,subprocess.SubprocessError) as exc:
+        raise RuntimeError('queue unavailable') from exc
 
 
 def build_parser():
@@ -370,6 +384,11 @@ def main(argv=None):
 
     submit_env = dict(os.environ, LAB_PTY_TICKET=ticket)
     job_id = None
+    conn = None
+    def disconnect(signum, frame):
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, disconnect)
     is_tty = os.isatty(0)
     saved_tty = termios.tcgetattr(0) if is_tty else None
     winch_pending = [False]
@@ -419,7 +438,8 @@ def main(argv=None):
                     hello = recv_frame(cand, key)
                     if hello.get("t") == "hello" and hello.get("job") == job_id:
                         conn = cand
-                        conn.settimeout(None)
+                        conn.settimeout(15)
+                        conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
                         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                         print(
                             f"[lab-shell] Connected to {hello.get('node', '?')} (Job {job_id}). Type 'exit' to release the GPU.",
@@ -490,6 +510,8 @@ def main(argv=None):
         sys.stderr.write("\r\n[lab-shell] Interrupted; cancelling GPU allocation...\r\n")
         return 130
     finally:
+        if conn is not None:
+            conn.close()
         if saved_tty is not None:
             try:
                 termios.tcsetattr(0, termios.TCSAFLUSH, saved_tty)

@@ -208,7 +208,8 @@ def receive(key, node, token, writer):
             f.write(f"v1 {int(a['ts'])} {max(0,int(a['free_mib']))} {max(0,int(a['allocated_mib']))}\n")
         os.chmod(f.name, 0o644)
         os.replace(f.name, dest / node)
-        # Only job IDs and timestamps, for the unprivileged notification service.
+    if node in @@NODE_NAMES@@ and '_policy_oom' in items:
+        # Publish policy OOM independently of the elastic admission sample.
         notices = Path('/run/lab-policy-oom')
         notices.mkdir(mode=0o755, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=notices, mode='w', delete=False) as f:
@@ -346,7 +347,7 @@ def rows_for(sess, nodes, bindings, states, lines, now):
                 style, note = auto_note(comment, n, peak, hits, limit, index)
             else:
                 ceiling = limit * (1.2 if comment.endswith(';LAB_RAM=E1;') else 1)
-                style, note = advice(ceiling, current / G, 0, now - t0)
+                style, note = advice(ceiling, peak or current / G, 0 if comment.endswith(';LAB_RAM=E1;') else hits, now - t0)
             if comment.endswith((';LAB_RAM=E1;', ';LAB_RAM=E2;')):
                 x = data[n]['items'].get('_elastic', {}).get('jobs', {}).get(j, {})
                 if x.get('start') == t0 and x.get('account') == a:

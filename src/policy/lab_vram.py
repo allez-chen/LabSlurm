@@ -106,6 +106,7 @@ def ingest_packets(state, now, live, ram):
         for ts, cards in payload.get('_vram', []):
             if not 0 <= now - ts <= 90:
                 continue
+            maxima = {}
             for uuid, (capacity, used, jobs) in cards.items():
                 if not 0 < used <= capacity <= 1048576:
                     continue
@@ -125,13 +126,19 @@ def ingest_packets(state, now, live, ram):
                     r = active.setdefault(k, dict(job=j, start=v['start'], acct=v['acct'], node=node,
                                                   uuid=uuid, key=v['key'] + '.' + node + '.' + str(v['mps']),
                                                   request=v['vram']))
-                    if r['uuid'] == uuid:
-                        ingest(r, ts, mib, clients)
+                    if k not in maxima or mib > maxima[k][0]:
+                        maxima[k] = (mib, clients, uuid)
+            for k, (mib, clients, uuid) in maxima.items():
+                r = active[k]
+                if ts > r.get('last', 0):
+                    r['uuid'] = uuid
+                    ingest(r, ts, mib, clients)
         for j, t, code in payload.get('_job_events', []):
-            if isinstance(code, str) and code.endswith(':gpu_oom'):
-                for r in list(active.values()) + list(state.get('past', {}).values()):
-                    if r['node'] == node and r['job'] == str(j) and code == 'diag:' + str(r['start']) + ':gpu_oom' and r['start'] <= t:
-                        r['oom'] = True
+            if isinstance(code, str) and code.startswith('diag:') and code.endswith(':gpu_oom'):
+                k = str(j) + '.' + code[5:-8]
+                r = active.get(k) or state.get('past', {}).get(k)
+                if r and r['node'] == node and r['job'] == str(j) and r['start'] <= t:
+                    r['oom'] = True
 
 
 def advance(state, live, ram, done, now):
@@ -170,8 +177,12 @@ def advance(state, live, ram, done, now):
 
 
 def shadow(now, report, traces, queue, gpu, alloc, reserve=4096):
+    import lab_plan
     rows = []
     for node, packet in gpu.items():
+        if node not in lab_plan.HARDWARE:
+            continue
+        slots = lab_plan.HARDWARE[node][0] // 4
         if not packet.get('probe_ok') or not packet.get('apps_query_ok'):
             continue
         if not -3 <= now - packet.get('data_timestamp', 0) <= 45:
@@ -199,7 +210,7 @@ def shadow(now, report, traces, queue, gpu, alloc, reserve=4096):
                 if request.get('gpus',1) != 1 or node not in request['nodes'] or not request['width'] or not request['priority']:
                     continue
                 incoming = request['width'] * 4096
-                if incoming >= total or committed + incoming <= round(total / 4096) * 4096:
+                if incoming >= total or committed + incoming <= slots * 4096:
                     continue
                 test = replay([v for _, v in series], total, incoming, reserve)
                 notes = []
@@ -233,14 +244,14 @@ def shadow(now, report, traces, queue, gpu, alloc, reserve=4096):
                 if (candidate.get('predicted_mib') or 0) > incoming:
                     notes.append('candidate_peak')
                 rows.append(dict(node=node, gpu=g['index'], slot=int(g['slurm_idx']), pending=request['id'], members=members,
-                                 request=incoming, reserved=committed, capacity=total, reasons=notes,
+                                 request=incoming, reserved=committed, capacity=total, slots=slots, reasons=notes,
                                  warmup_seconds=max(map(warmup, resident)),
                                  candidate_runs=candidate.get('runs', 0),
                                  **test))
     # The comparison never writes grants. Counts are alternatives, not independent starts.
     for row in rows:
         row['needed_shards'] = required_shards(row)
-        row['physical_shards'] = max(0, round(row['capacity']/4096) - row['reserved']//4096)
+        row['physical_shards'] = max(0, row['slots'] - row['reserved']//4096)
     comparison = {}
     for limit in (1, 2):
         fit = [r for r in rows if 1 <= r['needed_shards'] <= limit]

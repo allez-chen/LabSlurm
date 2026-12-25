@@ -6,6 +6,7 @@ After=network-online.target
 Type=oneshot
 User=slurm
 Group=slurm
+ExecStartPre=+/usr/bin/install -d -o root -g slurm -m 0775 /run/lab-gpu-state
 ExecStartPre=+/usr/bin/python3 /opt/lab-slurm/bin/lab-gpu-probe.py --sync-gres-map
 ExecStart=/usr/bin/python3 /opt/lab-slurm/bin/lab-gpu-probe.py @@LOCAL_NODE@@
 ExecStartPost=+/usr/bin/python3 /opt/lab-slurm/bin/lab-gpu-probe.py --sync-cluster @@LOCAL_NODE@@

@@ -24,7 +24,15 @@ mps_alive() {
   echo get_server_list | CUDA_MPS_PIPE_DIRECTORY="$PIPE_DIR" timeout 3 nvidia-cuda-mps-control >/dev/null 2>&1
 }
 
-mkdir -p "$PIPE_DIR" "$LOG_DIR"
+umask 077
+for d in "$PIPE_DIR" "$LOG_DIR"; do
+  [[ ! -L "$d" ]] || exit 1
+  mkdir -m 700 -p -- "$d"
+  [[ -d "$d" && -O "$d" && ! -L "$d" ]] || exit 1
+  chmod 700 "$d"
+done
+LOCK_FILE="$PIPE_DIR/.lock"
+[[ ! -L "$LOCK_FILE" ]] || exit 1
 (
   flock -x -w 10 9
   if ! mps_alive; then

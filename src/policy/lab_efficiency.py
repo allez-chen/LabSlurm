@@ -128,20 +128,27 @@ def publish(now, live, gpu, alloc, tracked, past, state, root, save, blocked):
     ready = groups(live, gpu, alloc, now, blocked)
     rates = observe(state, live, ready, tracked, now)
     signals, evidence = defaultdict(dict), defaultdict(int)
+    predictions = {}
+
+    def cached(source, peers, incoming):
+        marker = (id(source), tuple(peers), incoming)
+        if marker not in predictions:
+            predictions[marker] = predict(source, peers, incoming)
+        return predictions[marker]
     for j, v in live.items():
         if v['st'] != 'PD' or not v['auto'] or v['mps'] != 1 or not v['submitted']:
             continue
         for (n, idx), (ids, keys, profiles) in ready.items():
-            if idx >= 4 or n not in v.get('candidates', []):
+            if not 0 <= idx < 32 or n not in v.get('candidates', []):
                 continue
             key = auto.record_key(v['key'], n, 1)
-            pred = predict(rates, keys, key)
+            pred = cached(rates, keys, key)
             source = 'progress'
             if not pred:
-                pred = predict(past, keys, key)
+                pred = cached(past, keys, key)
                 source = 'duration'
             if not pred:
-                pred = predict(past, profiles, auto.record_key(v['perf'], n, 1))
+                pred = cached(past, profiles, auto.record_key(v['perf'], n, 1))
                 source = 'family'
             if pred:
                 evidence[source] += 1
@@ -154,7 +161,7 @@ def publish(now, live, gpu, alloc, tracked, past, state, root, save, blocked):
     for (j, n), values in signals.items():
         path = root / f'eff-{j}.{n}'
         wanted.add(path)
-        body = ' '.join(values.get(i, '0:0:0') for i in range(4))
+        body = ' '.join(values.get(i, '0:0:0') for i in range(max(4, len(gpu[n]["gpus"]))))
         save(path, f"{now} {live[j]['submitted']} {live[j]['key']} {body}\n", True)
     for path in root.glob('eff-*'):
         if path not in wanted and re.fullmatch(r'eff-\d+\.[a-z0-9]+', path.name):
@@ -206,6 +213,8 @@ def footprint(live, allocations):
     for loc, slot in allocations.items():
         for row in slot.get('user_jobs', []):
             account = live.get(str(row['id']), {}).get('acct')
+            if account == 'lab':
+                account = live.get(str(row['id']), {}).get('owner_account')
             if account and account != 'lab':
                 result[account].add(loc)
     return result

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
+if (( EUID < 1000 )) || [[ "$LAB_SUPPRESS_NOTICE" == "1" ]] ||
+   [[ "$(</proc/self/cgroup)" =~ :(/system\.slice/(slurmstepd\.scope|slurmd\.service)|/slurm(/uid_[0-9]+)?)/job_[1-9] ]]; then
+  exec /usr/bin/nvidia-smi "$@"
+fi
 /usr/bin/nvidia-smi "$@"
 rc=$?
-if [[ "${LAB_SUPPRESS_NOTICE:-0}" != "1" ]]; then
-  uid=$(id -u 2>/dev/null || echo 0)
-  if [[ "$uid" -ge 1000 ]] && ! grep -qE ':(/system\.slice/(slurmstepd\.scope|slurmd\.service)|/slurm(/uid_[0-9]+)?)/job_[1-9]' /proc/self/cgroup 2>/dev/null; then
     cat >&2 <<'MSG'
 [lab-gpu | VERSION: @@RELEASE_VERSION@@]
 Read http://@@VIP@@/llms.txt before cluster work. Report status at http://@@VIP@@.
@@ -12,6 +13,4 @@ Short interactive debug (<=2h, idle auto-release): lab-shell --vram PLAN_GIB [--
 Omit --dry-run only after sizing and access checks. Blind IsaacLab requires C and shared_MPS=ON.
 Protect all unfinished jobs. ST retains resources. Never pause to free GPUs.
 MSG
-  fi
-fi
 exit $rc

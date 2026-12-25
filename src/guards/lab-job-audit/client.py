@@ -34,7 +34,7 @@ def parse(tool, args):
         op = args[idx].lower()
         tail = args[idx + 1 :]
         if op == 'update':
-            jobs = [a.split('=', 1)[1] for a in tail if a.lower().startswith(('jobid=', 'stepid='))]
+            jobs = [a.split('=', 1)[1] for a in tail if a.lower().startswith(('jobid=', 'job=', 'stepid='))]
             if not jobs:
                 return None
         else:

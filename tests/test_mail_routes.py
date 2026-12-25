@@ -47,6 +47,17 @@ class Routing(unittest.TestCase):
         self.tag='LAB_OWNER=alt;LAB_TARGET=alt;LAB_MODE=pin;LAB_MPS=1;LAB_VRAM=44;LAB_AUTO=1;LAB_KEY='+'a'*32+';'
         self.uid = '931'
 
+    def test_get_never_advances_replica_clock(self):
+        owner = 'b'*64
+        self.conn.execute('insert into codes values(?,?,?,?,?,?)',
+                          (owner,'test@example.invalid','unused',1,self.now-601,'oom'))
+        self.conn.commit()
+        mark = self.conn.total_changes
+        self.conn.execute('PRAGMA query_only=ON')
+        r = module('subscriptions').api(self.conn,dict(owner=owner,op='get'),self.now)
+        self.assertEqual(r['pending'],'')
+        self.assertEqual(mark,self.conn.total_changes)
+
     def subscribe(self, modes, offset=400):
         self.conn.execute('insert or replace into subscriptions values(?,?,?,?)',
                           (self.dest,'test@example.invalid',modes,self.now-offset))

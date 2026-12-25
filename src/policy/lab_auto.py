@@ -6,7 +6,7 @@ from pathlib import Path
 INDEX = Path('/run/lab-auto-index.json')
 
 
-def fingerprint(owner, cmd, cwd, vram, cpus, kind, nomps):
+def fingerprint(owner, cmd, cwd, vram, cpus, kind, nomps, gpus=1):
     # Hash locally as the submitter. Never request privileged file reads.
     # Include the local repository version when available (no git subprocess).
     revision = ''
@@ -34,6 +34,8 @@ def fingerprint(owner, cmd, cwd, vram, cpus, kind, nomps):
         os.getenv('CONDA_DEFAULT_ENV', ''),
         os.getenv('VIRTUAL_ENV', ''),
     ]
+    if gpus != 1:
+        parts.append(("gpus", gpus))
     skip = False
     for i, token in enumerate(cmd):
         if skip:

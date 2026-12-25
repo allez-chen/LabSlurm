@@ -51,24 +51,52 @@ def installed_version():
 
 
 class StatusSnapshot:
+    """Single-flight refresh. Only concurrent display readers may use a recent copy."""
     def __init__(self, ttl=1.0):
+        from threading import Condition
         self._ttl = ttl
-        self._lock = Lock()
+        self._lock = Condition()
         self._value = None
         self._deadline = 0
+        self._loading = False
+        self._generation = 0
+
+    def invalidate(self):
+        with self._lock:
+            self._generation += 1
+            self._value = None
+            self._deadline = 0
 
     def read(self, loader):
         with self._lock:
-            if self._value is None or monotonic() >= self._deadline:
-                self._value = None
-                value = loader()
-                if not value.get("queue_error") and value.get("slurm_nodes"):
-                    self._value = value
-                    self._deadline = monotonic() + self._ttl
-            else:
-                value = self._value
-        # API redaction and personal filters must never mutate another view.
-        return _clone(value)
+            while True:
+                now = monotonic()
+                if self._value is not None and (now < self._deadline or
+                        (self._loading and now < self._deadline + 2)):
+                    value = self._value
+                    break
+                if not self._loading:
+                    self._loading = True
+                    generation = self._generation
+                    value = None
+                    break
+                self._lock.wait()
+        if value is not None:
+            return _clone(value)
+        try:
+            value = loader()
+            with self._lock:
+                if generation == self._generation:
+                    if not value.get("queue_error") and value.get("slurm_nodes"):
+                        self._value = value
+                        self._deadline = monotonic() + self._ttl
+                    else:
+                        self._value = None
+            return _clone(value)
+        finally:
+            with self._lock:
+                self._loading = False
+                self._lock.notify_all()
 
 
 def documentation(shards):
@@ -85,11 +113,12 @@ def documentation(shards):
             _doc_cache = (sig, shards_key, rendered)
         return rendered
     except OSError:
-        return sections(_README_PATH.read_text(encoding="utf-8"), shards)
+        return '<section class="panel">使用说明暂时不可用，请稍后重试。</section>'
 
 
 def sections(markdown, shards):
     blocks = []
+    opened = False
     code = None
     for raw in markdown.splitlines():
         if raw.startswith("```"):
@@ -101,8 +130,9 @@ def sections(markdown, shards):
         elif code is not None:
             code.append(raw)
         elif raw.startswith("## "):
-            if blocks:
+            if opened:
                 blocks.append("</section>")
+            opened = True
             blocks.append(
                 '<section class="panel"><h2 class="panel-title">' + html.escape(raw[3:]) + "</h2>"
             )
@@ -127,4 +157,4 @@ def sections(markdown, shards):
                     )
                     + '</div>'
                 )
-    return "".join(blocks) + "</section>"
+    return "".join(blocks) + ("</section>" if opened else "")

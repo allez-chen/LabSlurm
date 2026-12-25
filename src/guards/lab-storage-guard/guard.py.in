@@ -186,7 +186,7 @@ def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, 
     if roots is None:
         # An incomplete Slurm view must never be interpreted as an empty host.
         queue = subprocess.check_output(
-            [str(Path(SCTL).with_name("squeue")), "-ah", "-w", node, "-o", "%i"],
+            [str(Path(SCTL).with_name("squeue")), "-ah", "-r", "-w", node, "-o", "%A"],
             text=True, timeout=6)
         for jid in queue.split():
             if not jid.isdigit():
@@ -292,10 +292,25 @@ def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, 
             continue
 
         def remove_cache(path=entry, before=st, ident=jid):
-            unchanged(path, before, ident)
-            shutil.rmtree(path)
+            fd = os.open(path.parent, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+            try:
+                unchanged(path, before, ident)
+                if not os.path.samestat(before, os.stat(path.name, dir_fd=fd, follow_symlinks=False)):
+                    raise RuntimeError('cache moved')
+                # Anchor even on Python 3.8, where rmtree has no dir_fd parameter.
+                shutil.rmtree('/proc/self/fd/%d/%s' % (fd, path.name))
+            finally:
+                os.close(fd)
 
-        if _run_as_owner(st.st_uid, st.st_gid, remove_cache):
+        kwargs = {}
+        if st.st_uid == MPS_UID and entry.parent != tmp_dir:
+            try:
+                kwargs['binding'] = mps_binding(node, jid, entry, st)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                failures += 1
+                print("MPS cache retained: unverified binding", jid, flush=True)
+                continue
+        if _run_as_owner(st.st_uid, st.st_gid, remove_cache, **kwargs):
             removed += 1
         else:
             failures += 1

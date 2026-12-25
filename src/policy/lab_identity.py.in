@@ -19,7 +19,7 @@ UNASSIGNED = frozenset(("", "None assigned", "None", "(null)"))
 
 
 class _Index(NamedTuple):
-    owners: Mapping[int, str]
+    owners: Mapping[Tuple[str, int], Tuple[str, int]]
     logins: Mapping[Tuple[str, str], str]
     members: Mapping[str, Mapping[str, str]]
 
@@ -32,9 +32,10 @@ def index(bindings):
     """Validate the entire users map, including conflicts on a different host."""
     if isinstance(bindings, _Index):
         return bindings
-    if not isinstance(bindings, dict) or not bindings:
+    if not isinstance(bindings, dict):
         return None
     owners, logins, names, directory = {}, {}, {}, {}
+    groups = set()
     for primary, rows in bindings.items():
         if not _name(primary) or not isinstance(rows, dict) or not rows:
             return None
@@ -45,21 +46,18 @@ def index(bindings):
             if node not in NODES or not isinstance(row, dict):
                 return None
             uid, gid, login = row.get("uid"), row.get("gid"), row.get("user")
-            if type(uid) is not int or type(gid) is not int or uid != gid:
+            if (not _name(login) or any(type(k) is not int or not 1000 < k < 60000
+                                        for k in (uid, gid))):
                 return None
-            if not FIRST_UID <= uid < UID_LIMIT or not _name(login):
+            if (node, uid) in owners or (node, gid) in groups or (node, login) in logins:
                 return None
-            if owners.setdefault(uid, primary) != primary or (node, login) in logins:
-                return None
-            if names.setdefault(login.lower(), primary) != primary:
-                return None
+            groups.add((node, gid))
+            owners[node, uid] = (primary, gid)
             logins[node, login] = primary
             members[node] = login
         directory[primary] = MappingProxyType(members)
-    if len(owners) != len(bindings):
-        return None
     for host, operator in LOCAL_OPERATORS.items():
-        if operator in names:
+        if operator.lower() in names or (host, operator) in logins:
             return None
         logins[host, operator] = operator
         directory[operator] = MappingProxyType({host: operator})
@@ -68,7 +66,7 @@ def index(bindings):
 
 def resolve(bindings, node, login, uid, gid):
     """A node login, UID and private primary GID must agree on one person."""
-    if type(uid) is not int or type(gid) is not int or uid != gid:
+    if type(uid) is not int or type(gid) is not int:
         return None
     if not _name(login) or not isinstance(node, str):
         return None
@@ -76,9 +74,9 @@ def resolve(bindings, node, login, uid, gid):
     if not table:
         return None
     if uid == 1000:
-        return login if LOCAL_OPERATORS.get(node) == login else None
-    owner = table.owners.get(uid)
-    return owner if owner is not None and table.logins.get((node, login)) == owner else None
+        return login if gid == uid and LOCAL_OPERATORS.get(node) == login else None
+    owner = table.logins.get((node, login))
+    return owner if owner and table.owners.get((node, uid)) == (owner, gid) else None
 
 
 def session_valid(sess, bindings):
@@ -132,8 +130,10 @@ def owns_job(primary, bindings, history, billing, *, job, user, uid, account, no
         return node in members and target in ("auto", members[node])
     if node not in NODES or table.logins.get((node, user)) != primary:
         return False
-    if uid == 1000 or FIRST_UID <= uid < UID_LIMIT:
+    if uid == 1000:
         return resolve(table, node, user, uid, uid) == primary
+    if table.owners.get((node, uid), (None,))[0] == primary:
+        return True
     # The root-owned migration record pins the old local UID to a specific
     # job, login, host and start. It can only authorize historical display.
     return (
@@ -147,7 +147,11 @@ def owns_job(primary, bindings, history, billing, *, job, user, uid, account, no
 
 def mail_key(bindings, uids, anchors, node, login, uid):
     """Use the prior subscription key only for its verified migrated owner."""
-    owner = resolve(bindings, node, login, uid, uid)
+    table = index(bindings)
+    if not table or type(uid) is not int:
+        return None
+    gid = table.owners.get((node, uid), (None, uid))[1]
+    owner = resolve(table, node, login, uid, gid)
     if owner is None or not isinstance(uids, dict):
         return None
     live = uids.get(node)

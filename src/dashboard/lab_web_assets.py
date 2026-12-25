@@ -570,6 +570,8 @@ COMMON_JS = """
   async function submitFormAjax(form, btn) {
     clearInlineErr();
     if (!validateForm(form, btn)) return;
+    const question = form.getAttribute('data-adm-confirm');
+    if (question && !window.confirm(question)) return;
     const method = (form.getAttribute('method') || 'get').toLowerCase();
     const action = form.getAttribute('action') || window.location.pathname;
     if (new URL(action, window.location.href).origin !== window.location.origin) {
@@ -720,7 +722,7 @@ COMMON_JS = """
   });
 
   document.addEventListener('keydown', function(e) {
-    if (e.key !== 'Enter') return;
+    if (e.isComposing || e.keyCode === 229 || e.key !== 'Enter') return;
     const el = e.target;
     if (!el || el.matches('textarea,button,select,input[type=checkbox],input[type=radio]')) return;
     const form = el.closest ? el.closest('form') : null;

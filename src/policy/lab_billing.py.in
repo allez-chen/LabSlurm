@@ -90,7 +90,7 @@ def snapshot():
         alloc = tres(f.get('AllocTRES', ''))
         cards = int(cfg['gres/gpu'])
         nodes[n] = dict(
-            total=cards,
+            total=cards, cpu_total=int(cfg['cpu']), mem_total=gib(cfg['mem']),
             spg=int(cfg['gres/shard']) // cards,
             cpu=int(cfg['cpu']) - int(alloc.get('cpu', 0)),
             mem=gib(cfg['mem']) - gib(alloc.get('mem', 0)),
@@ -106,7 +106,9 @@ def congestion(nodes, pending):
     blocked = Counter()
     # Simulate fit without double-counting a multi-partition job or reusing a free slot.
     left = {n: dict(v, slots=list(v.get('slots', [v['largest']]))) for n, v in nodes.items()}
-    for parts, reason, req, cpu, mem, gres, dep, features, exclude in pending:
+    for request in pending:
+        parts, reason, req, cpu, mem, gres, dep, features, exclude = request[:9]
+        tag = request[9] if len(request) > 9 else ''
         if (
             (normalize(reason) not in RESOURCE_REASONS and reason != '(null)')
             or dep not in _NULL_VALS
@@ -135,20 +137,24 @@ def congestion(nodes, pending):
                 continue
             if not all_parts and PART[n] not in part_set:
                 continue
-            if v['cpu'] < cpu_n or v['mem'] + 1e-6 < need:
+            if v.get('cpu_total',v['cpu']) < cpu_n or v.get('mem_total',v['mem']) + 1e-6 < need:
                 continue
-            k = gres_cnt if gres_kind == 'shard' else v['spg'] * gres_cnt
-            if k > v['spg']:
+            nr = re.search(r';LAB_GPUS=([1-9][0-9]?);', tag)
+            count = gres_cnt if gres_kind == 'gpu' else int(nr[1]) if nr else 1
+            k = v['spg'] if gres_kind == 'gpu' else gres_cnt // count
+            if (not 1 <= count <= v.get('total', len(v['slots'])) or not 0 < k <= v['spg']
+                    or (gres_kind == 'shard' and gres_cnt % count)):
                 continue
-            able = [(x, i) for i, x in enumerate(v['slots']) if x >= k]
-            _, index = min(able) if able else (0, -1)
-            candidates.append((bool(able), sum(v['slots']) / v['spg'], n, k, index))
+            able = sorted((x, i) for i, x in enumerate(v['slots']) if x >= k)[:count]
+            fits = len(able) == count and v['cpu'] >= cpu_n and v['mem'] + 1e-6 >= need
+            candidates.append((fits, sum(v['slots']) / v['spg'], n, k, able))
         if candidates:
-            fits, _, n, k, index = max(candidates)
+            fits, _, n, k, chosen = max(candidates)
             if not fits:
                 blocked[n] += 1
             else:
-                left[n]['slots'][index] -= k
+                for _, idx in chosen:
+                    left[n]['slots'][idx] -= k
                 left[n]['cpu'] -= cpu_n
                 left[n]['mem'] -= need
     return blocked
@@ -263,13 +269,13 @@ def collect(ctx, now, alloc, prev):
     samples = {}
     nodes = snapshot()
     pending = []
-    for x in call('squeue', '-h', '-t', 'PD', '-o', '%P|%r|%n|%C|%m|%b|%E|%f|%x|%j').splitlines():
-        cells = x.split('|', 9)
-        if len(cells) == 10 and not cells[9].startswith('legacy-gpu-hold-'):
-            pending.append(cells[:9])
+    for x in call('squeue', '-h', '-r', '-t', 'PD', '-o', '%P|%r|%n|%C|%m|%b|%E|%f|%x|%k|%j').splitlines():
+        cells = x.split('|', 10)
+        if len(cells) == 11 and not cells[10].startswith('legacy-gpu-hold-'):
+            pending.append(cells[:10])
     df = call(
         'sacct',
-        '-nXP',
+        '-nXDP',
         '-a',
         '-S',
         'now-15minutes',
@@ -286,6 +292,8 @@ def collect(ctx, now, alloc, prev):
     history = {}
     holds = set()
     for x in df.splitlines():
+        if x.count('|') < 11:
+            continue
         j, start, end, st, t, a, q, n, sec, part, admin, name = x.split('|', 11)
         if name.startswith('legacy-gpu-hold-'):
             holds.add(j)
@@ -295,20 +303,23 @@ def collect(ctx, now, alloc, prev):
         if not start_ts:
             continue
         alloc_tres = original_shards(tres(t), j, n, start_ts, admin, markers)
-        history[j] = (start_ts, epoch(end), st, alloc_tres, a, q, n, part)
+        key = (j, start_ts)
+        history[key] = (start_ts, epoch(end), st, alloc_tres, a, q, n, part)
     current = {}
     starts = {}
-    cards = {}
+    cards = defaultdict(list)
     old = ctx['_load_json_dict']((ctx['COLOC_LEDGER_RUN'], ctx['COLOC_LEDGER_SHARED']))
     for line in call(
-        'squeue', '-h', '-t', 'R,ST,S,CG,CF', '-o', '%i|%t|%a|%q|%N|%P|%b|%C|%m|%S|%j'
+        'squeue', '-h', '-r', '-t', 'R,ST,S,CG,CF', '-o', '%A|%t|%a|%q|%N|%P|%b|%C|%m|%S|%j'
     ).splitlines():
+        if line.count('|') < 10:
+            continue
         j, st, a, q, n, part, gres, cpu, mem, start, name = line.split('|', 10)
         if not j.isdigit() or n not in nodes:
             continue
         hold = name.startswith('legacy-gpu-hold-')
         start_ts = epoch(start)
-        rec = history.get(j)
+        rec = history.get((j,start_ts))
         if (
             rec
             and rec[0] == start_ts
@@ -359,7 +370,7 @@ def collect(ctx, now, alloc, prev):
                     if procs[j] and j in current and billing_id.canonical(current[j][0]) in users
                     else 1
                 )
-                cards[j] = (g['uuid'], max(1, count), mps)
+                cards[j].append((g['uuid'], max(1, count), mps))
             legacy = g.get('legacy_pids', [])
             taken = (
                 slot.get('exclusive')
@@ -393,12 +404,15 @@ def collect(ctx, now, alloc, prev):
         pools[node]['prices'] = weights[PART[node]]
     rows = {}
     for j, (a, q, n, st, hold) in current.items():
-        if st not in ('R', 'ST') or j not in history:
+        if st not in ('R', 'ST') or (j, starts[j]) not in history:
             continue
-        start, _, _, t, acct, _, node, part = history[j]
+        start, _, _, t, acct, _, node, part = history[j, starts[j]]
         if start != starts[j] or n != node or acct != a or not t.get('billing'):
             continue
-        gpu, count, mps = cards.get(j, ('', 1, False))
+        devices = cards.get(j) or [('', 1, False)]
+        gpu = ','.join(sorted(v[0] for v in devices))
+        count = max(v[1] for v in devices)
+        mps = all(v[2] for v in devices)
         w = weights.get(part, weights[PART[n]])
         price, pts = current_price(t, w)
         if not hold and st == 'R':
@@ -407,7 +421,11 @@ def collect(ctx, now, alloc, prev):
                 cpu_cache[n] = lab_cpu.read(n, now)
             cpu_row = lab_cpu.record(cpu_cache[n], j, a, start)
             price, pts = lab_cpu.price(cpu_row, int(t.get('cpu', 0)), w, price, pts)
-        shared = 1.0 if hold or st != 'R' or 'gres/gpu' in t else share(count, mps)
+        # The broker allocates equal widths on every device. A missing
+        # participant must not turn the last observed card into a full discount.
+        shared = 1.0 if hold or st != 'R' or 'gres/gpu' in t else (
+            sum(share(users, mode) for _, users, mode in devices) / len(devices)
+        )
         pool = pools[n]['factor'] if st == 'R' else 1.0
         rows[j] = dict(
             account=a,
@@ -440,6 +458,7 @@ def collect(ctx, now, alloc, prev):
 def connect(base):
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(base / 'usage.db', timeout=3)
+    db.execute('PRAGMA journal_mode=WAL')
     db.executescript(
         """
     CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY, data TEXT);
@@ -447,6 +466,7 @@ def connect(base):
     CREATE TABLE IF NOT EXISTS spans(t INTEGER,j TEXT,start INTEGER,account TEXT,node TEXT,uuid TEXT,hold INTEGER,dt INTEGER,base REAL,users INTEGER,mps INTEGER,share REAL,idle REAL,factor REAL,actual REAL,qos TEXT,quality TEXT,PRIMARY KEY(t,j,start));
     CREATE TABLE IF NOT EXISTS native_rates(t INTEGER,j TEXT,start INTEGER,native_base REAL,PRIMARY KEY(t,j,start));
     CREATE VIEW IF NOT EXISTS priced_spans AS SELECT s.*,coalesce(n.native_base,s.base) AS native_base FROM spans s LEFT JOIN native_rates n USING(t,j,start);
+    CREATE INDEX IF NOT EXISTS by_account ON spans(account,t,j,start);
     CREATE INDEX IF NOT EXISTS by_job ON spans(j,start,t);
     """
     )
@@ -505,7 +525,7 @@ def settle(db, prev, s, hist):
     prev_jobs = prev.get('jobs', {})
     cur_jobs = s['jobs']
     for j, r in prev_jobs.items():
-        h = hist.get(j)
+        h = hist.get((j, r['start']), hist.get(j))
         end = h[1] if h and h[0] == r['start'] and h[1] else t
         quality = 'observed' if r.get('uuid') else 'unmapped'
         if j not in cur_jobs and not (h and h[1]):
@@ -513,17 +533,18 @@ def settle(db, prev, s, hist):
         insert(j, r, r['start'], end, quality)
     for j, r in cur_jobs.items():
         if prev_jobs.get(j, {}).get('start') != r['start']:
-            h = hist.get(j)
+            h = hist.get((j, r['start']), hist.get(j))
             end = h[1] if h and h[0] == r['start'] and h[1] else t
             insert(j, dict(r, actual=r['before']), r['start'], end, 'first_sample')
     # Jobs that both start and finish between samples. No invented sharing history.
     holds_set = set(s.get('holds', ()))
     short_floor = max(prev.get('since', beg), beg - 600) if 'since' in prev or hist else beg - 600
-    for j, (start, end, st, tres_, a, q, n, part) in hist.items():
+    for key, (start, end, st, tres_, a, q, n, part) in hist.items():
+        j = key[0] if isinstance(key,tuple) else key
         if (
-            j in prev_jobs
-            or j in cur_jobs
-            or start < max(prev['since'], beg - 600)
+            prev_jobs.get(j, {}).get('start') == start
+            or cur_jobs.get(j, {}).get('start') == start
+            or start < short_floor
             or not end
             or end > t
             or not tres_.get('billing')
@@ -556,7 +577,6 @@ def settle(db, prev, s, hist):
             end,
             'short_estimate',
         )
-    _ = short_floor
     return gap
 
 
@@ -668,18 +688,25 @@ def public(r):
 
 
 def history(acct):
-    return {j: v for a in billing_id.accounts(acct) for j, v in _single_history(a).items()}
+    return _history(tuple(billing_id.accounts(acct)))
 
 
 def _single_history(acct):
+    return _history((acct,))
+
+
+def _history(accounts):
     out = {}
+    if not accounts:
+        return out
+    placeholders = ','.join('?' for _ in accounts)
     try:
         with closing(
             sqlite3.connect('file:' + str(BASE / 'usage.db') + '?mode=ro', uri=True, timeout=1)
         ) as db:
             for j, start, dt_, cost, raw, actual in db.execute(
-                """SELECT j,start,sum(dt),sum(dt*base*factor)/360000.,sum(dt*base)/360000.,sum(dt*native_base*actual)/360000. FROM priced_spans WHERE account=? AND t>? GROUP BY j,start""",
-                (acct, int(time.time() - 604800)),
+                f"""SELECT j,start,sum(dt),sum(dt*base*factor)/360000.,sum(dt*base)/360000.,sum(dt*native_base*actual)/360000. FROM priced_spans WHERE account IN ({placeholders}) AND t>? GROUP BY j,start""",
+                (*accounts, int(time.time() - 604800)),
             ):
                 out[j, start] = (dt_, cost, raw, actual)
     except sqlite3.Error:

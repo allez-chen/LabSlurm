@@ -11,7 +11,7 @@ POOLS = {
     '@@STANDBY_HOST@@': 'p_pro6000',
     '@@WORKER_HOST@@': 'p_ada',
 }
-LOCAL = POOLS.get(os.uname().nodename)
+LOCAL = POOLS.get(os.uname().nodename.split('.')[0])
 PRIMARY = 'p_5090'
 BASE = Path('/run/lab-share-guard')
 PRIVATE = '.lab-transfer-v2'

@@ -3,15 +3,49 @@
 import json, re
 from pathlib import Path
 
-ALIASES = json.loads(Path('/etc/slurm/billing_aliases.json').read_text())['billing_aliases']
-if any(not re.fullmatch('[a-z0-9][a-z0-9._-]*', x) for x in [*ALIASES, *ALIASES.values()]) or set(
-    ALIASES
-) & set(ALIASES.values()):
-    raise ValueError('Invalid or chained billing alias')
+_PATH = Path('/etc/slurm/billing_aliases.json')
+
+
+def _read():
+    data = json.loads(_PATH.read_text())['billing_aliases']
+    if (any(not re.fullmatch('[a-z0-9][a-z0-9._-]*', x) for x in [*data, *data.values()])
+            or set(data) & set(data.values())):
+        raise ValueError('Invalid or chained billing alias')
+    return data
+
+
+def _stamp():
+    try:
+        st = _PATH.stat()
+        return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
+    except FileNotFoundError:
+        return None
+
+
+import threading
+import time
+_lock = threading.Lock()
+_stamp_at_load = _stamp()
+ALIASES = _read()
+_next = 0
+
+
+def _aliases():
+    global _next, ALIASES, _stamp_at_load
+    now = time.monotonic()
+    if now >= _next:
+        with _lock:
+            if now >= _next:
+                stamp = _stamp()
+                if stamp != _stamp_at_load:
+                    ALIASES = _read()
+                    _stamp_at_load = stamp
+                _next = now + 1
+    return ALIASES
 
 
 def owner(name):
-    return ALIASES.get(name.lower(), name.lower())
+    return _aliases().get(name.lower(), name.lower())
 
 
 def canonical(acct):
@@ -19,8 +53,9 @@ def canonical(acct):
 
 
 def accounts(acct):
-    root = canonical(acct)
-    return (root,) + tuple('u_' + k for k, v in ALIASES.items() if 'u_' + v == root)
+    names = _aliases()
+    root = 'u_' + names.get(acct[2:].lower(), acct[2:].lower()) if acct.startswith('u_') else acct
+    return (root,) + tuple('u_' + k for k, v in names.items() if 'u_' + v == root)
 
 
 def dispatch_owner(line):

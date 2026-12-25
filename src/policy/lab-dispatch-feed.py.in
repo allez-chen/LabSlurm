@@ -151,8 +151,8 @@ def reading(d, g, row, ts, committed):
     gpu = g['util_gpu']
     used = g['mem_used_mib']
     cap = g['mem_total_mib']
-    avail = d['mem_avail_gib']
-    ram = d['mem_total_gib']
+    avail = d['mem_avail_mib'] / 1024 if 'mem_avail_mib' in d else d['mem_avail_gib']
+    ram = d['mem_total_mib'] / 1024 if 'mem_total_mib' in d else d['mem_total_gib']
     reserved_mib, total, held = committed
     reserved = 100 * reserved_mib / round(1024 * ram) if round(1024 * ram) > 0 else 0
     count = len(d['gpus'])
@@ -299,7 +299,7 @@ def qualify(d, rows, ts, now, old, committed, fast=()):
                 stats = values if ts - history[0][0] >= WINDOW else None
                 low = int(stats is not None and status == 1)
                 # Round available memory down. No job-specific allowance is reserved here.
-                total_mib = round(d['mem_total_gib'] * 1024)
+                total_mib = d.get('mem_total_mib', round(d['mem_total_gib'] * 1024))
                 left_mib = math.floor(total_mib * (100 - values[3]) / 100 + 1e-7) if values else 0
                 updated[key] = dict(
                     samples=history,

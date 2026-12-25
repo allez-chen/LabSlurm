@@ -194,7 +194,7 @@ def resource_plan(row, opts, body, signature, old, allowed, secret):
     gpus = opts.gpus if opts.gpus is not None else cur_gpus
     if not 1 <= gpus <= plan.MAX_GPUS:
         raise Refused(f'GPU count must be in 1..{plan.MAX_GPUS}')
-    exclusive = bool(gpu_match) and not has_mps
+    exclusive = body.get('exclusive_gpu', bool(gpu_match) and not has_mps)
     if gpus > 1 and not exclusive and (has_mps or cur_gpus==1):
         raise Refused('A shared MPS job cannot be converted to multi-GPU in place')
     if exclusive and opts.vram is not None and vram != int(tag['LAB_VRAM']):
@@ -202,7 +202,7 @@ def resource_plan(row, opts, body, signature, old, allowed, secret):
     profile = tag['LAB_KEY']
     if cpus != int(row['cpus']) or vram != int(tag['LAB_VRAM']) or gpus != cur_gpus:
         profile = hashlib.sha256(f'edit1:{profile}:{cpus}:{vram}:{gpus}'.encode()).hexdigest()[:32]
-    pinned = tag['LAB_MODE'] == 'pin'
+    pinned = tag.get('LAB_MODE') == 'pin'
     preferred = old.get('prefer', '')
     wait = old.get('wait', 0)
     nodes = list(old.get('widths') or body['targets'])
@@ -489,7 +489,8 @@ def handle(origin, login, uid, owner, text, log):
             return rc
         opts = edit.parse(args)
         audit.update(job=opts.job, preview=opts.dry_run)
-        with edit.lock(opts.job):
+        from contextlib import nullcontext
+        with (nullcontext() if opts.dry_run else edit.lock(opts.job)):
             before = snapshot(opts.job, owner)
             secret = pending.KEY.read_bytes().strip()
             body, sig, old, allowed = envelope(before, secret, owner)

@@ -93,7 +93,7 @@ def order(node, owner, reserve):
 
     def available(pool):
         host = gate.ROOTS[str(POOLS / pool)]
-        if gate.unavailable({host}):
+        if gate.unavailable({host}, cached=True):
             return -1
         return healthy(pool, owner)
 
@@ -198,7 +198,8 @@ def publish_log(path, owner, root):
 
 
 def prepare(cmd, log, owner, node, job, restored, expand, *, instance=None, routed=None):
-    if cmd[:2] != [LAUNCH, '--local-first']:
+    automatic = cmd[:2] == [LAUNCH, '--local-first']
+    if not automatic and cmd[:2] != [LAUNCH,'--explicit-only']:
         return cmd, []
     if (
         not re.fullmatch('[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,63}', owner)
@@ -237,7 +238,7 @@ def prepare(cmd, log, owner, node, job, restored, expand, *, instance=None, rout
     def add(path, explicit=False):
         path = Path(os.path.abspath(path))
         check(path)
-        if ':' in str(path):
+        if ':' in str(path) and not explicit:
             return None
         rel = canonical(path, owner)
         if not rel or len(rel.parts) < 2:
@@ -271,10 +272,10 @@ def prepare(cmd, log, owner, node, job, restored, expand, *, instance=None, rout
     choices = []
     for val in opts[1::2]:
         choices.append((expand(val), True))
-    for val in inferred(userargs):
+    for val in inferred(userargs) if automatic else ():
         if canonical(val, owner):
             choices.append((val, False))
-    if restored.get('WANDB_DIR') and canonical(restored['WANDB_DIR'], owner):
+    if automatic and restored.get('WANDB_DIR') and canonical(restored['WANDB_DIR'], owner):
         choices.append((restored['WANDB_DIR'], False))
     # Explicit roots own their subtree. The trainer may require creating
     # its final leaf itself (mkdir with exist_ok=False).
@@ -296,26 +297,27 @@ def prepare(cmd, log, owner, node, job, restored, expand, *, instance=None, rout
             continue
         if v:
             primary[raw] = v
-            if v[1] not in destinations:
+            if ':' not in v[1] and v[1] not in destinations:
                 destinations.append(v[1])
     root = None
-    try:
-        if instance is None:
-            instance = os.urandom(12).hex()
-        if not re.fullmatch('[a-f0-9]{24}', instance):
-            raise ValueError('invalid output instance')
-        dest = SHARED / owner / 'logs' / 'slurm' / (job + '-' + instance)
-        check(dest)
-        root = route_dir(dest, owner, node)
-        if root:
-            info.append('job=' + root[2])
-            destinations.append(root[1])
-            os.environ['LAB_JOB_OUT_DIR'] = root[0]
-            if 'WANDB_DIR' not in restored and 'WANDB_DIR' not in os.environ:
-                restored['WANDB_DIR'] = root[0]
-            publish_log(Path(os.path.abspath(log)), owner, root[1])
-    except (OSError, ValueError) as exc:
-        info.append('job fallback=' + type(exc).__name__)
+    if automatic:
+        try:
+            if instance is None:
+                instance = os.urandom(12).hex()
+            if not re.fullmatch('[a-f0-9]{24}', instance):
+                raise ValueError('invalid output instance')
+            dest = SHARED / owner / 'logs' / 'slurm' / (job + '-' + instance)
+            check(dest)
+            root = route_dir(dest, owner, node)
+            if root:
+                info.append('job=' + root[2])
+                destinations.append(root[1])
+                os.environ['LAB_JOB_OUT_DIR'] = root[0]
+                if 'WANDB_DIR' not in restored and 'WANDB_DIR' not in os.environ:
+                    restored['WANDB_DIR'] = root[0]
+                publish_log(Path(os.path.abspath(log)), owner, root[1])
+        except (OSError, ValueError) as exc:
+            info.append('job fallback=' + type(exc).__name__)
     if routed is not None:
         routed.extend(destinations)
     first = next((primary[x] for x, _ in choices if x in primary), root)
@@ -334,12 +336,14 @@ def prepare(cmd, log, owner, node, job, restored, expand, *, instance=None, rout
             dict.fromkeys([x for x in env.get('LAB_MPS_EXTRA_DIRS', '').split(':') if x] + destinations)
         )
         if combined:
-            env['LAB_MPS_EXTRA_DIRS'] = ':'.join(combined)
+            env['LAB_MPS_EXTRA_DIRS'] = ':'.join(p for p in combined if ':' not in p)
+            if any(':' in p for p in destinations):
+                env['LAB_MPS_OUTPUTS_JSON'] = json.dumps([p for p in destinations if ':' in p])
         inner = ['env'] + [k + '=' + v for k, v in env.items()] + [MPS] + userargs
     # The hook is scoped to new jobs after the permanent UID change. MPS
     # launches inherit it, while isolated Python helpers ignore PYTHONPATH.
     hooks = '/usr/libexec/lab-fast-logs'
-    if restored.get('LAB_FAST_LOGS', '1') != '0' and all(
+    if automatic and restored.get('LAB_FAST_LOGS', '1') != '0' and all(
         Path(hooks, file).is_file() for file in ('sitecustomize.py', 'lab_log_cache.py')
     ):
         previous = restored.get('PYTHONPATH', os.environ.get('PYTHONPATH', ''))

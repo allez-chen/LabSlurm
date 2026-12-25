@@ -287,8 +287,10 @@ def receive(sock):
 
 
 def store(path, data):
-    tmp = path.with_suffix('.next')
-    tmp.write_text(json.dumps(data, separators=(',', ':')))
+    import tempfile
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as f:
+        tmp = f.name
+        json.dump(data, f, separators=(',', ':'))
     os.replace(tmp, path)
 
 
@@ -310,13 +312,17 @@ def tag(fd, offset):
 
 
 def check(pending, now):
-    ended = [j for j, (_, _, pid, _) in pending.items() if not Path('/proc/%d' % pid).exists()]
+    ended = {}
+    for key, (_, _, pid, _) in pending.items():
+        if not Path('/proc/%d' % pid).exists():
+            jid = key[0] if isinstance(key, tuple) else key
+            ended.setdefault(jid, []).append(key)
     if not ended:
         return
     lines = subprocess.check_output(
         [
             '/opt/lab-slurm/25.11.9/bin/sacct',
-            '-aXnP',
+            '-aXnDP',
             '-j',
             ','.join(ended),
             '-o',
@@ -328,15 +334,14 @@ def check(pending, now):
     )
     for line in lines.splitlines():
         j, node, state, s, t = line.split('|')
-        if j not in ended or j not in pending:
-            continue
         start, end = stamp(s), stamp(t)
-        if not end:
+        if node != NODE or not start or not end:
             continue
-        fd, offset, pid, at = pending.pop(j)
+        matches = [k for k in ended.get(j, ()) if k in pending and start <= pending[k][3] <= end]
+        if len(matches) != 1:
+            continue
+        fd, offset, pid, at = pending.pop(matches[0])
         try:
-            if node != NODE or not start or not start - 3 <= at <= end + 3:
-                continue
             if state.split()[0] != 'FAILED':
                 continue
             code = tag(fd, offset)
@@ -363,6 +368,7 @@ def serve():
                 item = None
             if item:
                 j, entry = item
+                j = (j, entry[2])
                 if j in pending or len(pending) >= 128:
                     os.close(entry[0])
                 else:

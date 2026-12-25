@@ -63,15 +63,31 @@ def nfs_ready(ip):
         return struct.unpack('!6I',read(24)) == (xid,1,0,0,0,0)
 
 
-def unavailable(nodes, probe=True):
+_checks = {}
+
+
+def _cached(key, query):
+    # CLI/process-local only. Reset on UID change, fork or explicit final check.
+    key = (os.getpid(), os.geteuid(), key)
+    now = time.monotonic()
+    row = _checks.get(key)
+    if row and 0 <= now-row[0] < 2:
+        return row[1]
+    value = query()
+    if value:
+        _checks[key] = (now, value)
+    return value
+
+
+def unavailable(nodes, probe=True, *, cached=False):
     if not nodes:
         return False
     try:
-        states = drain.read_nodes()
+        states = _cached('nodes', drain.read_nodes) if cached else drain.read_nodes()
         for host in sorted(nodes):
             flags, reason = states[host]
             if (drain.storage_blocked(flags, reason) or not drain.node_ready(host, storage_only=True)
-                    or (probe and not nfs_ready(IP[host]))):
+                    or (probe and not (_cached(host, lambda: nfs_ready(IP[host])) if cached else nfs_ready(IP[host])))):
                 return True
     except (KeyError, RuntimeError, OSError, EOFError, ValueError, subprocess.SubprocessError):
         return True
@@ -141,6 +157,6 @@ def resolved_hosts(paths, local):
     return targets
 
 
-def verify_routes(paths, local):
-    if unavailable(resolved_hosts(paths, local)):
+def verify_routes(paths, local, *, fresh=False):
+    if unavailable(resolved_hosts(paths, local), cached=not fresh):
         raise StorageUnavailable('routed storage is unavailable')

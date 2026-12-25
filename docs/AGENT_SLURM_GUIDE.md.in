@@ -4,7 +4,7 @@ Scope: lab-gpu only. Refresh http://@@VIP@@/llms.txt for each task. Check curl -
 Nodes: @@GUIDE_NODES@@.
 
 Setup
-2026-12-25. Missing or stale disk or node health pauses admission. Recheck the resolved storage on launch. Do not disable the dispatch policy to force a start.
+2026-12-25. Check RAM requests in MiB against the target node limit (1 GiB = 1024 MiB). Pass each explicit output directory with a separate --out-dir. Missing or stale disk or node health pauses admission. Recheck the resolved storage on launch. Do not disable the dispatch policy to force a start.
 Verify /shared and the bound primary account. Link existing personal logins at /bind. Admins create missing accounts at /register. Equal UIDs never authorize access. Reuse /shared/users/PRIMARY/{envs,projects}. Keep data off the system disk. Run lab-env-check PREFIX after environment changes.
 Disk cleanup: use the account disk page and live storage alerts. Confirm the owner, source device and destination pool with findmnt and df on the storage host. A same-filesystem move frees no space. Check actual destination headroom after copying. Protect running and queued dependencies, checkpoints, active per-job caches and unsynced logs. Stale (>2h) inactive /var/tmp/lab-log-*, /tmp/lab-cache-* and MPS home-* directories are automatically recovered or cleaned under owner UID by lab-orphan-recovery when enabled; do not delete live job directories manually. Never repartition or repurpose SSD space as part of cleanup.
 Start your own Linux scans, verification and transfer workers with ionice -c2 -n7 nice -n 15 at both ends where supported, including compression and extraction.

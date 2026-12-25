@@ -159,8 +159,6 @@ if __name__ == '__main__':
                     lab_idle.notify(web, db)
                 except Exception as exc:
                     print('idle notice check failed', type(exc).__name__)
-                    with db:
-                        db.execute("DELETE FROM notices WHERE kind='idle' AND sent IS NULL")
                 subscriptions.deliver(db, send)
             h = read_health()
             if (not h) or (not h.get('ok')) or (time.time() - float(h.get('ts', 0)) >= 60):

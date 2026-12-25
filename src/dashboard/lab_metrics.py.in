@@ -63,7 +63,11 @@ def render_metrics(st):
     lines.append(f'slurm_lab_jobs_count{{state="running"}} {run_cnt}')
     lines.append(f'slurm_lab_jobs_count{{state="legacy_hold"}} {hold_cnt}')
     lines.append(f'slurm_lab_jobs_count{{state="pending"}} {pd_cnt}')
-    return "\n".join(lines) + "\n"
+    grouped = {}
+    for line in lines:
+        family = line.split()[2] if line.startswith('#') else line.partition('{')[0]
+        grouped.setdefault(family, []).append(line)
+    return "\n".join(v for group in grouped.values() for v in group) + "\n"
 
 
 def short_gpu_model(raw_name):

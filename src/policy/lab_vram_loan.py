@@ -116,21 +116,38 @@ def over_budget(j, grant, peaks):
     # The privileged tag carries the original shard count before lending.
     # Do not compare to raw --vram or to the reduced physical allocation.
     record = peaks.get(j)
-    return bool(record and record[0] >= grant['submit'] and record[2] > grant['width'] * 4096)
+    return bool(record and record[0] >= grant['submit'] - 3 and record[1] >= grant['submit'] - 3 and record[2] > grant['width'] * 4096)
 
 
-def recover(j, st, restarts, tag, loan, now, events, packet=None):
+def restore_partitions(pending, j, tag, loan):
+    """Only restore targets proven by the original signed dispatch plan."""
+    rows = pending.query(j)
+    if len(rows) != 1:
+        return []
+    row = dict(rows[0], reason='Resources', width=loan['width'], edit_marker=tag)
+    item = pending.read_plan(row, pending.KEY.read_bytes().strip())
+    if (not item or item['whole'] or not item['mps'] or item.get('gpus', 1) != 1
+            or set(item['widths'].values()) != {loan['width']}
+            or not all(n in pending.plan.PART for n in item['widths'])):
+        return []
+    return ['Partition=' + ','.join(pending.plan.PART[n] for n in item['widths'])]
+
+
+def recover(j, st, restarts, tag, loan, now, events, packet=None, pending=None):
     """Reconcile after failover. Never restart a running job from a diagnostic."""
     width = loan['width']
+    parts = []
+    if pending is not None and st == 'PD' and (restarts == 1 or now > loan['until']):
+        parts = restore_partitions(pending, j, tag, loan)
     if st == 'PD' and not restarts and now > loan['until']:
         # Gracefully undo any offer that did not actually start.
         if tokens().get(j) == (st, restarts, tag):
-            update(j, 'Gres=shard:' + str(width), 'AdminComment=lv-expired')
+            update(j, *parts, 'Gres=shard:' + str(width), 'AdminComment=lv-expired')
         return
     if st == 'PD' and restarts == 1:
         if tokens().get(j) != (st, restarts, tag):
             return
-        update(j, 'Gres=shard:' + str(width), 'Nice=' + str(BOOST), 'AdminComment=lv-retry:' + j)
+        update(j, *parts, 'Gres=shard:' + str(width), 'Nice=' + str(BOOST), 'AdminComment=lv-retry:' + j)
         run('scontrol', 'release', j)
         logging.warning('VRAM loan retry restored JobId=%s shards=%d', j, width)
         return
@@ -175,7 +192,7 @@ def required_shards(row):
     used, request = row['reserved'], row['request']
     if used <= 0 or request <= 0 or used % 4096 or request % 4096:
         return 0
-    capacity = round(row['capacity'] / 4096)
+    capacity = row.get('slots', round(row['capacity'] / 4096))
     available = capacity - used // 4096
     return request // 4096 - available if 0 < available < request // 4096 else 0
 
@@ -251,7 +268,7 @@ def dispatch(now, pending, live, report, ram, queue, replay):
         if not loan:
             continue
         events = ram.get(loan['node'], {}).get('items', {}).get('_job_events', [])
-        recover(j, st, restarts, tag, loan, now, events, ram.get(loan['node']))
+        recover(j, st, restarts, tag, loan, now, events, ram.get(loan['node']), pending)
     if not ENABLE.is_file() or not replay['rows']:
         return
     since = int(ENABLE.read_text().strip())
@@ -274,6 +291,7 @@ def dispatch(now, pending, live, report, ram, queue, replay):
         item = pending.loan_plan(req, key)
         if (
             not item
+            or (item.get('static_mac') and len(req['nodes']) > 1)
             or item['whole']
             or not item['mps']
             or item['unit'] != 4
@@ -431,7 +449,12 @@ def protect(
         latest = snapshot().get(j)
         if latest == candidates[j]:
             if retry:
-                rpc('scontrol', 'requeuehold', 'incomplete', j)
+                try:
+                    rpc('scontrol', 'requeuehold', 'incomplete', j)
+                except (OSError, subprocess.SubprocessError):
+                    latest = snapshot().get(j)
+                    if latest == candidates[j]:
+                        raise
             else:
                 rpc('scancel', '--state=RUNNING', j)
         # If the terminated client exited before requeue, wait only for

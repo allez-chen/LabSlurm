@@ -72,6 +72,19 @@ def valid(addr):
 
 
 def api(db, d, now):
+    if d.get('op') == 'get':
+        # A read must never advance the replica clock on a standby.
+        owner = d['owner']
+        require(re.fullmatch('[a-f0-9]{64}', owner))
+        with db:
+            db.execute('BEGIN')
+            cur = db.execute('SELECT address,modes FROM subscriptions WHERE owner=?', (owner,)).fetchone()
+            waiting = db.execute('SELECT address,modes FROM codes WHERE owner=? AND created>?',
+                                 (owner,now-600)).fetchone()
+        return dict(address=masked(cur[0]) if cur else '',
+                    modes=cur[1].split() if cur else list(DEFAULT_MODES),
+                    pending=masked(waiting[0]) if waiting else '',
+                    pending_modes=waiting[1].split() if waiting else [],msg='')
     init(db)
     with db:
         db.execute('BEGIN IMMEDIATE')
@@ -105,8 +118,6 @@ def api(db, d, now):
             )
 
         op = d['op']
-        if op == 'get':
-            return info()
         if op == 'event':
             ev, jid, ts, node = d['event'], d['job'], d['when'], d['node']
             require(
@@ -135,7 +146,7 @@ def api(db, d, now):
         modes = ' '.join(sorted(set(modes)))
         if op == 'save':
             require(run('SELECT 1 FROM subscriptions WHERE owner=?').fetchone())
-            db.execute('UPDATE subscriptions SET modes=?,since=? WHERE owner=?', (modes, now, uid))
+            db.execute('UPDATE subscriptions SET modes=?,since=CASE WHEN length(modes)=0 THEN ? ELSE since END WHERE owner=?', (modes, now, uid))
             return info('提醒设置已保存' if modes else '已暂停所有任务提醒')
         if op == 'request':
             counts = usage(db, now)
@@ -264,6 +275,11 @@ def deliver(db, send, now=None):
                 db.executemany('DELETE FROM notices WHERE ticket=?', [(t,) for t in stale_tickets])
         if not valid_rows:
             continue
+        # A retry is an immutable batch. Do not add recent events to its ticket.
+        retries = [r for r in valid_rows if r[4] > 0]
+        if retries:
+            key = min((r[5], r[4]) for r in retries)
+            valid_rows = [r for r in retries if (r[5], r[4]) == key]
         urgent = [r for r in valid_rows if r[1] == 'idle' and r[5] <= now]
         if urgent:
             valid_rows = urgent

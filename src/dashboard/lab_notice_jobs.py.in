@@ -155,7 +155,7 @@ def _observe(payload):
                 len(clients) != 1
                 or not uuid
                 or pid < 1
-                or not 0 < used <= total <= 100
+                or not 0 < used <= total <= 192
                 or 'M' not in kind.split('+')
                 or not set(kind.split('+')) <= {'M', 'C', 'G'}
             ):
@@ -325,7 +325,7 @@ def _vram(x, meta, widths, now):
         return
     capacity = r['identity'][2]
     unit = round(capacity / slots)
-    if unit not in (2, 4) or abs(capacity - unit * slots) > 1:
+    if unit not in (2, 4) or not 0.92 * unit * slots <= capacity <= unit * slots + 1:
         return
     quota = unit * count
     if r['peak'] > quota * 1.05:

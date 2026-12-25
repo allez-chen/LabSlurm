@@ -4,11 +4,13 @@ Allows peer lab servers behind proxies/TUN to stay sub-millisecond synchronized
 to @@HEAD@@'s upstream-synced system clock via standard systemd-timesyncd.
 Dynamically checks upstream sync status and signals LI=3/Stratum=16 if unsynced.
 """
+import ipaddress
 import os, socket, struct, subprocess, sys, time
 
 NTP_DELTA = 2208988800
 BIND_IP = "@@HEAD_IP@@"
 BIND_PORT = 123
+NETWORK = ipaddress.ip_network('@@LAN@@')
 REF_ID_SYNCED = socket.inet_aton(BIND_IP)
 REF_ID_INIT = b"INIT"
 ROOT_DELAY = int(0.004 * 65536)
@@ -57,9 +59,9 @@ def main():
             req, addr = sock.recvfrom(1024)
             rx_ts = time.time()
             src_ip = addr[0]
-            if not (src_ip.startswith("@@LAN_PREFIX@@") or src_ip == "127.0.0.1"):
+            if src_ip == BIND_IP or ipaddress.ip_address(src_ip) not in NETWORK:
                 continue
-            if len(req) < 48:
+            if len(req) < 48 or (req[0] & 7) != 3:
                 continue
             vn = (req[0] >> 3) & 0x7
             if vn not in (3, 4):

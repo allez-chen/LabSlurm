@@ -37,36 +37,27 @@ if not sidx_to_uuid:
         except Exception:
             pass
 
-for tok in gpus_arg.split(","):
-    tok = tok.strip()
-    if not tok.isdigit():
-        continue
-    sidx = int(tok)
-    target = sidx_to_uuid.get(sidx, str(sidx))
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "-i", target, "--query-compute-apps=pid", "--format=csv,noheader"],
-            text=True, timeout=4, stderr=subprocess.DEVNULL,
-        )
-    except Exception:
-        continue
+targets = {sidx_to_uuid.get(int(t), t): t for t in gpus_arg.split(',') if t.isdigit()}
+if targets:
+    out = subprocess.check_output(
+        ["/usr/bin/nvidia-smi", "-i", ",".join(targets), "--query-compute-apps=gpu_uuid,pid",
+         "--format=csv,noheader"], text=True, timeout=4, stderr=subprocess.DEVNULL)
     for ln in out.splitlines():
-        pid_s = ln.strip()
+        target, _, raw = ln.partition(',')
+        pid_s = raw.strip()
         if not pid_s.isdigit():
             continue
         try:
-            st = Path(f"/proc/{pid_s}").stat()
-            if st.st_uid == @@MPS_UID@@:
+            proc = Path('/proc') / pid_s
+            cg = (proc / 'cgroup').read_text(errors="ignore")
+            if re.search(r':/(?:system\.slice/(?:slurmstepd\.scope|slurmd\.service)|slurm(?:/uid_\d+)?)/job_\d+(?:/|$)',cg,re.M):
                 continue
-            cg = Path(f"/proc/{pid_s}/cgroup").read_text(errors="ignore")
-            if "slurm" in cg or "slurmd" in cg:
+            if proc.stat().st_uid == @@MPS_UID@@ and 'lab-shared-mps-daemons.service' in cg:
                 continue
-            subprocess.run(
-                ["logger", "-t", "slurm-prolog",
-                 f"Warning: job {job_id} ({job_user}) assigned sidx={sidx} ({target}) alongside non-Slurm PID {pid_s}"],
-                check=False, timeout=2,
-            )
-        except Exception:
+            subprocess.run(["logger", "-t", "slurm-prolog",
+                f"Warning: job {job_id} ({job_user}) assigned {target} alongside non-Slurm PID {pid_s}"],
+                check=False, timeout=2)
+        except OSError:
             continue
 PY
 exit 0

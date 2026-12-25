@@ -12,6 +12,16 @@ _SOCKET = '/run/lab-progress.sock'
 _INTERVAL = 45.0
 _lock = threading.Lock()
 _next = 0.0
+_final = None
+
+
+def _child():
+    global _lock, _next, _final
+    _lock = threading.Lock()
+    _next, _final = 0.0, None
+
+
+os.register_at_fork(after_in_child=_child)
 
 
 def _send(payload):
@@ -31,7 +41,7 @@ def progress(current: int, total: int) -> bool:
     Call from the main training loop on rank zero using Python integers.
     No CUDA synchronization, subprocess, or log reader is involved.
     """
-    global _next
+    global _next, _final
     if (
         type(current) is not int
         or type(total) is not int
@@ -40,10 +50,10 @@ def progress(current: int, total: int) -> bool:
     ):
         return False
     now = time.monotonic()
-    if now < _next or not _lock.acquire(blocking=False):
+    if (now < _next and current != total) or not _lock.acquire(blocking=False):
         return False
     try:
-        if now < _next:
+        if now < _next and (current != total or _final == total):
             return False
         job = os.getenv('SLURM_JOB_ID', '')
         if not re.fullmatch('[1-9][0-9]{0,8}', job):
@@ -53,6 +63,7 @@ def progress(current: int, total: int) -> bool:
             for key in ('RANK', 'SLURM_PROCID', 'OMPI_COMM_WORLD_RANK')
         ):
             return False
+        _final = total if current == total else None
         _next = now + _INTERVAL
         payload = f'{job} {current} {total}'.encode('ascii')
         threading.Thread(

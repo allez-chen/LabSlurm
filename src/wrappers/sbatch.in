@@ -62,8 +62,17 @@ def main():
     while i < len(args):
         a = args[i]
         if a == "--":
+            script_arg = args[i+1] if i+1 < len(args) else None
             new_args.extend(args[i:])
             break
+        if a in ('-o','--output','-e','--error','-i','--input','-J','--job-name',
+                 '-A','--account','-c','--cpus-per-task','-D','--chdir','--gres','--mem',
+                 '-t','--time','-a','--array','-N','--nodes','-n','--ntasks','-w',
+                 '--nodelist','-x','--exclude','-C','--constraint','-q','--qos','--export',
+                 '--dependency','-d','--comment','--signal','--mail-user','--mail-type'):
+            new_args.extend(args[i:i+2])
+            i += 2
+            continue
         if a in ("-p", "--partition"):
             has_cli_part = True
             new_args.append(a)
@@ -95,6 +104,8 @@ def main():
                 # Could be value of a preceding short/long option; only treat as script if file exists
                 if os.path.isfile(a):
                     script_arg = a
+                    new_args.extend(args[i:])
+                    break
             new_args.append(a)
         i += 1
 
@@ -104,7 +115,7 @@ def main():
 
     if not has_cli_part and not os.environ.get("SBATCH_PARTITION", "").strip():
         hdr_part = _find_sbatch_header_partition(script_arg)
-        if hdr_part is None:
+        if hdr_part is None and (script_arg or has_wrap):
             new_args = ["-p", ALL_EXACT_PARTS, *new_args]
         elif "gpu-all" in [x.strip() for x in hdr_part.split(",")]:
             new_args = ["-p", _rewrite_part_value(hdr_part), *new_args]

@@ -12,7 +12,7 @@ cfg = get()
 if cfg.get('SlurmctldDebug', '').lower() in ('info', 'error', 'fatal', 'quiet', '0', '1', '2', '3'):
     subprocess.run([cmd, 'setdebug', 'verbose'], timeout=8, check=True)
 missing = [
-    '+' + f for f in ('AuditRPCs', 'Steps') if f.lower() not in cfg['DebugFlags'].lower().split(',')
+    '+' + f for f in ('AuditRPCs', 'Steps') if f.lower() not in cfg.get('DebugFlags', '').lower().split(',')
 ]
 if missing:
     subprocess.run([cmd, 'setdebugflags', *missing], timeout=8, check=True)

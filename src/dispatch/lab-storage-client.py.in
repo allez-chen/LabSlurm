@@ -169,9 +169,18 @@ def targets(argv):
             raise FileNotFoundError('shared dependency directory missing')
         add(path, 'code')
     for key, mode in [('LAB_MPS_OUT_DIR', 'log'), ('LAB_MPS_EXTRA_DIRS', 'dest')]:
-        for path in os.getenv(key, '').split(':'):
+        value = os.getenv(key, '')
+        for path in ([value] if key == 'LAB_MPS_OUT_DIR' else value.split(':')):
             if path and os.path.isdir(path):
                 add(path, mode)
+    extra = json.loads(os.getenv('LAB_MPS_OUTPUTS_JSON', '[]'))
+    if not isinstance(extra, list) or len(extra) > 512:
+        raise ValueError('invalid output list')
+    for path in extra:
+        if not isinstance(path, str) or not os.path.isabs(path) or ':' not in path:
+            raise ValueError('invalid output directory')
+        if os.path.isdir(path):
+            add(path, 'dest')
     if argv:
         exe = shutil.which(argv[0]) if '/' not in argv[0] else os.path.abspath(argv[0])
         if exe:

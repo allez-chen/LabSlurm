@@ -5,10 +5,6 @@ from pathlib import Path
 NODE = sys.argv[1] if len(sys.argv) > 1 else socket.gethostname()
 RUN_OUT_DIR = Path("/run/lab-gpu-state")
 SHARED_LOCAL_DIR = Path("/data/slurm_shared/logs/gpu_state")
-try:
-    RUN_OUT_DIR.mkdir(parents=True, exist_ok=True)
-except Exception:
-    pass
 SLURMD_BIN = "/opt/lab-slurm/25.11.9/sbin/slurmd"
 GRES_MAP_CACHE = Path("/run/lab-slurmd-gres-map.json")
 BINDINGS_PATH = Path("/etc/slurm/user_bindings.json")
@@ -200,6 +196,8 @@ if len(sys.argv) >= 3 and sys.argv[1] == "--sync-cluster":
     sys.exit(0)
 
 
+RUN_OUT_DIR.mkdir(parents=True, exist_ok=True)
+
 # Snapshot local passwd & user_bindings once per probe tick to avoid repeated NSS / disk scans.
 _pw_by_uid = {}
 _human_by_gid = {}
@@ -371,14 +369,17 @@ if smi_ok:
             if uuid not in by_uuid or not pid_s.isdigit():
                 continue
             bname = os.path.basename(pname)
-            if bname == "nvidia-cuda-mps-server":
+            if bname in ("nvidia-cuda-mps-server", "nvidia-cuda-mps-control"):
                 try:
-                    if "lab-shared-mps-daemons.service" in Path(f"/proc/{pid_s}/cgroup").read_text():
-                        activity_servers.setdefault(uuid, []).append(int(pid_s))
+                    proc = Path('/proc') / pid_s
+                    if (proc.stat().st_uid == @@MPS_UID@@ and
+                            any('lab-shared-mps-daemons.service' in row.split(':',2)[-1].split('/')
+                                for row in (proc/'cgroup').read_text().splitlines())):
+                        if bname == 'nvidia-cuda-mps-server':
+                            activity_servers.setdefault(uuid, []).append(int(pid_s))
+                        continue
                 except OSError:
                     pass
-            if bname in ("nvidia-cuda-mps-server", "nvidia-cuda-mps-control"):
-                continue
             pid = int(pid_s)
             g = by_uuid[uuid]
             ptype = pid_types.get((g["index"], pid), "C")
@@ -457,12 +458,15 @@ try:
 except Exception:
     cpu_load1 = 0.0
 mem_total_gib, mem_avail_gib = 0.0, 0.0
+mem_total_mib = mem_avail_mib = 0
 try:
     with open("/proc/meminfo", "r", encoding="utf-8") as _mf:
         for ln in _mf:
             if ln.startswith("MemTotal:"):
+                mem_total_mib = int(ln.split()[1]) // 1024
                 mem_total_gib = round(float(ln.split()[1]) / (1024.0 * 1024.0), 1)
             elif ln.startswith("MemAvailable:"):
+                mem_avail_mib = int(ln.split()[1]) // 1024
                 mem_avail_gib = round(float(ln.split()[1]) / (1024.0 * 1024.0), 1)
             if mem_total_gib and mem_avail_gib:
                 break
@@ -479,6 +483,8 @@ payload = {
     "probe_status": probe_status,
     "cpu_total": cpu_total,
     "cpu_load1": cpu_load1,
+    "mem_total_mib": mem_total_mib,
+    "mem_avail_mib": mem_avail_mib,
     "mem_total_gib": mem_total_gib,
     "mem_avail_gib": mem_avail_gib,
     "user_uids": user_uids,

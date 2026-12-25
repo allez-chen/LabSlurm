@@ -43,6 +43,8 @@ def enable():
             or os.environ.get('LAB_FAST_LOGS') != '1'
             or not os.environ.get('SLURM_JOB_ID', '').isdigit()):
         return
+    if PathFinder not in sys.meta_path or any(isinstance(x, LogImports) for x in sys.meta_path):
+        return
     import lab_log_cache
     lab_log_cache.install()
     nested_python()

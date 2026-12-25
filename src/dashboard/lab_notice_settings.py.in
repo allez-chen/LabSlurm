@@ -102,10 +102,9 @@ def _save_disk(owner, members, snapshot):
 
 
 def _read_disk(api, owner, members):
-    live = api['get_cached_user_disk'](owner)
-    if live is not None:
-        snapshot = _summary(live, owner, members)
-    else:
+    live = api['get_cached_user_disk'](owner, members)
+    snapshot = _summary(live, owner, members) if live is not None else None
+    if not snapshot:
         path = _disk_path(owner, members)
         if not path.is_file() or path.is_symlink() or path.stat().st_size > 2048:
             return {}

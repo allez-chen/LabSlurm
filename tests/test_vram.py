@@ -63,11 +63,11 @@ class MemoryTests(unittest.TestCase):
     def test_wrong_group_stale_and_protected_cards(self):
         report = dict(active={'3': dict(start=1, clients=1)}, profiles={})
         card = dict(uuid='u', index=1, slurm_idx=2, mem_total_mib=32600, slurm_pids=[dict(type='M')])
-        gpu = {'n': dict(probe_ok=True, apps_query_ok=True, data_timestamp=400, gpus=[card])}
-        queue = [dict(id='8', width=3, priority=1, mps=1, nodes=['n'])]
+        gpu = {'gpua': dict(probe_ok=True, apps_query_ok=True, data_timestamp=400, gpus=[card])}
+        queue = [dict(id='8', width=3, priority=1, mps=1, nodes=['gpua'])]
         slot = dict(user_jobs=[dict(id='3')], used_shards=6)
         def run(points):
-            return v.shadow(400, report, {'u': points}, queue, gpu, {('n', 2): slot})['rows']
+            return v.shadow(400, report, {'u': points}, queue, gpu, {('gpua', 2): slot})['rows']
         self.assertFalse(run([[310, 12000, ['3']]]))
         self.assertFalse(run([[400, 12000, ['4']]]))
         points = [[399, 12000, ['1']], [400, 12000, ['3']]]
@@ -237,17 +237,17 @@ class RealLoans(unittest.TestCase):
                      evidence='limited',growth_mib_h={'300':0},projection_mib=11000,current=11000)},
                      profiles={})
         card=dict(uuid='u',index=1,slurm_idx=2,mem_total_mib=32607,slurm_pids=[dict(type='M')])
-        gpu={'n':dict(probe_ok=True,apps_query_ok=True,data_timestamp=now,gpus=[card])}
+        gpu={'gpua':dict(probe_ok=True,apps_query_ok=True,data_timestamp=now,gpus=[card])}
         trace={'u':[[t,12000,['31']] for t in range(now-310,now+1)]}
-        queue=[dict(id=str(i),width=k,priority=4,nodes=['n'],mps=1,key='test')
+        queue=[dict(id=str(i),width=k,priority=4,nodes=['gpua'],mps=1,key='test')
                for i,k in enumerate((2,3,3,4),start=10)]
-        alloc={('n',2):dict(user_jobs=[dict(id='31')],used_shards=7)}
+        alloc={('gpua',2):dict(user_jobs=[dict(id='31')],used_shards=7)}
         result=v.shadow(now,report,trace,queue,gpu,alloc)
         self.assertEqual(result['comparison']['1']['memory_pass'],1)
         self.assertEqual(result['comparison']['2']['memory_pass'],3)
         self.assertEqual(result['comparison']['2']['distinct_cards'],1)
-        self.assertEqual(alloc[('n',2)]['used_shards'],7)
-        alloc[('n',2)]['used_shards']=8
+        self.assertEqual(alloc[('gpua',2)]['used_shards'],7)
+        alloc[('gpua',2)]['used_shards']=8
         result=v.shadow(now,report,trace,queue,gpu,alloc)
         self.assertEqual(result['comparison']['2']['feasible_width'],0)
 

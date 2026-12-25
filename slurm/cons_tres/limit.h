@@ -72,7 +72,21 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
             masks[idx]=lab_idle_mask(nr->name);
     }
     if(!job_list) return 0;
-    list_itr_t *it=list_iterator_create(job_list);
+    /* Keep a borrowed view of running records only until this locked
+     * invocation returns. Repeated account checks skip all pending history. */
+    if(lab_frame && !lab_frame->active) {
+        lab_frame->active=list_create(NULL);
+        list_itr_t *all=list_iterator_create(job_list);
+        job_record_t *entry;
+        while((entry=list_next(all))) {
+            if(entry->node_bitmap && entry->gres_list_alloc &&
+               (IS_JOB_RUNNING(entry)||IS_JOB_SUSPENDED(entry)||
+                IS_JOB_COMPLETING(entry)||IS_JOB_CONFIGURING(entry)))
+                list_append(lab_frame->active,entry);
+        }
+        list_iterator_destroy(all);
+    }
+    list_itr_t *it=list_iterator_create(lab_frame ? lab_frame->active : job_list);
     job_record_t *j;
     while((j=list_next(it))){
         if(j==job || !j->node_bitmap || !j->gres_list_alloc ||

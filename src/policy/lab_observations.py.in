@@ -202,7 +202,7 @@ def learn(rows, now, owner_parser):
 def durations(now):
     path = PRIVATE / 'duration.json'
     meta = read(path)
-    if (PRIVATE / 'survival.json').is_file() and meta.get('completed') and 0 <= now - meta.get('ts', 0) < 300:
+    if (PRIVATE / 'survival.json').is_file() and 'completed' in meta and 0 <= now - meta.get('ts', 0) < 300:
         return meta
     import lab_billing_identity
 

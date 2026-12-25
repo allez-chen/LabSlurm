@@ -89,7 +89,9 @@ def valid_post_origin(headers, allowed_hosts):
 def client_address(peer, headers, proxy_prefix):
     """Only the last address appended by an already trusted proxy participates in throttling."""
     if peer.startswith(proxy_prefix):
-        forwarded = headers.get("X-Forwarded-For", "").rsplit(",", 1)[-1].strip()
+        chain = (headers.get_all("X-Forwarded-For", []) if hasattr(headers, 'get_all')
+                 else [headers.get('X-Forwarded-For', '')])
+        forwarded = ','.join(chain).rsplit(",", 1)[-1].strip()
         try:
             if "%" not in forwarded:
                 return str(ipaddress.ip_address(forwarded))

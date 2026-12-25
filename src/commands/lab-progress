@@ -31,7 +31,7 @@ def update(state, data, pid, now, member):
     points = state.get(job, [])
     if points:
         t, previous, target = points[-1]
-        if now - t < 30:
+        if now - t < 30 and not (step == total == target and previous < step):
             return True
         if step < previous or total != target or now - t > 180:
             points = []
