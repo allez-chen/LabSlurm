@@ -289,3 +289,44 @@ class BillingHandoff(unittest.TestCase):
         (self.b / "usage.db-wal").symlink_to(self.b / 'missing')
         with self.assertRaisesRegex(ValueError, "sidecar"):
             self.runtime.ready_accounting()
+
+    def test_chunked_ledger_transfer_bounds(self):
+        import base64
+        import random
+        import zlib
+
+        src = self.a / 'fixture'
+        dst = self.b / 'transfer'
+        payload = random.Random(17).randbytes(3 * self.ledger._BLOCK + 137)
+        src.write_bytes(payload)
+        with patch.object(self.ledger, '_LIMIT', len(payload)):
+            encoded, digest = self.ledger._compress(src)
+            self.assertEqual(self.ledger._expand(encoded, dst), digest)
+            self.assertEqual(dst.read_bytes(), payload)
+            for bad in [encoded[:-4], base64.b64encode(zlib.compress(payload)+b'x').decode(),
+                        base64.b64encode(zlib.compress(payload+b'x')).decode(),
+                        encoded + encoded]:
+                dst.unlink(missing_ok=True)
+                with self.assertRaises(ValueError):
+                    self.ledger._expand(bad, dst)
+        with patch.object(self.ledger, '_COMPRESSED_LIMIT', 2048):
+            with self.assertRaisesRegex(ValueError, 'compressed ledger too large'):
+                self.ledger._compress(src)
+            with self.assertRaisesRegex(ValueError, 'compressed ledger length'):
+                self.ledger._expand(encoded, self.b/'oversize')
+        src.write_bytes(b'x'*self.ledger._BLOCK*3)
+        encoded, digest = self.ledger._compress(src)
+        self.assertEqual(self.ledger._expand(encoded, self.b/'repeating'), digest)
+
+    def test_outbound_budget_before_handoff(self):
+        rt = self.runtime
+        with patch.object(rt, 'SESSIONS', self.a/'empty'), \
+                patch.object(rt.lab_queue_view, 'snapshot', return_value={}), \
+                patch.object(rt.lab_notice_state, 'safe_snapshot', return_value={}):
+            self.assertEqual(rt.outbound_budget(),100)
+            with patch.object(rt,'MAX_BODY', 4096):
+                with self.assertRaisesRegex(RuntimeError, 'SSH budget'):
+                    rt.outbound_budget()
+        with patch.object(self.ledger, '_LIMIT', 100):
+            with self.assertRaisesRegex(ValueError, 'usage.db exceeds ledger size'):
+                rt.ready_accounting()

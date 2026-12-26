@@ -22,7 +22,11 @@ import zlib
 BASE = Path("/var/lib/lab-billing")
 _DATABASE = "usage.db"
 _LATEST = "latest.json"
-_LIMIT = 128 * 1024**2
+# Local SQLite pages are distinct from compressed bytes on the SSH channel.
+_LIMIT = 768 * 1024**2
+_COMPRESSED_LIMIT = 96 * 1024**2
+_SIDECAR_LIMIT = 128 * 1024**2
+_BLOCK = 1024**2
 _JSON_LIMIT = 4 * 1024**2
 _RETENTION = 30 * 86400
 
@@ -34,6 +38,59 @@ def _require(condition, why):
 
 def _digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _file_digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(_BLOCK), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _compress(path):
+    digest = hashlib.sha256()
+    compressor = zlib.compressobj(3)
+    encoded = bytearray()
+    total = 0
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(_BLOCK), b""):
+            total += len(block)
+            _require(total <= _LIMIT, "ledger snapshot too large")
+            digest.update(block)
+            encoded.extend(compressor.compress(block))
+            _require(len(encoded) <= _COMPRESSED_LIMIT, "compressed ledger too large")
+    encoded.extend(compressor.flush())
+    _require(len(encoded) <= _COMPRESSED_LIMIT, "compressed ledger too large")
+    return base64.b64encode(encoded).decode("ascii"), digest.hexdigest()
+
+
+def _expand(data, path):
+    # Decode bounded base64 blocks. Reject both a second stream and trailing
+    # padding/data. Write only to an uncommitted private staging directory.
+    _require(0 < len(data) <= 4 * ((_COMPRESSED_LIMIT + 2) // 3)
+             and len(data) % 4 == 0 and data.find("=") in (-1, len(data)-2, len(data)-1),
+             "bad compressed ledger length")
+    stream = zlib.decompressobj()
+    digest = hashlib.sha256()
+    total = compressed = 0
+    with path.open("xb") as out:
+        for offset in range(0, len(data), _BLOCK):
+            part = base64.b64decode(data[offset:offset+_BLOCK], validate=True)
+            compressed += len(part)
+            _require(compressed <= _COMPRESSED_LIMIT, "compressed ledger too large")
+            while part:
+                chunk = stream.decompress(part, min(_BLOCK, _LIMIT-total+1))
+                total += len(chunk)
+                _require(total <= _LIMIT and not stream.unused_data, "invalid compressed ledger")
+                digest.update(chunk)
+                out.write(chunk)
+                part = stream.unconsumed_tail
+        _require(total > 0 and stream.eof and not stream.unused_data, "incomplete compressed ledger")
+        out.flush()
+        os.fchmod(out.fileno(), 0o644)
+        os.fsync(out.fileno())
+    return digest.hexdigest()
 
 
 def _flush(path):
@@ -76,7 +133,7 @@ def _stamp(root, *, live=False):
         _require(
             stat.S_ISREG(info.st_mode) and info.st_nlink == 1
             and info.st_uid == os.geteuid() and not info.st_mode & 0o022
-            and info.st_size <= _LIMIT,
+            and info.st_size <= _SIDECAR_LIMIT,
             "unsafe SQLite sidecar",
         )
         if suffix == "-wal" and info.st_size:
@@ -88,9 +145,10 @@ def _stamp(root, *, live=False):
             and info.st_nlink == 1
             and info.st_uid == os.geteuid()
             and not info.st_mode & 0o022
-            and 0 < info.st_size <= limit,
+            and info.st_size > 0,
             "unsafe ledger file",
         )
+        _require(info.st_size <= limit, key + " exceeds ledger size limit")
         out.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
     return out
 
@@ -189,14 +247,14 @@ def pack():
         before = _backup(root)
         state, latest, rows = _inspect(root)
         _require(json.loads(latest) == state, "latest.json disagrees with billing state")
-        db = (root / _DATABASE).read_bytes()
+        encoded, checksum = _compress(root / _DATABASE)
         payload = dict(
             protocol=1,
             billing_ts=state["ts"],
             billing_rows=rows,
-            billing_db=base64.b64encode(zlib.compress(db, 3)).decode("ascii"),
+            billing_db=encoded,
             billing_latest=base64.b64encode(latest).decode("ascii"),
-            billing_sha256=_digest(db),
+            billing_sha256=checksum,
             billing_latest_sha256=_digest(latest),
         )
         _require(before == _stamp(BASE, live=True), "billing source moved")
@@ -209,25 +267,18 @@ def _stage(payload, root):
     meta = payload.get("billing_latest")
     _require(
         isinstance(data, str)
-        and len(data) <= _LIMIT * 2
         and isinstance(meta, str)
         and len(meta) <= _JSON_LIMIT * 2,
         "bad ledger sizes",
     )
-    stream = zlib.decompressobj()
-    db = stream.decompress(base64.b64decode(data, validate=True), _LIMIT + 1)
-    _require(
-        len(db) <= _LIMIT and stream.eof and not stream.unused_data and not stream.unconsumed_tail,
-        "invalid compressed ledger",
-    )
+    checksum = _expand(data, root / _DATABASE)
     latest = base64.b64decode(meta, validate=True)
     _require(
         len(latest) <= _JSON_LIMIT
-        and _digest(db) == payload.get("billing_sha256")
+        and checksum == payload.get("billing_sha256")
         and _digest(latest) == payload.get("billing_latest_sha256"),
         "billing checksum mismatch",
     )
-    _put(root / _DATABASE, db, 0o644)
     _put(root / _LATEST, latest, 0o600)
     state, raw, rows = _inspect(root)
     _require(
@@ -262,7 +313,7 @@ def _receipt(root, receipt):
         and rows == receipt["billing_rows"]
         and state["ts"] == receipt["billing_ts"]
         and _digest(latest) == receipt["billing_latest_sha256"]
-        and _digest((root / _DATABASE).read_bytes()) == receipt["billing_sha256"],
+        and _file_digest(root / _DATABASE) == receipt["billing_sha256"],
         "billing publication readback failed",
     )
 
@@ -302,7 +353,7 @@ def install(payload):
             type(old_latest.get("ts")) is int and max(state["ts"], old_latest["ts"]) <= ts,
             "refusing older billing snapshot",
         )
-        old_db_hash = _digest((prior / _DATABASE).read_bytes())
+        old_db_hash = _file_digest(prior / _DATABASE)
         old_latest_hash = _digest(latest)
         identical = old_db_hash == receipt["billing_sha256"]
         if identical and old_latest_hash == receipt["billing_latest_sha256"]:
@@ -325,7 +376,7 @@ def install(payload):
             )
             _stamp(backup)
             _require(
-                _digest((backup / _DATABASE).read_bytes()) == saved["database"]
+                _file_digest(backup / _DATABASE) == saved["database"]
                 and _digest((backup / _LATEST).read_bytes()) == saved["latest"],
                 "damaged previous ledger",
             )

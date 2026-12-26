@@ -64,7 +64,9 @@ def receive(rt):
     )
     with exclusive(RUN / 'operation.lock', 3), exclusive(Path('/run/lab-account-registry.lock'), 3):
         result = flow.receive(rt, req['action'], req['tx'], req)
-    print(json.dumps(result, separators=(',', ':')), flush=True)
+    reply = json.dumps(result, separators=(',', ':'))
+    need(len(reply.encode()) + 1 <= MAX_BODY, 'transfer response too large')
+    print(reply, flush=True)
 
 
 def inspect(rt, name):

@@ -106,7 +106,7 @@ def verify_fs():
             cmd('findmnt', '-rn', '-T', path, '-o', 'FSTYPE') in ('ext4', 'xfs'),
             'controller data must be local',
         )
-        need(shutil.disk_usage(path).free > 2 * 1024**3, 'controller storage too low')
+        need(shutil.disk_usage(path).free > 4 * 1024**3, 'controller storage too low')
 
 
 def web_ok(local):
@@ -205,6 +205,21 @@ def require_fence_policy():
     )
 
 
+def outbound_budget():
+    """Size the real billing backup before fencing either active controller."""
+    billing = ledger.pack()
+    # Allow for every CTLD directory (255 printable bytes, JSON escaping),
+    # the largest permitted archive, fixed fields and either RPC envelope.
+    state_budget = 4 * ((ctld._MAX_ARCHIVE + 2) // 3) + 514 * ctld._MAX_ENTRIES + 65536
+    extra = dict(preferences=lab_queue_view.snapshot(), hidden=lab_notice_state.safe_snapshot())
+    if SESSIONS.is_file():
+        extra['sessions'] = json.loads(SESSIONS.read_bytes())
+    metadata = len(json.dumps(extra, separators=(',', ':')).encode())
+    need(state_budget + metadata + len(billing['billing_db']) + len(billing['billing_latest'])
+         <= MAX_BODY, 'planned transfer exceeds SSH budget')
+    return billing['billing_ts']
+
+
 def ready_accounting():
     state, latest, _ = ledger._inspect(ledger.BASE)
     need(state == json.loads(latest), 'ledger changing')
@@ -293,7 +308,7 @@ class Runtime:
         self.health()
         need(active('slurmdbd') and active(UNIT), 'primary accounting or controller down')
         need(flow.available(self.nodes(), BACKUP), 'backup node unavailable or draining')
-        need(time.time() - ready_accounting() < 180, 'primary billing stale')
+        need(time.time() - outbound_budget() < 180, 'primary billing stale')
         self.primary_up()
         need(own_vip(), 'primary does not own VIP')
 
@@ -422,7 +437,7 @@ class Runtime:
             'PRO is not the verified leader',
         )
         need(config == self.config(), 'configuration drift')
-        need(time.time() - ready_accounting() < 180, 'PRO ledger not current')
+        need(time.time() - outbound_budget() < 180, 'PRO ledger not current')
 
     def recovered(self):
         try:
