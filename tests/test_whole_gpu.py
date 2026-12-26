@@ -156,6 +156,88 @@ class Whole(unittest.TestCase):
         self.assertEqual(pending.joint_targets([gang],NOW,partial),({},{}))
         self.assertEqual(pending.joint_targets([gang],NOW,cards,accruing=set()),({},{}))
 
+    def test_quarantined_cards_do_not_reserve(self):
+        for node, packet in self.devices.items():
+            for g in packet['gpus']:
+                g['uuid'] = node + str(g['slurm_idx'])
+        with patch('lab_ram.gpu_holds', return_value={'gpub1'}):
+            self.assertEqual(self.choose()['gpub']['index'], 0)
+            self.assertEqual(self.choose([dict(self.job, gpus=2)]), {})
+        with patch('lab_ram.gpu_holds', side_effect=ValueError):
+            self.assertEqual(self.choose(), {})
+
+    def test_misses_require_a_fresh_release_and_an_actual_competing_start(self):
+        n = 'gpub'
+        w = dict(self.job, start=NOW-7200, billing_owner='a', gpus=1)
+        key = '42.' + str(w['start'])
+        j = dict(w, id='53', billing_owner='b', priority=600, width=3, tag='LAB_MPS=1;')
+        new = dict(submitted=w['start'], st='PD', cpus=8, req=38)
+        other = dict(node=n, st='R', start=NOW+2)
+        prior = {('42', w['start']):(n,[1])}
+        age = {('42', w['start']),('53', j['start'])}
+        for g in self.devices[n]['gpus']:
+            g['uuid'] = 'gpu'+str(g['slurm_idx'])
+        busy = {(n,1):dict(user_jobs=[dict(id='53',shards=3)], used_shards=3)}
+        def observe(t, old, alloc, resources=(8,38912), head=w, holds=(), live=other):
+            packet = self.devices[n]
+            packet['timestamp'] = packet['data_timestamp'] = t
+            return pending.whole_chances(t, [head], age, prior, old, {'42':new, '53':live},
+                                         alloc, {n:resources}, {n:packet}, holds, set())
+        self.assertEqual(observe(NOW,{}, {},head=dict(w, start=NOW-7199)), {})
+        idle = observe(NOW, {}, {})
+        self.assertIn('watch',idle[key])
+        self.assertNotIn('watch',observe(NOW, {}, {}, (7,38912))[key])
+        self.assertNotIn('watch',observe(NOW, {}, {}, (8,38911))[key])
+        self.assertEqual(observe(NOW+12,idle, {})[key]['misses'],0)
+        self.assertEqual(observe(NOW+12,idle,busy,holds=[self.grant(NOW+90)])[key]['misses'],0)
+        self.assertEqual(observe(NOW+12,idle,busy,live=dict(other,start=NOW-1))[key]['misses'],0)
+        self.assertEqual(observe(NOW+36,idle,busy)[key]['misses'],0)
+        self.assertEqual(observe(NOW+12,idle,busy,head=dict(w,reason='BeginTime')), {})
+        with patch('lab_ram.gpu_holds', return_value={'gpu1'}):
+            self.assertEqual(observe(NOW+12,idle,busy)[key]['misses'],0)
+        first = observe(NOW+12, idle, busy)
+        self.assertEqual(first[key]['misses'],1)
+        self.assertEqual(observe(NOW+24, first, busy)[key]['misses'],1)
+        again = observe(NOW+24, first, {})
+        second = observe(NOW+36, again, busy,live=dict(other,start=NOW+30))
+        self.assertEqual(second[key]['misses'],2)
+        ready = observe(NOW+48, second, {})
+        cards = pending.card_inventory(NOW+48,self.live,self.devices,self.alloc,[],set(),{},4)
+        cards[n,1].update(used=0,count=0,release=NOW+48,modes=set(),ready=[NOW+48]*cards[n,1]['capacity'])
+        cards[n,0]['ready']=[NOW+600]*cards[n,0]['capacity']
+        def choose(state, jobs=(j,w), pool=cards):
+            return pending.joint_targets(jobs,NOW+48,pool,previous=prior,accruing=age,chances=state)
+        self.assertEqual(choose(first)[1]['53']['index'],1)
+        whole, shard = choose(ready)
+        self.assertEqual(whole[n]['index'],1)
+        self.assertEqual(whole[n]['protected_until'],NOW+83)
+        self.assertEqual(shard['53']['index'],0)
+        self.assertEqual(choose(ready,pool={})[0][n]['index'],1)
+        self.assertEqual(observe(NOW+84,ready,{})[key]['misses'],0)
+        self.assertNotIn('protected_until',choose(observe(NOW+48,second,{},(1,8000)))[0][n])
+        self.assertEqual(choose(ready, jobs=(j,))[0],{})
+        self.assertEqual(choose(ready, jobs=(j,dict(w,billing_owner='b')))[0],{})
+        self.assertNotIn('protected_until',choose(ready, jobs=(j,dict(w,reason='BeginTime')))[0][n])
+
+    def test_idle_alternative_preserves_old_whole_target(self):
+        cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
+        for card in cards.values():
+            card.update(used=0,count=0,release=NOW,modes=set(),ready=[NOW]*card['capacity'])
+        shard = dict(self.job,id='50',priority=600,width=3,start=NOW-7200)
+        old = {('42', self.job['start']):('gpub', [1])}
+        whole, aged = pending.joint_targets([shard,self.job], NOW,cards,previous=old)
+        self.assertEqual(whole['gpub']['index'],1)
+        self.assertEqual(aged['50']['index'],0)
+
+    def test_reuse_cpu_ram_from_live_node_query(self):
+        raw = 'NodeName=gpub CPUAlloc=12 CPUEfctv=32 RealMemory=120000 AllocMem=79872 State=MIXED+PLANNED'
+        free = {}
+        with patch.object(pending.lab_drain,'_run',return_value=types.SimpleNamespace(
+                returncode=0, stdout=raw)) as call:
+            pending.lab_drain.read_nodes(free=free)
+            self.assertEqual(free, {'gpub': (20,40128)})
+            call.assert_called_once()
+
     def test_group_wire_and_no_collisions(self):
         cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
         gang = dict(self.job,gpus=2)
@@ -189,7 +271,8 @@ class Whole(unittest.TestCase):
                 pending.subprocess,'run',return_value=types.SimpleNamespace(returncode=0,stdout='',stderr='')):
             for i,x in enumerate((groups,groups,fresh,{})):
                 pending.audit_plan(NOW+i,[self.job] if x else [],x,{},set(),cards)
-            with sqlite3.connect(Path(d)/'placement.sqlite3') as db:
+            from contextlib import closing
+            with closing(sqlite3.connect(Path(d)/'placement.sqlite3')) as db:
                 self.assertEqual(db.execute('select reason from changes order by t').fetchall(),
                                  [('new',),('reselect',),('left_queue',)])
 

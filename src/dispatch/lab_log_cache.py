@@ -1,5 +1,7 @@
 """Per-process append-only log spool. Runs only as the final training identity."""
 import atexit
+from collections import Counter
+import errno
 import fcntl
 import json
 import os
@@ -90,30 +92,64 @@ def reserve(folder, target):
         os.close(fd)
 
 
+class ReviewRequired(ValueError):
+    """A stream cannot be reconciled with its original destination."""
+
+
+def recovery_reason(exc):
+    if isinstance(exc, ReviewRequired):
+        return 'review_' + str(exc)
+    if isinstance(exc, OSError):
+        return errno.errorcode.get(exc.errno, 'io_error')
+    if isinstance(exc, (TypeError, ValueError)):
+        return 'invalid_metadata'
+    return 'unverified_stream'
+
+
 def compare(src, dst, size):
     for offset in range(0, size, BLOCK):
         n = min(size - offset, BLOCK)
         data = os.pread(src, n, offset)
         if len(data) != n or os.pread(dst, n, offset) != data:
-            raise ValueError('log prefix changed')
+            raise ReviewRequired('prefix_mismatch')
 
 
 def copy_tail(folder, known=None, final=False, owner=None):
     """Advance only our reserved inode. Recheck the full prefix on recovery."""
     target, dev, ino, *backend = json.loads((folder / 'target.json').read_bytes())
     target = Path(target)
-    if not NAME.fullmatch(target.name) or not shared(target.parent.resolve(strict=True)):
+    try:
+        parent = target.parent.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise ReviewRequired('target_parent_missing') from exc
+    if not NAME.fullmatch(target.name) or not shared(parent):
         raise ValueError('unexpected log destination')
     if owner is not None:
-        parent = target.parent.resolve(strict=True)
         if (not re.fullmatch(r'[a-zA-Z0-9_][a-zA-Z0-9._-]*', owner)
                 or not any(root / '.access' / owner / 'files' in (parent, *parent.parents)
                            for root in (Path('/shared/users'), *(
                                Path('/shared_pools') / pool / 'users'
                                for pool in ('p_5090', 'p_pro6000', 'p_ada'))))):
-            raise ValueError('log target outside verified account')
+            raise ReviewRequired('owner_mismatch')
     source = folder / target.name
     flags = os.O_NOFOLLOW | os.O_NONBLOCK
+
+    def open_destination(mode):
+        try:
+            return os.open(target, flags | mode)
+        except FileNotFoundError as exc:
+            raise ReviewRequired('target_missing') from exc
+
+    def verify_destination(fd):
+        st = regular(fd)
+        if st.st_ino != ino:
+            raise ReviewRequired('target_inode_changed')
+        if st.st_dev != dev:
+            if not (final and known is None and len(backend) == 1 and backend[0]
+                    and backend[0] == nfs_identity(fd, target)):
+                raise ReviewRequired('target_device_changed')
+        return st
+
     try:
         src = os.open(source, flags | os.O_RDONLY)
     except FileNotFoundError:
@@ -121,11 +157,10 @@ def copy_tail(folder, known=None, final=False, owner=None):
         # only on a verified orphan pass with an untouched empty destination.
         if not final or known is not None or list(folder.iterdir()) != [folder / 'target.json']:
             raise
-        dst = os.open(target, flags | os.O_RDONLY)
+        dst = open_destination(os.O_RDONLY)
         try:
-            st = regular(dst)
-            if (st.st_dev, st.st_ino, st.st_size) != (dev, ino, 0):
-                raise ValueError('missing source for non-empty or changed log')
+            if verify_destination(dst).st_size:
+                raise ReviewRequired('source_missing')
         finally:
             os.close(dst)
         (folder / 'target.json').unlink()
@@ -135,13 +170,11 @@ def copy_tail(folder, known=None, final=False, owner=None):
         size = regular(src).st_size
         if size == known and not final:
             return size
-        dst = os.open(target, flags | os.O_RDWR | os.O_APPEND)
+        dst = open_destination(os.O_RDWR | os.O_APPEND)
         try:
-            st = regular(dst)
-            remount = (st.st_dev != dev and final and known is None and len(backend) == 1
-                       and backend[0] and backend[0] == nfs_identity(dst, target))
-            if (st.st_dev != dev and not remount) or st.st_ino != ino or st.st_size > size:
-                raise ValueError('destination replaced or truncated input')
+            st = verify_destination(dst)
+            if st.st_size > size:
+                raise ReviewRequired('destination_longer')
             pos = st.st_size
             if known is not None and pos < known:
                 raise ValueError('destination shrank')
@@ -175,16 +208,21 @@ def copy_tail(folder, known=None, final=False, owner=None):
     return size
 
 
-def sync(root, offsets, final, owner=None):
+def sync(root, offsets, final, owner=None, reasons=None):
     failed = False
     for folder in root.glob('stream-*'):
         if folder.is_symlink() or not (folder / 'target.json').is_file():
+            if reasons is not None:
+                reasons['invalid_metadata'] += 1
             continue
         try:
             offsets[folder] = copy_tail(folder, offsets.get(folder), final, owner)
         except (OSError, ValueError, TypeError) as exc:
             failed = True
-            print(f'[lab-log] retained {folder}: {type(exc).__name__}', file=sys.stderr)
+            if reasons is not None:
+                reasons[recovery_reason(exc)] += 1
+            else:
+                print(f'[lab-log] retained {folder}: {type(exc).__name__}', file=sys.stderr)
     return not failed
 
 
@@ -288,7 +326,7 @@ def finish():
         _session.finish()
 
 
-def recover(root, owner=None):
+def recover(root, owner=None, reasons=None):
     root = Path(root).absolute()
     meta = root.lstat()
     if (
@@ -302,7 +340,12 @@ def recover(root, owner=None):
         raise ValueError('private spool directory required')
     with (root / 'lock').open('rb') as lease:
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if not sync(root, {}, True, owner) or any(p.name != 'lock' for p in root.iterdir()):
+        complete = sync(root, {}, True, owner, reasons)
+        if any(p.name != 'lock' and not p.name.startswith('stream-') for p in root.iterdir()):
+            if reasons is not None:
+                reasons['unexpected_entry'] += 1
+            complete = False
+        if not complete or any(p.name != 'lock' for p in root.iterdir()):
             raise RuntimeError('retained unverified streams')
         (root / 'lock').unlink()
         root.rmdir()
@@ -461,7 +504,23 @@ def install():
     os.register_at_fork(after_in_child=reset_after_fork)
 
 
+def recovery_cli(root, owner=None):
+    # Report only fixed categories and counts. Never write user paths to the journal.
+    reasons = Counter()
+    try:
+        recover(root, owner, reasons)
+    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+        if not reasons or not isinstance(exc, RuntimeError):
+            reasons[recovery_reason(exc)] += 1
+        match = re.fullmatch(r'lab-log-([0-9]{1,9})-[a-z0-9_]+', Path(root).name)
+        print(json.dumps(dict(kind='log', job=match[1] if match else None,
+                              retained_reasons=reasons)), flush=True)
+        # The privileged janitor distinguishes a review hold from an I/O failure.
+        return 78 if all(key.startswith('review_') for key in reasons) else 1
+    return 0
+
+
 if __name__ == '__main__':
     if len(sys.argv) not in (3, 4) or sys.argv[1] != '--recover':
         raise SystemExit('usage: lab_log_cache.py --recover /var/tmp/lab-log-JOB-RANDOM')
-    recover(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else None)
+    sys.exit(recovery_cli(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else None))

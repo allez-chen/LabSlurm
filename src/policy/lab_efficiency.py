@@ -285,7 +285,7 @@ def placement(now, jobs, cards, groups, aged, live, allocations, forecasts, fit)
             )
     for n, first in groups.items():
         for g in [first] + first.get('others', []):
-            if g['phase'] != 2 or len(g['indices']) < 2:
+            if g['phase'] != 2 or len(g['indices']) < 2 or g.get('protected_until', 0) > now:
                 continue
             times, anchors = {}, {}
             for i in g['indices']:

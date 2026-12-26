@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -93,6 +94,77 @@ class AuditFixesTests(unittest.TestCase):
             self.assertTrue(call.call_args[0][-1].startswith('%A|'))
             self.assertEqual(q['4101']['total'],2)
             self.assertEqual(q['4102']['state'],'foreign')
+
+    def test_query_only_audit_fast_path_keeps_actions_and_diagnostics(self):
+        audit = load_module('t_audit', RENDER / 'head/usr/local/lib/lab-job-audit/audit.py')
+        def row(message, **other):
+            return dict(MESSAGE=message, __REALTIME_TIMESTAMP='1700000000000000',
+                        _SYSTEMD_UNIT='slurmctld.service', **other)
+
+        def rpc(kind):
+            return ('[2026-12-26T05:50:01.593] AUDIT_RPCS: [head:6817(fd:16)] '
+                    f'msg_type=REQUEST_{kind} uid=17 client=[127.0.0.1:1234] protocol=11264')
+
+        queries = [row(rpc(k)) for k in ('PARTITION_INFO', 'JOB_INFO', 'NODE_INFO')]
+        with patch.object(audit, 'iso', side_effect=AssertionError('unexpected event')):
+            self.assertEqual(list(audit.parse(queries)), [])
+        action = row(rpc('KILL_JOB'))
+        diagnostic = row(rpc('JOB_INFO') + ' REQUEST_KILL_JOB JobId=34 uid 17')
+        compound = row(rpc('NODE_INFO') + ' ' + rpc('UPDATE_NODE'))
+        error = row('[34.batch] oom-kill', _COMM='slurmstepd', _UID='0')
+        rows = [action, *queries, diagnostic, compound, error]
+        with patch.object(audit, '_QUERY') as slow:
+            slow.fullmatch.return_value = False
+            reference = list(audit.parse(rows))
+        actual = list(audit.parse(rows))
+        self.assertEqual(actual, reference)
+        self.assertEqual([ev['operation'] for _, _, ev in actual],
+                         ['REQUEST_KILL_JOB', 'cancel_or_signal', 'REQUEST_UPDATE_NODE', 'launch'])
+        self.assertEqual(actual[1][-1]['candidate_port'], 1234)
+
+    def test_dispatch_input_error_requires_matching_job(self):
+        audit = load_module('t_audit_input', RENDER / 'head/usr/local/lib/lab-job-audit/audit.py')
+        row = dict(SYSLOG_IDENTIFIER='lab-dispatch-status', __REALTIME_TIMESTAMP='1700000000000000',
+                   MESSAGE='job=34 stage=input class=access',
+                   _SYSTEMD_CGROUP='/system.slice/slurmstepd.scope/job_34/step_batch')
+        events = list(audit.parse([row, dict(row, _SYSTEMD_CGROUP='/job_345/step_batch')]))
+        self.assertEqual(len(events), 1)
+        item = events[0][-1]
+        self.assertEqual((item['operation'], item['stage'], item['launch_class'], item['job']),
+                         ('launch', 'input', 'access', '34'))
+
+    def test_pool_discovery_shares_queue_only_before_migration(self):
+        m = load_module('t_pool_queue', SRC / 'lab-pool-balancer.py')
+        queue = 'ALICE|u_bob|(null)\n_labdispatch|lab|LAB_OWNER=Carol;LAB_TARGET=auto;\n'
+        pools = {k: dict(ok=True, avail=0) for k in m.POOLS}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(m.worker, 'BASE', Path(tmp)),
+            patch.object(m.worker, 'LOCAL', m.PRIMARY),
+            patch.object(m.worker, 'validate'),
+            patch.object(m.worker, 'directory', side_effect=lambda r: os.open(tmp, m.worker.DIR)),
+            patch.object(m, 'get_pool_stats', return_value=pools),
+            patch.object(m, 'rpc', return_value=dict(mtime=1, bytes=2, ino=3)),
+            patch.object(m, 'is_dir_busy_cluster', return_value=False) as files,
+            patch.object(m, 'log_msg'),
+            patch.object(m.subprocess, 'check_output', return_value=queue) as read,
+        ):
+            base = Path(tmp) / m.PRIMARY / 'raw'
+            for user in ('alice', 'Bob', 'Carol', 'dave', 'eve'):
+                (base / user / 'cold').mkdir(parents=True)
+            found = m.discover_candidates()
+            self.assertEqual([x['user'] for x in found], ['dave', 'eve'])
+            self.assertEqual(read.call_count, 1)
+            read.side_effect = [queue, 'dave|u_dave|', queue]
+            self.assertTrue(m.safe_to_switch(found[0], 'p_ada'))
+            self.assertFalse(m.safe_to_switch(found[0], 'p_ada'))
+            self.assertTrue(m.safe_to_switch(found[0], 'p_ada'))
+            self.assertEqual(read.call_count, 4)
+            self.assertEqual(files.call_count, 2)
+            for bad in ('missing fields', 'u|a|LAB_OWNER=broken', OSError('offline')):
+                read.side_effect = [bad, bad]
+                self.assertEqual(m.discover_candidates(), [])
+                self.assertFalse(m.safe_to_switch(found[0], 'p_ada'))
 
     def test_failed_relay_drops_only_unpublished_copies(self):
         m = load_module('t_pool', SRC/'lab-pool-balancer.py')
@@ -356,7 +428,8 @@ while True:
             self.assertTrue(live_cache.exists())
 
     def test_p0_5_slurmdbd_offline_fallback_and_owner_compat(self):
-        broker = load_module('t_broker_submit', SRC / 'lab-broker-submit.py')
+        with patch.dict(sys.modules, lab_billing_identity=SimpleNamespace()):
+            broker = load_module('t_broker_submit', SRC / 'lab-broker-submit.py')
         fail_res = SimpleNamespace(returncode=1, stdout='', stderr='dbd offline')
         with (
             patch.object(broker, '_assoc_cached', side_effect=lambda a: a == 'lab'),
@@ -591,7 +664,8 @@ while True:
         self.assertTrue((RENDER / 'standby/etc/systemd/system/lab-pool-pressure.timer').exists())
 
     def test_p1_9_long_queue_token_ttl_and_multistep_cpu_cgroup(self):
-        broker = load_module('t_broker_ttl', SRC / 'lab-broker-submit.py')
+        with patch.dict(sys.modules, lab_billing_identity=SimpleNamespace()):
+            broker = load_module('t_broker_ttl', SRC / 'lab-broker-submit.py')
         self.assertEqual(broker.QUEUE_TOKEN_TTL, 30 * 86400)
 
         cpu_agent = load_module('t_cpu_agent', SRC / 'lab_cpu_agent.py')
@@ -1016,7 +1090,7 @@ int main(void) {
         with tempfile.TemporaryDirectory() as tmp:
             p=Path(tmp)/'e.db'
             f.record_accuracy(p,{}, {},{},now)
-            with sqlite3.connect(p) as db:
+            with closing(sqlite3.connect(p)) as db, db:
                 for i in range(20):
                     t=now-(90000 if i<15 else 3000)
                     db.execute("insert into samples values(?,?,?,?,?,?,?,?,?,?,?)",
@@ -1026,7 +1100,7 @@ int main(void) {
             self.assertEqual(f.reconcile(p,matches),20)
             self.assertEqual(f.reconcile(p,matches),0)
             self.assertEqual(f.calibrate(p,now)['factors']['node:early'],.67)
-            with sqlite3.connect(p) as db:
+            with closing(sqlite3.connect(p)) as db, db:
                 db.execute('UPDATE samples SET finish=start+210 WHERE start>?',(now-5000,))
             self.assertFalse(f.calibrate(p,now)['factors'])
             row=dict(method='progress',eta=now+100,low_confidence=True,capped=False)

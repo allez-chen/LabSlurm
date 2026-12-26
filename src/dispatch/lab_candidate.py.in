@@ -102,6 +102,7 @@ def eligible(broker, nodes, args, outputs, cmd, mps_nodes=()):
         dirs=outputs,
         inputs=list(dict.fromkeys(os.path.abspath(s.strip()) for s in extra.split(":") if s.strip())),
         files=getattr(args, 'required_files', []),
+        input_dirs=True,
         environment={"PATH": os.environ.get("PATH", "")},
     )
     try:
@@ -209,8 +210,10 @@ def inspect_nodes(origin, login, uid, text):
     fields = {k: data[k] for k in ("exe", "script", "cwd", "output", "inputs", "dirs")}
     fields['files'] = inputs.validate(data.get('files', []))
     fields["path"] = data["environment"]["PATH"]
+    fields['input_dirs'] = data.get('input_dirs') is True
     for key in ("inputs", "dirs"):
-        if not isinstance(fields[key], list) or len(fields[key]) > 64:
+        limit = 64 + (inputs.MAX_FILES if key == 'inputs' and not fields['input_dirs'] else 0)
+        if not isinstance(fields[key], list) or len(fields[key]) > limit:
             raise ValueError
     for v in (
         [fields[k] for k in ("exe", "script", "cwd", "output", "path")]
@@ -289,9 +292,8 @@ def paths(fields, login, home, node, user, mps=False):
         if script and not (stat.S_ISREG(os.stat(script).st_mode) and os.access(script, os.R_OK)):
             return stage
         stage = "input"
-        for p in fields["inputs"]:
-            if not os.access(p, os.R_OK | (os.X_OK if os.path.isdir(p) else 0)):
-                return stage
+        if not inputs.extra_readable(fields["inputs"], fields.get("input_dirs", False)):
+            return stage
         if mps:
             return "ok"
         stage = "log"

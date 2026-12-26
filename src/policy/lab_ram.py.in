@@ -5,6 +5,7 @@ from pathlib import Path
 
 G = 1024**3
 PRIVATE = Path('/run/lab-private-ram')
+GPU_HOLDS = Path('/run/lab-gpu-holds')
 
 _RE_JOB_DIR = re.compile(r'job_[0-9]+')
 _RE_DISPATCH_COMMENT = re.compile(r'^LAB_OWNER=([a-zA-Z0-9._-]+);LAB_TARGET=([a-zA-Z0-9._-]+);')
@@ -29,6 +30,22 @@ _CPU_REPORT_KEYS = frozenset(
         'shared',
     )
 )
+
+
+def gpu_holds(node):
+    """Share one UUID quarantine policy across planning and native admission.
+
+    Only a later report can release a known hold. Before the first report
+    keep the existing no-file behavior. An unreadable list blocks this node.
+    """
+    try:
+        record = json.loads((GPU_HOLDS / (node + '.json')).read_bytes())
+    except FileNotFoundError:
+        return set()
+    held = record.get('held') if isinstance(record, dict) else None
+    if not isinstance(held, list) or not all(isinstance(u, str) and u for u in held):
+        raise ValueError('Invalid GPU quarantine list')
+    return set(held)
 
 
 def stats(path, legacy=False, oom=None):
@@ -190,7 +207,7 @@ def receive(key, node, token, writer):
     writer(PRIVATE, node + '.json', {'ts': t, 'items': items}, mode=0o600)
     # Publish only the GPU quarantine list from the authenticated node.
     if node in @@NODE_NAMES@@ and '_gpu_holds' in items:
-        dest = Path('/run/lab-gpu-holds')
+        dest = GPU_HOLDS
         dest.mkdir(exist_ok=True, mode=0o755)
         path = dest / (node + '.json')
         try:

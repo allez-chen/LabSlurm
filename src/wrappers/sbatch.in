@@ -117,7 +117,7 @@ def main():
         hdr_part = _find_sbatch_header_partition(script_arg)
         if hdr_part is None and (script_arg or has_wrap):
             new_args = ["-p", ALL_EXACT_PARTS, *new_args]
-        elif "gpu-all" in [x.strip() for x in hdr_part.split(",")]:
+        elif hdr_part and "gpu-all" in [x.strip() for x in hdr_part.split(",")]:
             new_args = ["-p", _rewrite_part_value(hdr_part), *new_args]
 
     os.execv(REAL_SBATCH, [REAL_SBATCH, *new_args])

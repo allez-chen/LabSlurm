@@ -175,7 +175,8 @@ class Forecast(unittest.TestCase):
             live['1']['start'] = 300
             f.record_accuracy(db,live,{'1':dict(entry,start=300,eta=480)},{},330)
             f.record_accuracy(db,{}, {},{'1.300':dict(state='FAILED')},500)
-            with sqlite3.connect(db) as conn:
+            from contextlib import closing
+            with closing(sqlite3.connect(db)) as conn:
                 self.assertEqual(conn.execute('SELECT count(*) FROM samples').fetchone(),(1,))
                 self.assertEqual(conn.execute('SELECT over_pct,under_pct FROM run_summary').fetchone(),(100,0))
                 self.assertEqual(conn.execute('SELECT mae_s,mape_pct,over,under FROM summary').fetchone(),

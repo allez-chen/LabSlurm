@@ -694,9 +694,12 @@ def main():
         "output": args.output or f"slurm-%j-{time.time_ns()}.out",
         "cwd": os.getcwd(),
         "cmd": exec_cmd,
-        "storage_paths": [*out_dirs_abs, *getattr(args, 'required_files', []),
-                          *[os.path.abspath(p.strip()) for p in ((args.extra_dirs or '') + ':'
-                            + os.environ.get('LAB_MPS_EXTRA_DIRS', '')).split(':') if p.strip()]],
+        # Keep the existing ordered list for older controllers. The count separates
+        # required files from extra directories after the explicit output prefix.
+        "required_file_count": len(args.required_files),
+        "storage_paths": [*out_dirs_abs, *args.required_files,
+                          *dict.fromkeys(os.path.abspath(p.strip()) for p in ((args.extra_dirs or '') + ':'
+                            + os.environ.get('LAB_MPS_EXTRA_DIRS', '')).split(':') if p.strip())],
         "sched_mode": sched_mode,
         "use_mps": bool(use_mps),
         "check_nccl": args.check_nccl,

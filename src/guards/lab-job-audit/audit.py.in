@@ -8,6 +8,14 @@ DB = '/var/lib/lab-job-audit/events.sqlite'
 TZ = dt.timezone(dt.timedelta(hours=8))
 KEEP = r'REQUEST_(?:SUSPEND|KILL_JOB\w*|CANCEL_JOB\w*|SIGNAL\w*|JOB_REQUEUE\w*|REQUEUE\w*|UPDATE_JOB\w*|SUBMIT_BATCH_JOB\w*|JOB_NOTIFY\w*|UPDATE_NODE)\b'
 
+# Match only standalone Slurm 25.11 controller query records. Unknown formats,
+# extra diagnostics and records containing another RPC retain the full parser.
+_QUERY = re.compile(
+    r'(?:\[[0-9T:.,+Z -]+\] )?AUDIT_RPCS: \[[^\s\]]+\] '
+    r'msg_type=REQUEST_(?:PARTITION_INFO|JOB_INFO|NODE_INFO) '
+    r'uid=[0-9]+ client=\[[0-9a-fA-F:.%]+\] protocol=[0-9]+'
+)
+
 
 def iso(t):
     return dt.datetime.fromtimestamp(t, TZ).isoformat(timespec='milliseconds')
@@ -28,6 +36,8 @@ def parse(rows):
             m = bytes(m).decode('utf-8','replace')
         if not isinstance(m, str):
             continue
+        if row.get('_SYSTEMD_UNIT') == 'slurmctld.service' and _QUERY.fullmatch(m):
+            continue
         t = int(row['__REALTIME_TIMESTAMP']) / 1e6
         base = dict(
             time=iso(t),
@@ -41,7 +51,7 @@ def parse(rows):
         )
         if row.get('SYSLOG_IDENTIFIER') == 'lab-dispatch-status':
             a = re.fullmatch(
-                r'job=([0-9]+) stage=(binding|identity|cwd|output|command) class=(access|env)', m
+                r'job=([0-9]+) stage=(binding|identity|cwd|output|input|command) class=(access|env)', m
             )
             cg = row.get('_SYSTEMD_CGROUP', '')
             if a and re.search(r'/job_' + a[1] + r'(?:/|$)', cg):

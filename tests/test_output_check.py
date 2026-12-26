@@ -29,6 +29,59 @@ class OutputTests(unittest.TestCase):
                 self.assertFalse(check(prefix + env + ['python', mps]))
         self.assertFalse(check(['env', 'A=1']))
 
+    def test_stdin_sbatch_forwarded_once(self):
+        import io
+        wrapper = runpy.run_path(str(Path(__file__).parent / 'source/sbatch'))
+        with tempfile.TemporaryDirectory() as work:
+            script = Path(work) / 'job.sh'
+            script.write_text('#!/bin/sh\n#SBATCH -p gpu-all\ntrue\n')
+            for args, rewritten in (([], False), (['--time=00:10:00'], False),
+                    (['--wrap', 'true'], True), (['-p', 'gpu-all'], True),
+                    ([str(script)], True)):
+                stdin = io.StringIO(script.read_text())
+                with patch.object(os, 'execv') as forward, patch.dict(os.environ, {}, clear=True), \
+                        patch.object(sys, 'argv', ['sbatch', *args]), patch.object(sys, 'stdin', stdin):
+                    wrapper['main']()
+                    forward.assert_called_once()
+                    self.assertEqual(stdin.tell(), 0)
+                    actual = forward.call_args.args[1][1:]
+                    if rewritten:
+                        self.assertEqual(actual[:2], ['-p',wrapper['ALL_EXACT_PARTS']])
+                    else:
+                        self.assertEqual(actual, args)
+
+    def test_colon_output_acl_scope_and_route(self):
+        import lab_output as route
+        import lab_storage_gate as gate
+        client = runpy.run_path(str(Path(__file__).parent / 'source/lab-storage-client.py'))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(route,'SHARED',Path(tmp)), \
+                patch.object(os,'geteuid',return_value=1103), patch.object(os.path,'ismount',return_value=True), \
+                patch.object(route,'order',return_value=['p_5090']), patch.object(gate,'verify_routes'):
+            client['targets'].__globals__.update(ROOTS={tmp:'p_5090'}, cache_scopes=lambda _:None)
+            paths = [str(Path(tmp)/'alice/runs'/leaf) for leaf in ('run','08:10:00')]
+            for i, dirs in enumerate((paths, paths[::-1])):
+                for mode in ('--explicit-only', '--local-first'):
+                    cmd = [route.LAUNCH,mode,'--out-dir',dirs[0],'--out-dir',dirs[1],'--']
+                    inner = ['env','LAB_OUTPUT_PARENTS_V1='+json.dumps(dirs)]
+                    if i:
+                        inner.append('LAB_MPS_OUT_DIR='+tmp)
+                    routed=[]
+                    with patch.dict(os.environ,{},clear=True):
+                        result,_ = route.prepare(cmd+inner+[route.MPS,'python'],tmp+'/log','alice',
+                            'gpua','42',{},str,routed=routed,shared_home=False)
+                        env = dict(x.split('=',1) for x in result[1:result.index(route.MPS)])
+                        self.assertEqual(json.loads(env['LAB_MPS_OUTPUTS_JSON']),[paths[1]])
+                        self.assertEqual(env['LAB_MPS_EXTRA_DIRS'],paths[0])
+                        self.assertEqual(json.loads(env['LAB_OUTPUT_PARENTS_V1']),dirs)
+                        self.assertEqual(routed[-2:],dirs)
+                        os.environ.update(env)
+                        scopes = client['targets']([])['p_5090','alice']
+                        for leaf in ('run','08:10:00'):
+                            self.assertIn(('dest','runs/'+leaf),scopes)
+                        ordinary,_ = route.prepare(cmd+['python'],tmp+'/log','alice','gpua',
+                            '42',{},str,shared_home=False)
+                        self.assertEqual(ordinary,['python'])
+
     def test_readonly_and_cleanup(self):
         with tempfile.TemporaryDirectory() as td:
             with patch.object(out, 'check_directory', side_effect=AssertionError('read-only')):

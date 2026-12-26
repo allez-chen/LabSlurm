@@ -485,7 +485,10 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
     import lab_storage_gate as gate
     try:
         storage = sorted(gate.dependencies(req))
-    except (ValueError, TypeError, KeyError):
+        if 'required_file_count' in req:
+            import lab_input_check
+            lab_input_check.manifest(req)
+    except (ValueError, TypeError, KeyError, IndexError):
         sys.stderr.write('Invalid storage manifest. No submission.\n')
         return 1
     payload = {
@@ -507,6 +510,8 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
         "cwd": str(req.get("cwd", "") or ""),
         "cmd": cmd,
     }
+    if 'required_file_count' in req:
+        payload['required_file_count'] = req['required_file_count']
     if len(req_nodes) == 1:
         n0 = req_nodes[0]
         payload["node"] = n0

@@ -133,15 +133,9 @@ def duration(value):
 
 
 def candidates(body, nodes, mps_nodes, preview):
-    prefix, env, cmd = edit.unwrap(body['cmd'])
-    flags = dict(x.split('=', 1) for x in env)
+    prefix, _, cmd = edit.unwrap(body['cmd'])
     dirs = [prefix[i + 1] for i, v in enumerate(prefix) if v == '--out-dir']
-    inputs = [
-        v
-        for k in ('LAB_MPS_EXTRA_DIRS', 'LAB_MPS_SHARED_READ')
-        for v in flags.get(k, '').split(':')
-        if v
-    ]
+    files, inputs, typed = lab_input_check.manifest(body)
     orig = body['origin']
     check = dict(
         nodes=nodes,
@@ -153,7 +147,8 @@ def candidates(body, nodes, mps_nodes, preview):
         output=body['output'],
         inputs=inputs,
         dirs=dirs,
-        files=json.loads(flags.get(lab_input_check.MARKER, '[]')),
+        files=files,
+        input_dirs=typed,
         environment={'PATH': body['environment'].get('PATH', '')},
     )
     results = lab_candidate.inspect_nodes(orig['node'], orig['user'], orig['uid'], json.dumps(check))

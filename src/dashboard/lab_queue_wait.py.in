@@ -356,6 +356,11 @@ def whole_note(job, targets_by_node, now=None):
                 if row["phase"] == 2:
                     ids = "、".join(map(str, sorted(devices)))
                     note = f"{n} · 正在为此作业留出 GPU {ids}，不抢占在跑任务，短作业可按预测回填"
+                    missed = row.get("misses", 0)
+                    if row.get("protected_until", 0) > now:
+                        note = f"{n} · 已错失两次整卡，优先为此作业留出 GPU {ids}，仍须通过实时资源检查"
+                    elif missed in (1, 2):
+                        note += f"。已确认错失 {missed} 次整卡"
                     until = row.get("retry_until", 0)
                     if type(until) is int and until > now:
                         note += "。同卡失败重试预留至 " + time.strftime("%H:%M:%S", time.localtime(until))

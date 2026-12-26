@@ -178,6 +178,7 @@ def advance(state, live, ram, done, now):
 
 def shadow(now, report, traces, queue, gpu, alloc, reserve=4096):
     import lab_plan
+    from lab_ram import gpu_holds
     rows = []
     for node, packet in gpu.items():
         if node not in lab_plan.HARDWARE:
@@ -187,7 +188,13 @@ def shadow(now, report, traces, queue, gpu, alloc, reserve=4096):
             continue
         if not -3 <= now - packet.get('data_timestamp', 0) <= 45:
             continue
+        try:
+            isolated = gpu_holds(node)
+        except (OSError, ValueError):
+            continue
         for g in packet['gpus']:
+            if g.get('uuid') in isolated:
+                continue
             slot = alloc.get((node, int(g['slurm_idx'])), {})
             members = sorted(str(x['id']) for x in slot.get('user_jobs', []))
             if not members or slot.get('exclusive') or slot.get('hold_jids'):
@@ -206,13 +213,19 @@ def shadow(now, report, traces, queue, gpu, alloc, reserve=4096):
             if not committed:
                 continue
             resident = [report['active'].get(j, {}) for j in members]
+            # Only the replay arithmetic is shared across equal-width requests.
+            # Never share admission reasons, candidate history, cards or ticks.
+            by_width = {}
+            trace_used = [used for _, used in series]
             for request in queue:
                 if request.get('gpus',1) != 1 or node not in request['nodes'] or not request['width'] or not request['priority']:
                     continue
                 incoming = request['width'] * 4096
                 if incoming >= total or committed + incoming <= slots * 4096:
                     continue
-                test = replay([v for _, v in series], total, incoming, reserve)
+                if incoming not in by_width:
+                    by_width[incoming] = replay(trace_used, total, incoming, reserve)
+                test = by_width[incoming]
                 notes = []
                 if test['unsafe_samples']:
                     notes.append('capacity')

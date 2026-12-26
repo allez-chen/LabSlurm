@@ -192,3 +192,100 @@ class Stability(unittest.TestCase):
             wsrep_local_state_uuid="2b",
         ).items():
             self.assertFalse(ready(**{k: v}))
+
+
+class BillingHandoff(unittest.TestCase):
+    """Use the real billing writer against private temporary SQLite files."""
+
+    def setUp(self):
+        import lab_handoff_accounts
+        import lab_controller_runtime
+
+        with patch.dict(sys.modules, lab_billing_identity=SimpleNamespace()):
+            import lab_billing
+        self.billing = lab_billing
+        self.ledger = lab_handoff_accounts
+        self.runtime = lab_controller_runtime
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.a, self.b = Path(tmp.name) / "a", Path(tmp.name) / "b"
+        swap = patch.object(self.ledger, 'BASE', self.a)
+        swap.start()
+        self.addCleanup(swap.stop)
+        self.tick(self.a, 100)
+        self.tick(self.b, 90)
+
+    def tick(self, root, ts):
+        data = dict(ts=ts, jobs={}, pools={}, pending=0, missing=[])
+        self.billing.update(data, {}, {"normal": 1.0}, root, apply=False)
+
+    def test_preflight_and_round_trip(self):
+        db = self.a / "usage.db"
+        self.assertEqual(db.read_bytes()[18:20], b"\x02\x02")
+        self.assertFalse((self.a / "usage.db-wal").exists())
+        self.assertEqual(self.runtime.ready_accounting(), 100)
+        payload = self.ledger.pack()
+        self.assertEqual(db.read_bytes()[18:20], b"\x02\x02")
+        self.ledger.BASE = self.b
+        receipt = self.ledger.install(payload)
+        self.assertTrue(receipt["changed"])
+        self.assertEqual(self.ledger._inspect(self.b / receipt['backup'])[0]['ts'], 90)
+        self.assertEqual(self.ledger.pack(), payload)
+        self.assertFalse(self.ledger.install(payload)["changed"])
+        self.tick(self.b, 130)
+        self.assertEqual((self.b / "usage.db").read_bytes()[18:20], b"\x02\x02")
+        with self.assertRaisesRegex(ValueError, "older"):
+            self.ledger.install(payload)
+        incoming = self.ledger.pack()
+        self.ledger.BASE = self.a
+        self.assertTrue(self.ledger.install(incoming)["changed"])
+        self.assertEqual(self.ledger.pack(), incoming)
+        self.tick(self.a, 160)
+        self.assertEqual(self.runtime.ready_accounting(), 160)
+
+    def test_committed_wal_and_busy_receiver(self):
+        import sqlite3
+        from contextlib import closing
+
+        with closing(self.billing.connect(self.a)) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT * FROM state').fetchall()
+            self.tick(self.a, 120)
+            self.assertGreater((self.a / "usage.db-wal").stat().st_size, 0)
+            self.assertEqual(self.runtime.ready_accounting(), 120)
+            payload = self.ledger.pack()
+            self.assertEqual(payload['billing_ts'], 120)
+        self.ledger.BASE = self.b
+        with closing(self.billing.connect(self.b)) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT * FROM state').fetchall()
+            self.tick(self.b, 110)
+            with self.assertRaises(sqlite3.OperationalError):
+                self.ledger.install(payload)
+            self.assertEqual(self.runtime.ready_accounting(), 110)
+        receipt = self.ledger.install(payload)
+        self.assertEqual(self.ledger._inspect(self.b / receipt['backup'])[0]['ts'], 110)
+        self.assertEqual(self.ledger.pack(), payload)
+
+    def test_interrupted_publication_and_preflight_guards(self):
+        import os
+
+        payload = self.ledger.pack()
+        self.ledger.BASE = self.b
+        replace = os.replace
+
+        def interrupt(src, dst):
+            if dst == self.b / 'latest.json':
+                raise OSError("simulated interruption")
+            replace(src, dst)
+
+        with patch.object(self.ledger.os, 'replace', side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, 'interruption'):
+                self.ledger.install(payload)
+        with self.assertRaisesRegex(RuntimeError, 'ledger changing'):
+            self.runtime.ready_accounting()
+        self.assertTrue(self.ledger.install(payload)['changed'])
+        self.assertEqual(self.ledger.pack(), payload)
+        (self.b / "usage.db-wal").symlink_to(self.b / 'missing')
+        with self.assertRaisesRegex(ValueError, "sidecar"):
+            self.runtime.ready_accounting()

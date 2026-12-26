@@ -176,6 +176,29 @@ class Recovery(unittest.TestCase):
             lookup.return_value=NS(gr_mem=['other'])
             self.assertRaises(ValueError,check,[row])
 
+    def test_separate_orphan_review_and_cache_failures(self):
+        import io, contextlib
+        g=self.guard()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            cg, var, tmp = [root/k for k in ('cg','var','tmp')]
+            for directory in (cg,var,tmp):
+                directory.mkdir()
+            for item in [var/'lab-log-23-old',tmp/'lab-cache-51-old']:
+                item.mkdir(mode=0o700)
+                os.utime(item,(1,1))
+            with patch.object(g,'_valid_cache_owner',return_value=True), \
+                    patch.object(g,'_run_as_owner',side_effect=[None,False]), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                with self.assertRaisesRegex(RuntimeError,'incomplete orphan recovery'):
+                    g.cleanup_orphans(NODE,now=NOW,cg_root=cg,roots=(var,tmp))
+            summary = json.loads(output.getvalue().splitlines()[-1])
+            self.assertEqual(summary,dict(logs_review=1,logs_failed=0,caches_failed=1,
+                                          logs_recovered=0,caches_removed=0,retained=2))
+            self.assertTrue((var/'lab-log-23-old').exists())
+            self.assertTrue((tmp/'lab-cache-51-old').exists())
+            self.assertEqual(g.error_label(PermissionError(13, 'private')), 'EACCES')
+
     def test_wrong_spool_owner_keeps_source(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)

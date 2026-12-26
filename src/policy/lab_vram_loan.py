@@ -17,6 +17,8 @@ COOLDOWN = 60
 EXPIRED = re.compile(r'lv-expired:([1-9][0-9]{0,8}):([0-9]{10}):([0-9]{10})')
 BOOST = -20000
 HARD_FREE = 100 * 1024**2
+PEAK_MAX_AGE = 60
+PEAK_FILE = Path('/run/lab-vram-peaks/peak.json')
 
 
 def run(*args):
@@ -111,11 +113,11 @@ def remember(frames):
     import fcntl
     import tempfile
 
-    directory = Path('/run/lab-vram-peaks')
+    directory = PEAK_FILE.parent
     directory.mkdir(mode=0o700, exist_ok=True)
     with (directory / 'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        dest = directory / 'peak.json'
+        dest = PEAK_FILE
         prior = json.loads(dest.read_text()) if dest.exists() else {}
         book = peak_book(frames, int(time.time()), prior)
         with tempfile.NamedTemporaryFile(mode='w', dir=directory, delete=False) as out:
@@ -124,11 +126,46 @@ def remember(frames):
         return book
 
 
-def over_budget(j, grant, peaks):
-    # The privileged tag carries the original shard count before lending.
-    # Do not compare to raw --vram or to the reduced physical allocation.
-    record = peaks.get(j)
-    return bool(record and record[0] >= grant['submit'] - 3 and record[1] >= grant['submit'] - 3 and record[2] > grant['width'] * 4096)
+def valid_peak(record):
+    return (isinstance(record, (tuple, list)) and len(record) == 3
+            and all(type(x) is int and x > 0 for x in record)
+            and record[0] <= record[1])
+
+
+def guard_peaks(frames, now):
+    """Merge recent and immediate samples in memory. The guard has a read-only /run."""
+    try:
+        prior = json.loads(PEAK_FILE.read_bytes())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(prior, dict):
+        return {}
+    # A short sample cannot replace lost history or refresh a stale ledger.
+    # The writer publishes complete snapshots by atomic rename.
+    known = {j: v for j, v in prior.items()
+             if valid_peak(v) and 0 <= now - v[1] <= PEAK_MAX_AGE}
+    merged = peak_book(frames, now, known)
+    return {j: merged[j] for j in known}
+
+
+def measured_peak(j, grant, peaks, *, at=None, started=None):
+    """A missing, stale or recycled measurement is not proof of a below-limit run."""
+    record = peaks.get(j) if isinstance(peaks, dict) else None
+    if not valid_peak(record):
+        return None
+    first, last, peak = record
+    if first < max(grant['submit'], started or 0) - 3:
+        return None
+    # Match the final minute of the run, not the time a delayed diagnostic arrived.
+    if at is not None and not -3 <= at - last <= PEAK_MAX_AGE:
+        return None
+    return peak
+
+
+def over_budget(j, grant, peaks, **window):
+    # Use the original shard budget, not the reduced physical allocation.
+    peak = measured_peak(j, grant, peaks, **window)
+    return None if peak is None else peak > grant['width'] * 4096
 
 
 def restore_partitions(pending, j, tag, loan):
@@ -179,7 +216,7 @@ def recover(j, st, restarts, tag, loan, now, events, packet=None, pending=None):
         if not packet or packet.get('ts', 0) < end:
             return
         peaks = packet.get('items', {}).get('_vram_peaks', {})
-        if over_budget(j, loan, peaks):
+        if over_budget(j, loan, peaks, at=end, started=int(match[1])) is not False:
             return
         if tokens().get(j) == (st, restarts, tag):
             run('scontrol', 'requeuehold', j)
@@ -382,8 +419,8 @@ def control(uuid, command):
 
 def _borrower_rank(item, peaks):
     _, _, j, loan = item
-    over = over_budget(j, loan, peaks)
-    peak_mib = (peaks.get(j) or [0, 0, 0])[2] if isinstance(peaks, dict) else 0
+    peak_mib = measured_peak(j, loan, peaks) or 0
+    over = peak_mib > loan['width'] * 4096
     return (over, loan['borrowed'], peak_mib, loan['submit'], int(j))
 
 
@@ -434,7 +471,7 @@ def protect(
     if len(matched) > 1:
         try:
             peaks = measure() if measure else {}
-        except (OSError, TypeError, ValueError, KeyError):
+        except (OSError, TypeError, ValueError, KeyError, IndexError, AttributeError):
             peaks = {}
         matched.sort(key=lambda item: _borrower_rank(item, peaks), reverse=True)
 
@@ -450,10 +487,12 @@ def protect(
     try:
         if peaks is None:
             peaks = measure() if measure else {}
-        retry = not over_budget(j, loan, peaks)
-    except (OSError, TypeError, ValueError, KeyError):
-        logging.exception('Missing peak evidence for loan JobId=%s', j)
-        retry = True
+        over = over_budget(j, loan, peaks, at=time.time())
+    except (OSError, TypeError, ValueError, KeyError, IndexError, AttributeError):
+        over = None
+    if over is None:
+        logging.warning('Unverified VRAM peak JobId=%s: reclaim without automatic retry', j)
+    retry = over is False
     if snapshot().get(j) != candidates[j] or free_bytes() > HARD_FREE or client_job(int(pid)) != j:
         return
     logging.warning('VRAM pressure <=100 MiB: reclaim loan JobId=%s retry=%s', j, retry)
@@ -540,7 +579,7 @@ def watch(node):
                         current = sample(lib, handle, (Process * 1024)())
                         if current:
                             frames.append([int(time.time()), {uuid: current}])
-                        return remember(frames)
+                        return guard_peaks(frames, int(time.time()))
 
                     protect(
                         node,

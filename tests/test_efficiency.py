@@ -126,3 +126,68 @@ class Efficiency(unittest.TestCase):
         self.assertFalse(replay()['backfill'])
         cards['a', 1]['physical'] = 0
         self.assertFalse(replay()['multi'][0]['physical'])
+
+    def test_gpu_holds_matches_feed(self):
+        import lab_ram
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp, patch.object(lab_ram,'GPU_HOLDS',Path(tmp)):
+            self.assertEqual(feed.gpu_holds('gpua'),set())
+            file=Path(tmp)/'gpua.json'
+            file.write_text('{"ts": 1, "held": ["card-a"]}')
+            self.assertEqual(feed.gpu_holds('gpua'),{'card-a'})
+            self.assertFalse(feed.gpu_holds('gpub'))
+            g=dict(uuid='card-a',slurm_idx=0,legacy_pids=[],slurm_pids=[],mem_free_mib=32000,
+                   mem_total_mib=32600,util_gpu=0,power_w=30,power_limit_w=500)
+            self.assertEqual(feed.card(g,{},False,feed.gpu_holds('gpua'))[3],-1)
+            file.write_text('{"ts":2, "held":[]}')
+            self.assertEqual(feed.card(g,{},False,feed.gpu_holds('gpua'))[3],0)
+            for bad in ('invalid','{}','null','{"held":"card-a"}','{"held":[3]}'):
+                file.write_text(bad)
+                with self.assertRaises(ValueError):
+                    feed.gpu_holds('gpua')
+
+    def test_accounting_outage_keeps_planning_and_recovery(self):
+        from unittest.mock import patch,Mock
+        import subprocess, datetime, json
+        spec = importlib.util.spec_from_file_location('learn', SRC/'lab-auto-learn.py')
+        learn = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(learn)
+        now = 1700002000
+        submitted=now-500
+        prior=dict(start=submitted,acct='u_a',first=submitted,last=now,key='key',peak=2,req=4,
+                   ram_n=10,ram_ts=now,solo=[],groups={},samples=0)
+        iso=lambda t: datetime.datetime.fromtimestamp(t).isoformat()
+        done=f'7|COMPLETED|{iso(submitted)}|500|u_a|{iso(now)}'
+        pending,obs,forecast = Mock(),Mock(),Mock()
+        pending.pending.return_value=[]
+        forecast.track.return_value={}
+        forecast.prepare.return_value={}
+        obs.collect.return_value={}
+        obs.durations.return_value={'profiles':{}}
+        import lab_vram_loan
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules,lab_pending=pending,
+                lab_observations=obs,lab_forecast=forecast,lab_efficiency=Mock()), \
+                patch.object(lab_vram_loan,'dispatch') as dispatch, \
+                patch.object(learn,'ROOT',Path(tmp)),patch.object(learn,'OFFERS',Path(tmp)), \
+                patch.object(learn,'NODES',[]),patch.object(learn,'queue_snapshot',return_value=({}, {}, '')), \
+                patch.object(learn,'query_slurm_gres_allocations',return_value={}), \
+                patch.object(learn,'call',side_effect=[subprocess.TimeoutExpired('sacct',3),
+                    subprocess.CalledProcessError(1,'sacct'), [done]]) as call, \
+                patch.object(learn.time,'time') as clock:
+            learn.save(Path(tmp)/'history.json',{'active':{'7':prior}})
+            learn.save(Path(tmp)/'eta-calibration.json',{'ts':now})
+            for count,offset in enumerate((0,12,24,36),start=1):
+                clock.return_value=now+offset
+                learn.main()
+                data=json.loads((Path(tmp)/'history.json').read_bytes())
+                self.assertEqual(pending.tick.call_count,count)
+                self.assertEqual(dispatch.call_count,count)
+                self.assertEqual(call.call_count, (1,2,2,3)[count-1])
+                if offset<36:
+                    self.assertIn(f'7.{submitted}',data['retiring'])
+                    self.assertFalse(data['past'])
+                    obs.durations.assert_not_called()
+            self.assertEqual(list(data['past']),[f'7_{submitted}'])
+            self.assertFalse(data['retiring'])
+            self.assertNotIn('accounting_retry',data)
+            obs.durations.assert_called_once()

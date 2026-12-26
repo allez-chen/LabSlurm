@@ -1,6 +1,7 @@
 """Pure telemetry/replay fixtures. Never access CUDA or the live controller."""
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'source'))
@@ -87,17 +88,18 @@ class RealLoans(unittest.TestCase):
         self.jobs = {'27': ('R', 0, self.tag), '31': ('R', 0, '(null)')}
         self.calls = []
 
-    def protect(self, free, jobs=None, peak=12288):
+    def protect(self, free, jobs=None, peak=12288, measure=None):
         def ctl(uuid, command):
             if command.startswith('terminate_client'):
                 self.calls.append(command)
                 return []
             return ['5'] if command == 'get_server_list' else ['41', '42']
-        return self.loan.protect('gpua', 'GPU', lambda: free,
-                                 lambda pid: {41:'31', 42:'27'}[pid],
-                                 lambda: self.jobs if jobs is None else jobs, ctl,
-                                 lambda *args: self.calls.append(args),
-                                 lambda: {'27': [1700000105, 1700000115, peak]})
+        sample = measure or (lambda: {'27': [1700000105, 1700000115, peak]})
+        with patch.object(self.loan.time, 'time', return_value=1700000116):
+            return self.loan.protect('gpua', 'GPU', lambda: free,
+                                     lambda pid: {41:'31', 42:'27'}[pid],
+                                     lambda: self.jobs if jobs is None else jobs, ctl,
+                                     lambda *args: self.calls.append(args), sample)
 
     def test_only_extra_at_threshold(self):
         self.protect(100*1024**2+1)
@@ -108,6 +110,70 @@ class RealLoans(unittest.TestCase):
         self.assertEqual(self.protect(100*1024**2), '27')
         self.assertEqual(self.calls, ['terminate_client 5 42',
                                      ('scontrol','requeuehold','incomplete','27')])
+
+    def test_missing_or_old_peak_never_authorizes_retry(self):
+        loan = self.loan
+        grant = loan.parse('27', self.tag)
+        events = [('27', 1700002000, 'diag:1700000120:gpu_oom')]
+        with patch.object(loan, 'tokens', return_value={'27': ('F', 0, self.tag)}), \
+                patch.object(loan, 'run') as rpc:
+            for peaks in ({}, None, {'27': []}, {'27': [1700000120,1700001939,4096]},
+                          {'27': [1700000001,1700001999,4096]}, {'27': [1700000120,1700002004,4096]},
+                          {'27': [1700000120,1700001999,0]}, {'27': [1700000120,1700001999,True]}):
+                packet = dict(ts=1700002001,items={'_vram_peaks':peaks})
+                loan.recover('27','F',0,self.tag,grant,1700002001,events,packet)
+                rpc.assert_not_called()
+            # A later valid report can still reconcile the same failure.
+            packet['items']['_vram_peaks'] = {'27':[1700000120,1700001940,12288]}
+            loan.recover('27','F',0,self.tag,grant,1700002100,events,packet)
+            rpc.assert_called_once_with('scontrol','requeuehold','27')
+
+    def test_guard_reads_prior_and_merges_without_writes(self):
+        import tempfile, json
+        loan = self.loan
+        now = 1700000116
+        def frame(t, value):
+            return [t, {'GPU':[32000,21000,{'27':[value,1], '31':[20,1]}]}]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(loan,'PEAK_FILE',Path(tmp)/'peak.json'):
+            # A telemetry write retains earlier maximum even when both local samples are lower.
+            with patch.object(loan.time,'time',return_value=now-10):
+                loan.remember([frame(now-20,12289)])
+            prior=loan.PEAK_FILE.read_bytes()
+            with patch.object(loan,'remember',side_effect=AssertionError('guard cannot write')), \
+                    patch.object(loan.os,'replace',side_effect=AssertionError('read-only')):
+                book=loan.guard_peaks([frame(now-3,99),frame(now,100)],now)
+                self.assertEqual(book['27'],[now-20,now,12289])
+                self.assertEqual(loan.guard_peaks([frame(now-3,15000),frame(now,100)],now)['27'][2],15000)
+                self.assertEqual(loan.guard_peaks([frame(now-3,99),frame(now,16000)],now)['27'][2],16000)
+                self.assertEqual(loan.PEAK_FILE.read_bytes(),prior)
+            loan.PEAK_FILE.write_text(json.dumps({'27':[now-20,now-10,12000]}))
+            self.assertEqual(self.protect(0,measure=lambda: loan.guard_peaks([frame(now,99)],now)), '27')
+            self.assertEqual(self.calls[-1], ('scontrol','requeuehold','incomplete','27'))
+            self.assertNotIn('31',loan.guard_peaks([frame(now,99)],now))
+
+    def test_guard_does_not_replace_unknown_or_stale_prior(self):
+        import tempfile, json
+        loan = self.loan
+        now = 1700000116
+        frames = [[now, {'GPU':[32000,21000,{'27':[100,1]}]}]]
+        with tempfile.TemporaryDirectory() as tmp, patch.object(loan,'PEAK_FILE',Path(tmp)/'peak.json'):
+            self.assertEqual(loan.guard_peaks(frames,now),{})
+            self.assertFalse(list(Path(tmp).iterdir()))
+            for prior in ('bad', '[]', '{}', '{"27":null}',
+                          json.dumps({'27':[now-100,now-61,12289]}),
+                          json.dumps({'27':[now-100,now+1,12289]})):
+                loan.PEAK_FILE.write_text(prior)
+                self.assertEqual(loan.guard_peaks(frames,now),{})
+            with patch.object(Path,'read_bytes',side_effect=PermissionError):
+                self.assertEqual(loan.guard_peaks(frames,now),{})
+
+    def test_pressure_reclaim_without_peak(self):
+        def unavailable():
+            raise OSError('probe unavailable')
+        for measure in (unavailable, lambda: {}, lambda: {'27':[1700000001,1700000010,4096]}):
+            self.calls.clear()
+            self.assertEqual(self.protect(0, measure=measure), '27')
+            self.assertEqual(self.calls, ['terminate_client 5 42', ('scancel','--state=RUNNING','27')])
 
     def test_token_requires_matching_alloc(self):
         from unittest.mock import patch
@@ -286,6 +352,29 @@ class RealLoans(unittest.TestCase):
         alloc[('gpua',2)]['used_shards']=8
         result=v.shadow(now,report,trace,queue,gpu,alloc)
         self.assertEqual(result['comparison']['2']['feasible_width'],0)
+
+    def test_replay_cache_is_per_card_width_and_tick(self):
+        report=dict(active={'31':dict(start=1,clients=1)},profiles={'bad.gpua.1':dict(oom=True)})
+        cards=[dict(uuid=u,index=i,slurm_idx=i,mem_total_mib=32607,slurm_pids=[dict(type='M')])
+               for i,u in enumerate(('a','b'))]
+        gpu={'gpua':dict(probe_ok=True,apps_query_ok=True,data_timestamp=400,gpus=cards)}
+        alloc={('gpua',i):dict(user_jobs=[dict(id='31')],used_shards=7) for i in range(2)}
+        queue=[dict(id=str(i),width=w,priority=4,nodes=['gpua'],mps=1,key=k)
+               for i,(w,k) in enumerate(((2,'good'),(2,'bad'),(3,'good')),start=1)]
+        trace={'a':[[400,9000,['31']]],'b':[[400,11000,['31']]]}
+        with patch('lab_ram.gpu_holds',return_value=set()) as holds, patch.object(v,'replay',wraps=v.replay) as replay:
+            rows=v.shadow(400,report,trace,queue,gpu,alloc)['rows']
+            self.assertEqual(replay.call_count,4)
+            self.assertEqual([r['peak'] for r in rows],[9000]*3+[11000]*3)
+            self.assertNotIn('candidate_oom',rows[0]['reasons'])
+            self.assertIn('candidate_oom',rows[1]['reasons'])
+            trace['a'][0][1]=10000
+            holds.return_value={'b'}
+            rows=v.shadow(401,report,trace,queue,gpu,alloc)['rows']
+            self.assertEqual(replay.call_count,6)
+            self.assertEqual([r['peak'] for r in rows],[10000]*3)
+            holds.side_effect=ValueError('bad hold')
+            self.assertFalse(v.shadow(401,report,trace,queue,gpu,alloc)['rows'])
 
     def test_two_shard_recovery_billing_and_identity(self):
         import lab_billing as billing

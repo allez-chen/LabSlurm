@@ -5,6 +5,7 @@ from pathlib import Path
 
 sys.path.insert(0, '/opt/lab-slurm/bin')
 import lab_drain
+from lab_ram import gpu_holds
 from lab_auto import signature
 from lab_gpu_admit import blocked as legacy_blocked
 from lab_slurm_gres import query_slurm_gres_allocations
@@ -434,10 +435,7 @@ def main():
             ):
                 raise ValueError('stale/invalid GPU samples')
             blocked = not lab_drain.placement_ready(d, n, now)
-            try:
-                held = set(json.loads((Path('/run/lab-gpu-holds') / (n + '.json')).read_text())['held'])
-            except FileNotFoundError:
-                held = set()
+            held = gpu_holds(n)
             rows = sorted(
                 card(g, alloc.get((n, int(g['slurm_idx'])), {}), blocked, held)
                 for g in d['gpus']

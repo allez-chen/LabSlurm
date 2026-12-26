@@ -297,7 +297,8 @@ def prepare(cmd, log, owner, node, job, restored, expand, *, instance=None, rout
             continue
         if v:
             primary[raw] = v
-            if ':' not in v[1] and v[1] not in destinations:
+            # Preserve every resolved target for route checks and JSON ACL scopes.
+            if v[1] not in destinations:
                 destinations.append(v[1])
     root = None
     # Only the synthetic log tree is optional. Explicit output paths and

@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Local disk policy and orphaned job-cache janitor. Changes require --apply or --cleanup. Units are decimal GB."""
 import argparse
+import errno
 import grp
 import sys
 import json
@@ -142,7 +143,24 @@ def mps_binding(node, jid, entry, st):
     return recovery_binding(node, jid, born or int(st.st_ctime), st.st_gid, rows, users, billing)
 
 
+# --recover exits 78 only for verified retention decisions, never for I/O errors.
+REVIEW_EXIT = 78
+
+
+def error_label(exc):
+    if isinstance(exc, OSError):
+        return errno.errorcode.get(exc.errno, 'io_error')
+    if isinstance(exc, subprocess.TimeoutExpired):
+        return 'timeout'
+    if isinstance(exc, subprocess.CalledProcessError):
+        return 'worker_exit_' + str(exc.returncode)
+    if isinstance(exc, KeyError):
+        return 'missing_identity'
+    return type(exc).__name__
+
+
 def _run_as_owner(uid, gid, fn, *, binding=None):
+    """True on success, None for retained logs awaiting review, False for failure."""
     if os.geteuid() != 0:
         if os.geteuid() == uid:
             fn()
@@ -170,9 +188,13 @@ def _run_as_owner(uid, gid, fn, *, binding=None):
             fn()
             os._exit(0)
         except BaseException as exc:
-            print('orphan retained', type(exc).__name__, flush=True)
+            if isinstance(exc, subprocess.CalledProcessError) and exc.returncode == REVIEW_EXIT:
+                os._exit(REVIEW_EXIT)
+            print('orphan worker failed', error_label(exc), flush=True)
             os._exit(1)
     _, status = os.waitpid(pid, 0)
+    if os.WIFEXITED(status) and os.WEXITSTATUS(status) == REVIEW_EXIT:
+        return None
     return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
 
 
@@ -182,7 +204,12 @@ def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, 
     active = active_local_jobs(cg_root)
     if active is None:
         raise RuntimeError("cannot verify active job cgroups")
-    failures = 0
+    retained = dict(logs_review=0, logs_failed=0, caches_failed=0)
+
+    def keep(category, job, reason):
+        retained[category] += 1
+        print(json.dumps(dict(kind=category, job=job, reason=reason)), flush=True)
+
     if roots is None:
         # An incomplete Slurm view must never be interpreted as an empty host.
         queue = subprocess.check_output(
@@ -233,9 +260,8 @@ def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, 
             if st.st_uid == MPS_UID and recover_fn is None:
                 try:
                     kwargs["binding"] = mps_binding(node, m[1], entry, st)
-                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-                    failures += 1
-                    print("MPS spool retained: unverified binding", m[1], flush=True)
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                    keep('logs_failed', m[1], 'binding_' + error_label(exc))
                     continue
 
             def _do_recover(target=entry, before=st, jid=m[1]):
@@ -249,16 +275,18 @@ def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, 
                     subprocess.run(
                         args,
                         check=True,
-                        stdout=subprocess.DEVNULL,
+                        # The recovery CLI emits only a reason histogram on stdout.
                         stderr=subprocess.DEVNULL,
                         timeout=30,
                     )
 
-            if _run_as_owner(st.st_uid, st.st_gid, _do_recover, **kwargs):
+            result = _run_as_owner(st.st_uid, st.st_gid, _do_recover, **kwargs)
+            if result:
                 recovered += 1
+            elif result is None:
+                keep('logs_review', m[1], 'manual_review')
             else:
-                print("spool retained: verification incomplete", m[1], flush=True)
-                failures += 1
+                keep('logs_failed', m[1], 'recovery_failed')
 
     candidates = []
     if tmp_dir.is_dir() and not tmp_dir.is_symlink():
@@ -306,17 +334,17 @@ def cleanup_orphans(node, now=None, cg_root=Path("/sys/fs/cgroup"), roots=None, 
         if st.st_uid == MPS_UID and entry.parent != tmp_dir:
             try:
                 kwargs['binding'] = mps_binding(node, jid, entry, st)
-            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-                failures += 1
-                print("MPS cache retained: unverified binding", jid, flush=True)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+                keep('caches_failed', jid, 'binding_' + error_label(exc))
                 continue
         if _run_as_owner(st.st_uid, st.st_gid, remove_cache, **kwargs):
             removed += 1
         else:
-            failures += 1
-    counts = {"logs_recovered": recovered, "caches_removed": removed}
-    if failures:
-        print(json.dumps(dict(counts, retained=failures)), flush=True)
+            keep('caches_failed', jid, 'mps_home' if entry.parent != tmp_dir else 'tmp_cache')
+    counts = dict(logs_recovered=recovered, caches_removed=removed, retained=sum(retained.values()),
+                  **retained)
+    if counts['retained']:
+        print(json.dumps(counts), flush=True)
         raise RuntimeError("incomplete orphan recovery")
     return counts
 

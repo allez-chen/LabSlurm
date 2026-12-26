@@ -136,7 +136,7 @@ if __name__ == '__main__':
     stage = 'setup'
     note(stage)
     try:
-        if 'LAB_INPUT_FILES_V1' in os.environ:
+        if 'LAB_INPUT_FILES_V1' in os.environ or 'LAB_INPUT_DIRS_V1' in os.environ:
             import lab_input_check
 
             try:

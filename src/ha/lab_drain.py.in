@@ -127,7 +127,7 @@ def _run(*args, timeout=3):
     )
 
 
-def read_nodes():
+def read_nodes(*, free=None):
     """Read one live, unfiltered Slurm snapshot, without trusting user variables."""
     result = _run(SCONTROL, "show", "nodes", "-o", timeout=5)
     if result.returncode:
@@ -145,6 +145,13 @@ def read_nodes():
         # which append them, while retaining multiword human reasons.
         reason = re.split(r"\s+[A-Za-z][A-Za-z0-9_]*=", reason, maxsplit=1)[0]
         rows[name[1]] = (_flags(state[1]), _reason(reason))
+        if free is not None:
+            # Reuse this snapshot, never issue one scontrol query per pending job.
+            info = {k: int(v) for k, v in re.findall(
+                r"(?:^|\s)(CPUEfctv|CPUAlloc|RealMemory|AllocMem)=(\d+)(?=\s|$)", fields)}
+            if len(info) == 4:
+                free[name[1]] = (info['CPUEfctv'] - info['CPUAlloc'],
+                                 info['RealMemory'] - info['AllocMem'])
     if not rows:
         raise RuntimeError("empty Slurm node snapshot")
     return rows

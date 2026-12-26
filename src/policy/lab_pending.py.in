@@ -277,8 +277,15 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
             or not lab_drain.placement_ready(state, node, now)
         ):
             continue
+        from lab_ram import gpu_holds
+        try:
+            isolated = gpu_holds(node)
+        except (OSError, ValueError):
+            continue
         capacity = plan.HARDWARE[node][0] // unit
         for gpu in state.get('gpus', []):
+            if gpu.get('uuid') in isolated:
+                continue
             idx = int(gpu['slurm_idx'])
             slot = allocations.get((node, idx), {})
             # A legacy process hold is different from a timed Slurm retry.
@@ -453,7 +460,7 @@ def reservation_heads(jobs, accruing):
             yield row
 
 
-def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None, ledger=None):
+def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None, ledger=None, avoid=()):
     """Reserve an equal per-device budget on a complete, single-node group."""
 
     @lru_cache(maxsize=None)
@@ -493,6 +500,7 @@ def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None, l
             score = (
                 not can_run,
                 eta,
+                bool(avoid and can_run and (mixed or key in avoid)),
                 -forecast.benefit(card, need),
                 mixed,
                 idx in plan.fence_indices(fence),
@@ -533,15 +541,108 @@ def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None, l
     return placements
 
 
-def joint_targets(jobs, now, cards, unit=4, fit=None, *, accruing=None, previous=None):
+def whole_chances(now, jobs, accruing, previous, old, live, allocations, free,
+                  devices, holds, disabled):
+    """A miss needs two snapshots: a released target, then an actual shard start.
+
+    Keep only current eligible heads. Identity includes owner, submission and
+    request shape. An ETA, a different proposed target or a busy GPU is not a miss.
+    """
+    from lab_ram import gpu_holds
+
+    state = {}
+    usable, physical = {}, {}
+    heads = [r for r in reservation_heads(jobs, accruing)
+             if not r['width'] and now-r['start'] >= SHARD_WAIT and r['nodes']]
+    if not heads:
+        return state
+    for node, packet in devices.items():
+        if (node in disabled or node not in free or not packet.get('probe_ok')
+                or not packet.get('apps_query_ok') or not lab_drain.placement_ready(packet, node, now)
+                or not all(type(packet.get(k)) in (int, float) and 0 <= now-packet[k] <= 25
+                           for k in ('timestamp','data_timestamp'))):
+            continue
+        try:
+            blocked = gpu_holds(node)
+        except (OSError, ValueError):
+            continue
+        for g in packet.get('gpus', ()):
+            if g.get('uuid') and g['uuid'] not in blocked and g.get('legacy_pids') == []:
+                slot = (node, int(g['slurm_idx']))
+                usable[slot] = g['uuid']
+                physical[slot] = int(g['index'])
+    for grant in holds:
+        if grant['until'] > now:
+            for idx in grant.get('indices', [grant['index']]):
+                usable.pop((grant['node'], idx), None)
+
+    for row in heads:
+        j, sub = row['id'], row['start']
+        request = live.get(j, {})
+        cores, mem = request.get('cpus', 0), request.get('req', 0)*1024
+        if (request.get('st') != 'PD' or request.get('submitted') != sub
+                or cores <= 0 or mem <= 0):
+            continue
+        key = j + '.' + str(sub)
+        shape = [row.get('billing_owner'), row.get('gpus', 1), cores, mem, sorted(row['nodes'])]
+        item = old.get(key, {})
+        if item.get('shape') != shape:
+            item = {}
+        misses = item.get('misses', 0)
+        until = item.get('until', 0)
+        if until and until <= now:
+            misses = until = 0
+        ready = [n for n in row['nodes'] if n in free
+                 and free[n][0] >= cores and free[n][1] >= mem]
+        record = dict(shape=shape, misses=misses, until=until, ready=ready)
+        state[key] = record
+        watch = item.get('watch')
+        if watch and 0 < now-watch['ts'] <= 35:
+            node = watch['node']
+            slots = [(node, i) for i in watch['indices']]
+            same = (len(slots) == len(watch['uuids']) == row.get('gpus', 1)
+                    and all(usable.get(k) == u for k, u in zip(slots, watch['uuids'])))
+            # A whole allocation or a retry disqualifies the entire group.
+            actual = [allocations.get(k, {}) for k in slots]
+            if same and not any(s.get('exclusive') or s.get('hold_jids') for s in actual):
+                starts = [live.get(str(x['id']), {}) for s in actual for x in s.get('user_jobs', ())
+                          if x.get('shards', 0) > 0 and not x.get('exclusive')]
+                if any(v.get('node') == node and v.get('st') == 'R'
+                       and watch['ts'] <= v.get('start', 0) <= now for v in starts):
+                    record['misses'] = min(2, misses + 1)
+                elif not starts:
+                    record['watch'] = watch
+
+        prior = previous.get((j, sub))
+        if prior and prior[0] in ready:
+            node, indices = prior
+            slots = [(node, i) for i in indices]
+            # GRES can be released before the next GPU process sample. The
+            # native selector must still wait for verified process telemetry.
+            if (len(indices) == row.get('gpus', 1) and all(k in usable for k in slots)
+                    and len({usable[k] for k in slots}) == len(slots)
+                    and all(not allocations.get(k) for k in slots)):
+                if record['misses'] < 2:
+                    record['watch'] = dict(node=node, indices=list(indices), ts=now,
+                                           uuids=[usable[k] for k in slots])
+                elif len({physical[k] for k in slots}) == len(slots):
+                    # Bridge the GRES-free / old-PID interval for a fence ONLY.
+                    # Do not fabricate a runnable card or a lending opportunity.
+                    record['released'] = [node, list(indices), [physical[k] for k in slots]]
+    return state
+
+
+def joint_targets(jobs, now, cards, unit=4, fit=None, *, accruing=None, previous=None, chances=None):
     """One priority walk for both classes. Hard claims never overlap."""
     groups, aged = {}, {}
     taken, reserved, modes = set(), defaultdict(int), {}
     seen = set()
+    heads = []
+    avoid = set()
+    # Determine account heads BEFORE considering any anti-starvation override.
     for row in sorted(jobs, key=queue_order):
         if not row['priority'] or row['reason'] not in _WHOLE_REASONS or row['start'] > now:
             continue
-        whole = row['width'] == 0
         future = row['reason'] == 'BeginTime'
         if not future and accruing is not None and (row['id'], row['start']) not in accruing:
             continue
@@ -550,6 +651,60 @@ def joint_targets(jobs, now, cards, unit=4, fit=None, *, accruing=None, previous
             continue
         if not future:
             seen.add(owner)
+        heads.append(row)
+        prior = (previous or {}).get((row['id'],row['start']))
+        if prior and not row['width'] and not future and now-row['start'] >= 1800:
+            avoid.update((prior[0], i) for i in prior[1] if (prior[0], i) in cards)
+
+    def chance(r):
+        return (chances or {}).get(r['id'] + '.' + str(r['start']), {})
+
+    # One bounded opportunity before ordinary share reservations. The normal
+    # priority order is preserved for other whole heads and account selection.
+    def open_group(r, earlier):
+        info = chance(r)
+        if (r['width'] or r['reason'] not in RESOURCE_REASONS or now-r['start'] < SHARD_WAIT
+                or info.get('misses') != 2):
+            return None
+        open_cards = {k: c for k,c in cards.items()
+                      if k[0] in info['ready'] and not c['count'] and not c['used']
+                      and not c['retry_until'] and c['release'] <= now
+                      and (fit is None or fit(k[0], c['capacity'], unit, 0, now, index=k[1]) > 0)}
+        chosen = _group(r, now, open_cards, taken | earlier)
+        if chosen or not info.get('released'):
+            return chosen
+        node, indices, physical = info['released']
+        if any((node, i) in taken or (node, i) in earlier for i in indices):
+            return None
+        return node, dict(id=r['id'], submitted=r['start'], index=indices[0],
+                          indices=indices, physical=physical[0], devices=physical,
+                          phase=2, eta=now, retry_until=0, probabilities=None)
+
+    winners, earlier = set(), set()
+    for row in heads if chances else ():
+        if row['width']:
+            continue
+        pick = open_group(row, earlier)
+        if not pick:
+            normal = _group(row, now, cards, taken | earlier,
+                            (previous or {}).get((row['id'], row['start'])))
+            if normal:
+                earlier.update((normal[0], i) for i in normal[1]['indices'])
+            continue
+        node, group = pick
+        info = chance(row)
+        info['until'] = info.get('until') or now + 35
+        group['protected_until'] = info['until']
+        winners.add(row['id'])
+        taken.update((node,i) for i in group['indices'])
+        groups.setdefault(node, group)
+        if groups[node] is not group:
+            groups[node].setdefault('others', []).append(group)
+    for row in heads:
+        if row['id'] in winners:
+            continue
+        whole = not row['width']
+        future = row['reason'] == 'BeginTime'
         if whole:
             prior = (previous or {}).get((row['id'],row['start']))
             pick = _group(row, now, cards, taken | set(reserved), prior)
@@ -563,7 +718,12 @@ def joint_targets(jobs, now, cards, unit=4, fit=None, *, accruing=None, previous
             taken.update((node, idx) for idx in group['indices'])
         elif not future and now - row['start'] >= SHARD_WAIT:
             aged.update(shard_targets([row], now, cards, groups, unit, fit,
-                                      ledger=(reserved, modes)))
+                                      ledger=(reserved, modes), avoid=avoid))
+    for first in groups.values():
+        for g in (first, *first.get('others', [])):
+            info = (chances or {}).get(g['id'] + '.' + str(g['submitted']))
+            if info:
+                g['misses'] = info['misses']
     return groups, aged
 
 
@@ -588,7 +748,7 @@ def publish_shards(targets, now):
     obs.write(plan.HOME / 'aged.json', dict(ts=now, jobs=targets))
 
 
-def publish_whole(targets, now):
+def publish_whole(targets, now, chances=None):
     for node in plan.PART:
         t = targets.get(node)
         if not t:
@@ -605,7 +765,7 @@ def publish_whole(targets, now):
             f.write(line)
             os.fchmod(f.fileno(), 0o644)
         os.replace(f.name, path)
-    obs.write(plan.HOME / 'whole.json', dict(ts=now, nodes=targets))
+    obs.write(plan.HOME / 'whole.json', dict(ts=now, nodes=targets, chances=chances or {}))
 
 
 def pressure(queue, unit, now):
@@ -723,8 +883,9 @@ def _amend(job, spec, secret, submitted_plan, retries):
     return 'not-updated'
 
 
-def previous_groups(now):
-    snapshot = obs.read(plan.HOME / 'whole.json')
+def previous_groups(now, snapshot=None):
+    if snapshot is None:
+        snapshot = obs.read(plan.HOME / 'whole.json')
     if not 0 <= now - snapshot.get('ts', 0) <= 35:
         return {}
     return {(row['id'],row['submitted']):(node,tuple(row['indices']))
@@ -859,9 +1020,10 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
         return
     if Path('/etc/slurm/uid-window.json').exists() or Path('/run/lab-upgrade-freeze').exists():
         return
+    free = {}
     disabled = {
         n
-        for n, (flags, _) in lab_drain.read_nodes().items()
+        for n, (flags, _) in lab_drain.read_nodes(free=free).items()
         if flags & _DISABLED_FLAGS
     }
     secret = KEY.read_bytes().strip()
@@ -871,20 +1033,31 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
     last = obs.read(plan.HOME / 'decisions.json').get('last', {})
     last = {k: t for k, t in last.items() if now - t < 90}
     estimates = plan.read_json(plan.HOME / 'duration.json')
-    targets, aged, cards = {}, {}, {}
+    targets, aged, cards, chances = {}, {}, {}, {}
     has_aged_shard = any(now - j['start'] >= SHARD_WAIT for j in jobs)
     if resources and (has_aged_shard or any(j['width'] == 0 for j in jobs)):
         from lab_job_events import gpu_retries
 
-        held = gpu_retries(now).values()
+        held = list(gpu_retries(now).values())
         profiles = estimates.get('profiles', {}) if 0 <= now - estimates.get('ts', 0) <= 900 else {}
         cards = card_inventory(now, *resources, held, disabled | excluded, profiles, unit, forecasts)
         import lab_efficiency as eff
         used = eff.footprint(resources[0],resources[2])
         allowed = list(eff.reservation_candidates(jobs, cards, used))
         fit = plan.tick_fit()
+        accruing = accruing_jobs(now)
+        history = obs.read(plan.HOME / 'whole.json')
+        previous = previous_groups(now, history)
+        old = history.get('chances', {}) if 0 <= now-history.get('ts',0) <= 35 else {}
+        try:
+            chances = whole_chances(now, allowed, accruing, previous, old,
+                                    resources[0], resources[2], free, resources[1],
+                                    held, disabled | excluded)
+        except (ValueError, TypeError, KeyError, AttributeError, IndexError, OSError):
+            import logging
+            logging.exception('Ignoring invalid whole-GPU wait history')
         targets, aged = joint_targets(
-            allowed, now, cards, unit, fit, accruing=accruing_jobs(now), previous=previous_groups(now)
+            allowed, now, cards, unit, fit, accruing=accruing, previous=previous, chances=chances
         )
         try:
             ledger = plan.HOME / 'lending.json'
@@ -895,7 +1068,7 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
                 grant.pop('until',None)
             import logging
             logging.exception('Temporary lending disabled')
-    publish_whole(targets, now)
+    publish_whole(targets, now, chances)
     publish_shards(aged, now)
     if cards:
         try:

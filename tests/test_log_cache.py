@@ -57,6 +57,53 @@ class LogSpool(unittest.TestCase):
             logs.copy_tail(folder,None,True)
         self.assertEqual(self.dest.read_bytes(),b'head tail')
 
+    @unittest.skipIf(os.geteuid() == 0, 'recovery deliberately disabled for root')
+    def test_old_missing_targets_held_and_reported_without_private_paths(self):
+        import io, json
+        root=self.ssd/'lab-log-1909-abcd'
+        root.mkdir(mode=0o700)
+        (root/'lock').touch()
+        targets = [self.share/'private'/self.dest.name, self.share/'run-private.wandb']
+        targets[0].parent.mkdir()
+        for k,target in enumerate(targets):
+            stream = root / ('stream-' + str(k))
+            stream.mkdir()
+            logs.reserve(stream,target)
+            (stream / target.name).write_bytes(b'tail')
+            target.unlink()
+        targets[0].parent.rmdir()
+        for _ in range(2):
+            report = io.StringIO()
+            with contextlib.redirect_stdout(report):
+                self.assertEqual(logs.recovery_cli(root),78)
+            self.assertNotIn('private',report.getvalue())
+            self.assertEqual(json.loads(report.getvalue())['retained_reasons'],
+                             dict(review_target_parent_missing=1,review_target_missing=1))
+            self.assertFalse(targets[0].parent.exists())
+            for k,target in enumerate(targets):
+                self.assertFalse(target.exists())
+                stream = root / ('stream-' + str(k))
+                self.assertEqual((stream/target.name).read_bytes(),b'tail')
+                self.assertTrue((stream/'target.json').exists())
+        (root/'stream-2').mkdir()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(logs.recovery_cli(root),1)
+        self.assertTrue(root.exists())
+
+    def test_legacy_remount_keeps_data_even_for_same_inode(self):
+        import json
+        stream = self.ssd/'stream-old'
+        stream.mkdir()
+        logs.reserve(stream,self.dest)
+        record = json.loads((stream/'target.json').read_text())[:3]
+        record[1] += 1
+        (stream/'target.json').write_text(json.dumps(record))
+        (stream/self.dest.name).write_bytes(b'local')
+        with self.assertRaisesRegex(logs.ReviewRequired,'target_device_changed'):
+            logs.copy_tail(stream,final=True)
+        self.assertEqual((stream/self.dest.name).read_bytes(),b'local')
+        self.assertEqual(self.dest.read_bytes(),b'')
+
     def test_empty_unstarted_stream(self):
         folder = self.ssd / 'stream-w'
         folder.mkdir()

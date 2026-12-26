@@ -60,11 +60,27 @@ def _private(path):
     )
 
 
-def _stamp(root):
+def _stamp(root, *, live=False):
     _private(root)
-    for suffix in ("-wal", "-shm", "-journal"):
-        _require(not os.path.lexists(root / (_DATABASE + suffix)), "busy SQLite sidecar")
+    # SQLite may create empty WAL/SHM files even for a read-only connection.
+    # The SHM index is not persistent state. Track nonempty WAL data against
+    # late commits, and never open a linked or foreign sidecar.
     out = []
+    for suffix in ("-wal", "-shm", "-journal"):
+        side = root / (_DATABASE + suffix)
+        try:
+            info = side.lstat()
+        except FileNotFoundError:
+            continue
+        _require(live and suffix != "-journal", "busy SQLite sidecar")
+        _require(
+            stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and info.st_uid == os.geteuid() and not info.st_mode & 0o022
+            and info.st_size <= _LIMIT,
+            "unsafe SQLite sidecar",
+        )
+        if suffix == "-wal" and info.st_size:
+            out.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
     for key, limit in ((_DATABASE, _LIMIT), (_LATEST, _JSON_LIMIT)):
         info = (root / key).lstat()
         _require(
@@ -79,14 +95,17 @@ def _stamp(root):
     return out
 
 
-def _db(root, writable=False):
+def _db(root, writable=False, *, live=False):
     path = root / _DATABASE
-    # Refuse WAL-format files even when the sidecars are currently absent.
     with path.open("rb") as stream:
         head = stream.read(20)
     _require(
-        head[:16] == b"SQLite format 3\0" and head[18:20] == b"\x01\x01", "unsupported SQLite journal"
+        head[:16] == b"SQLite format 3\0"
+        and (head[18:20] == b"\x01\x01" or (live and head[18:20] == b"\x02\x02")),
+        "unsupported SQLite journal",
     )
+    if head[18:20] == b"\x01\x01":
+        _stamp(root)  # A rollback-mode database must have no WAL sidecars.
     mode = "rw" if writable else "ro"
     db = sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=0.3)
     try:
@@ -95,6 +114,10 @@ def _db(root, writable=False):
             db.execute("BEGIN EXCLUSIVE")
         else:
             db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN")
+            pages = db.execute("PRAGMA page_count").fetchone()[0]
+            page_size = db.execute("PRAGMA page_size").fetchone()[0]
+            _require(0 < pages * page_size <= _LIMIT, "ledger snapshot too large")
         return db
     except BaseException:
         db.close()
@@ -102,8 +125,9 @@ def _db(root, writable=False):
 
 
 def _inspect(root):
-    _stamp(root)
-    with closing(_db(root)) as db:
+    live = root == BASE
+    before = _stamp(root, live=live)
+    with closing(_db(root, live=live)) as db:
         _require(
             db.execute("PRAGMA quick_check").fetchall() == [("ok",)], "SQLite integrity check failed"
         )
@@ -121,7 +145,8 @@ def _inspect(root):
             if table == "spans":
                 rows = count
         db.execute("SELECT j,start,native_base,dt,base,factor,actual FROM priced_spans LIMIT 0")
-    latest = (root / _LATEST).read_bytes()
+        latest = (root / _LATEST).read_bytes()
+    _require(before == _stamp(root, live=live), "ledger changed during inspection")
     return state, latest, rows
 
 
@@ -132,14 +157,28 @@ def _busy(code, remaining, total):
         raise RuntimeError("billing database is busy")
 
 
-def _backup(target):
-    before = _stamp(BASE)
-    with closing(_db(BASE)) as source, closing(sqlite3.connect(target / _DATABASE)) as copy:
-        source.backup(copy, pages=-1, progress=_busy)
+def _backup(target, *, live=True):
+    before = _stamp(BASE, live=live)
+    with closing(_db(BASE, live=live)) as source:
+        if source.execute("PRAGMA journal_mode").fetchone() == ("wal",):
+            # Checkpoint only a private copy. Changing journal mode advances
+            # SQLite's change counter, so back it up again into an empty
+            # database for the same receipt on re-export after installation.
+            scratch = target / ".normalize"
+            with closing(sqlite3.connect(scratch)) as normalized:
+                source.backup(normalized, pages=-1, progress=_busy)
+                _require(normalized.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",),
+                         "cannot normalize billing snapshot")
+                with closing(sqlite3.connect(target / _DATABASE)) as copy:
+                    normalized.backup(copy, pages=-1, progress=_busy)
+            scratch.unlink()
+        else:
+            with closing(sqlite3.connect(target / _DATABASE)) as copy:
+                source.backup(copy, pages=-1, progress=_busy)
     os.chmod(target / _DATABASE, 0o644)
     _flush(target / _DATABASE)
     _put(target / _LATEST, (BASE / _LATEST).read_bytes(), 0o600)
-    _require(before == _stamp(BASE), "billing ledger changed during backup")
+    _require(before == _stamp(BASE, live=live), "billing ledger changed during backup")
     return before
 
 
@@ -160,7 +199,7 @@ def pack():
             billing_sha256=_digest(db),
             billing_latest_sha256=_digest(latest),
         )
-        _require(before == _stamp(BASE), "billing source moved")
+        _require(before == _stamp(BASE, live=True), "billing source moved")
         return payload
 
 
@@ -228,6 +267,21 @@ def _receipt(root, receipt):
     )
 
 
+def _quiesce_receiver():
+    # The caller has fenced all billing writers. BEGIN EXCLUSIVE in WAL mode
+    # would still admit readers, and replacing its inode could orphan a WAL.
+    # Have SQLite checkpoint and switch the receiver itself before taking the
+    # final rollback copy. An open WAL reader/writer prevents this transition.
+    # The next normal billing tick re-enables WAL on the published database.
+    _stamp(BASE, live=True)
+    path = BASE / _DATABASE
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=0.3)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _require(db.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",),
+                 "cannot quiesce WAL")
+    _stamp(BASE)
+
+
 def install(payload):
     _private(BASE)
     with (
@@ -238,7 +292,10 @@ def install(payload):
         receipt = _stage(payload, incoming)
         ts = receipt["billing_ts"]
         backup = BASE / (".handoff-prev-" + receipt["billing_sha256"])
-        before = _backup(prior)
+        if _inspect(BASE)[0]["ts"] > ts:
+            raise ValueError("refusing older billing snapshot")
+        _quiesce_receiver()
+        before = _backup(prior, live=False)
         state, latest, _ = _inspect(prior)
         old_latest = json.loads(latest)
         _require(

@@ -33,7 +33,9 @@ def save(p, data, public=False):
 
 
 def call(*args):
-    return subprocess.check_output([BIN + args[0], *args[1:]], text=True, timeout=7).splitlines()
+    # Leave enough of the polling deadline for reservation refresh and loan recovery.
+    timeout = 3 if args[0] == 'sacct' else 7
+    return subprocess.check_output([BIN + args[0], *args[1:]], text=True, timeout=timeout).splitlines()
 
 
 def queue_audit(pending):
@@ -233,12 +235,26 @@ def update(state, live, now, ram, gpu, alloc, completed=None):
     for key, record in list(retiring.items()):
         if now - record['departed'] > 86400:
             del retiring[key]
-    if retiring:
+    if not retiring:
+        state.pop('accounting_retry', None)
+    retry = state.get('accounting_retry', {})
+    if retiring and not 0 < retry.get('after', 0) - now <= 60:
         batch = sorted(retiring, key=lambda k: retiring[k].get('checked', 0))[:250]
         ids = ','.join(sorted({k.split('.')[0] for k in batch}))
         for key in batch:
             retiring[key]['checked'] = now
-        for line in call('sacct', '-aXnDP', '-j', ids, '-o', 'JobIDRaw,State,Start,ElapsedRaw,Account,End'):
+        try:
+            lines = call('sacct', '-aXnDP', '-j', ids, '-o', 'JobIDRaw,State,Start,ElapsedRaw,Account,End')
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            # Keep the exact attempt in retiring until accounting confirms its final state.
+            delay = min(60, max(12, retry.get('delay', 0) * 2))
+            state['accounting_retry'] = dict(after=now + delay, delay=delay)
+            logging.warning('Accounting deferred: %s, %d attempts pending, retry in %ds',
+                            type(exc).__name__, len(retiring), delay)
+            lines = []
+        else:
+            state.pop('accounting_retry', None)
+        for line in lines:
             fields = line.split('|')
             if len(fields) not in (5, 6):
                 continue
@@ -465,6 +481,8 @@ def main():
             profiles=len(index),
             active=len(state['active']),
             past=len(state['past']),
+            retiring=len(state['retiring']),
+            accounting_retry_at=state.get('accounting_retry', {}).get('after', 0),
             offers=sum(not j.startswith("avoid-") for j, n in offers),
             avoid=sum(j.startswith("avoid-") for j, n in offers),
             **counts,
@@ -516,18 +534,6 @@ def main():
         save(ROOT / 'efficiency.json',scores)
     except Exception:
         logging.exception('Efficiency signals expired, preserving normal admission')
-    # Run advisory work last. A bad sample must not suppress the existing
-    # memory recommendations, performance offers, or next scheduler tick.
-    try:
-        import lab_observations as obs
-
-        current = obs.collect(now, live, gpu, ram, allocations, blocked)
-        history = obs.durations(now)
-        obs.write(
-            ROOT / 'observed.json', dict(ts=now, **current, duration_profiles=len(history['profiles']))
-        )
-    except Exception:
-        logging.exception("advisory observation skipped")
     try:
         import lab_vram
         import lab_pending as queue_parser
@@ -548,6 +554,19 @@ def main():
         lab_vram_loan.dispatch(now, queue_parser, live, report, ram, queue, replay)
     except Exception:
         logging.exception('VRAM observation or loan reconciliation skipped')
+    # Collect last: the separate 30-day query must not delay loan recovery.
+    try:
+        import lab_observations as obs
+
+        current = obs.collect(now, live, gpu, ram, allocations, blocked)
+        if 'accounting_retry' in state:
+            return
+        history = obs.durations(now)
+        obs.write(
+            ROOT / 'observed.json', dict(ts=now, **current, duration_profiles=len(history['profiles']))
+        )
+    except Exception:
+        logging.exception("advisory observation skipped")
 
 
 if __name__ == '__main__':

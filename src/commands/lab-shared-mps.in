@@ -47,6 +47,7 @@ if [[ -n "${LAB_MPS_PLAN:-}" || -n "${LAB_MPS_SHARD_COUNT:-}" ]]; then
   fi
   export LAB_MPS_MEM_LIMIT="$((width * 4))G"
   if ((width == total)); then
+    unset LAB_INPUT_DIRS_V1
     unset LAB_MPS_MEM_LIMIT LAB_MPS_OUT_DIR LAB_MPS_EXTRA_DIRS CUDA_MPS_PIPE_DIRECTORY CUDA_MPS_LOG_DIRECTORY CUDA_MPS_PINNED_DEVICE_MEM_LIMIT
     _lab_trace exec
     exec "$@"

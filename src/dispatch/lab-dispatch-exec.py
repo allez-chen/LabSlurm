@@ -61,7 +61,10 @@ def main():
         sys.exit("unexpected Slurm execution node")
     if req.get('v') == 2:
         import lab_edit
+        import lab_input_check
 
+        # A whole-GPU amendment may remove MPS arguments from a legacy payload.
+        dependencies = lab_input_check.manifest(req)
         job = os.environ.get('SLURM_JOB_ID', '')
         # Only an authenticated amendment to this exact sealed job may
         # replace placement or extend the active pending queue horizon.
@@ -247,6 +250,11 @@ def main():
         pass
     if route_notes:
         print('[lab-pool] ' + ', '.join(route_notes), file=sys.stderr, flush=True)
+    phase = 'command'
+    try:
+        lab_input_check.check_launch(dependencies, translate)
+    except (OSError, ValueError) as exc:
+        abort('input', exc, 126, pw)
     # Only a new, signed Auto launch may opt into following its own cpuset.
     # This runs after the permanent identity switch. A custom pin is never widened.
     if req.get('v') == 2 and req.get('cpu_auto') is True:
@@ -259,6 +267,10 @@ def main():
     os.environ.update(restored)
     # The MPS inner launcher creates its own private defaults after the UID switch.
     mps = launches_mps(cmd)
+    _, extra_dirs, typed = dependencies
+    if mps and typed and extra_dirs:
+        # Keep declared input directories distinct from routed MPS output scopes.
+        os.environ[lab_input_check.DIRECTORIES] = json.dumps([translate(p) for p in extra_dirs])
     if not mps:
         try:
             private = route.cache_root(job_id)

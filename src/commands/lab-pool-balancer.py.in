@@ -381,26 +381,33 @@ def publish(src, stage):
             worker.check_id(b, y, src['ino'])
 
 
-def user_busy(user):
-    # Brokered jobs may show /tmp in Slurm. Include all unfinished jobs
-    # owned by this account, even when the only visible path is /tmp.
+def busy_users():
+    # Brokered jobs may show /tmp in Slurm. Include owners regardless of path.
+    # None means unknown, distinct from a confirmed empty queue.
     try:
         out = subprocess.check_output(
             [SLURM_BIN + '/squeue', '-a', '-h', '-o', '%u|%a|%k'], text=True, timeout=8
         )
-    except (OSError, subprocess.SubprocessError):
-        return True
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    accounts, owners = set(), set()
     for line in out.splitlines():
         cells = line.split('|', 2)
-        if len(cells) != 3:
-            return True
-        u, acct, comment = cells
-        if (
-            user.lower() in (u.lower(), acct.lower().removeprefix('u_'))
-            or ('LAB_OWNER=' + user + ';') in comment
-        ):
-            return True
-    return False
+        if len(cells) != 3 or not cells[0].strip() or not cells[1].strip():
+            return None
+        user, acct, comment = cells
+        labels = re.findall(r'LAB_OWNER=([a-zA-Z0-9_][a-zA-Z0-9_.-]{0,62});', comment)
+        if len(labels) != comment.count('LAB_OWNER='):
+            return None
+        accounts.update((user.lower(), acct.lower().removeprefix('u_')))
+        owners.update(labels)
+    return accounts, owners
+
+
+def user_busy(user):
+    # Each execution guard must observe the current queue independently.
+    snapshot = busy_users()
+    return snapshot is None or user.lower() in snapshot[0] or user in snapshot[1]
 
 
 def safe_to_switch(src, dest):
@@ -547,6 +554,11 @@ def discover_candidates():
                     finally:
                         os.close(sub)
 
+    snapshot = busy_users()
+    if snapshot is None:
+        log_msg('[SKIP] queue unavailable or incomplete; skipping migration discovery')
+        return []
+    accounts, owners = snapshot
     for item in sorted(base.iterdir()):
         user = item.name
         if (
@@ -556,7 +568,7 @@ def discover_candidates():
         ):
             continue
         worker.validate(endpoint(user, 'projects/check', PRIMARY))
-        if user_busy(user):
+        if user.lower() in accounts or user in owners:
             continue
         fd = os.open(item, worker.DIR)
         try:
