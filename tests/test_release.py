@@ -145,7 +145,7 @@ class Web(unittest.TestCase):
         guide = (source / 'AGENT_SLURM_GUIDE.md').read_text()
         manual = (source / 'README_SLURM.md').read_text()
         for text in (brief, guide, manual):
-            for token in ('2026-12-26', '/llms.txt', '/api/status', '--prefer-wait 5m',
+            for token in ('2026-12-28', '/llms.txt', '/api/status', '--prefer-wait 5m',
                           '--strict', '-w ', 'GPU-Util'):
                 self.assertIn(token, text)
         for text in (brief, guide):

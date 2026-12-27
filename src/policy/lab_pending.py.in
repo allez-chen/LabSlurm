@@ -101,6 +101,7 @@ def pending(text):
         yield dict(
             id=j,
             owner=owner,
+            quota_account='u_' + owner.lower() if account == 'lab' else account,
             billing_owner=(
                 'u_' + identity.owner(owner) if account == 'lab' else identity.accounts(account)[0]
             ),
@@ -478,10 +479,11 @@ def shard_targets(jobs, now, cards, whole, unit=4, fit=None, *, accruing=None, l
         if count > 1 and (not row['width'] or mode):
             continue
         row_nodes = set(row['nodes'])
+        limits = row.get('reuse_only', {})
         choices = []
         for key, card in cards.items():
             node, idx = key
-            if node not in row_nodes:
+            if node not in row_nodes or (node in limits and idx not in limits[node]):
                 continue
             fence = whole.get(node, {})
             if idx in plan.fence_indices(fence, hard_only=True):
@@ -1034,16 +1036,21 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
     last = {k: t for k, t in last.items() if now - t < 90}
     estimates = plan.read_json(plan.HOME / 'duration.json')
     targets, aged, cards, chances = {}, {}, {}, {}
-    has_aged_shard = any(now - j['start'] >= SHARD_WAIT for j in jobs)
-    if resources and (has_aged_shard or any(j['width'] == 0 for j in jobs)):
+    quota = {}
+    if resources:
+        import lab_efficiency as eff
+        shared = {}
+        used = eff.footprint(resources[0], resources[2], running_shares=shared)
+    # A young capped job can also need an index mask for a placement hint or loan.
+    if resources and (any(now - j['start'] >= SHARD_WAIT or not j['width'] for j in jobs)
+                      or any(len(v) >= 3 for v in used.values())):
         from lab_job_events import gpu_retries
 
         held = list(gpu_retries(now).values())
         profiles = estimates.get('profiles', {}) if 0 <= now - estimates.get('ts', 0) <= 900 else {}
         cards = card_inventory(now, *resources, held, disabled | excluded, profiles, unit, forecasts)
-        import lab_efficiency as eff
-        used = eff.footprint(resources[0],resources[2])
-        allowed = list(eff.reservation_candidates(jobs, cards, used))
+        allowed = list(eff.reservation_candidates(jobs, cards, used, shared))
+        quota = {j['id']: j['reuse_only'] for j in allowed if j['reuse_only']}
         fit = plan.tick_fit()
         accruing = accruing_jobs(now)
         history = obs.read(plan.HOME / 'whole.json')
@@ -1097,7 +1104,11 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
         if not item or item['unit'] != unit:
             continue
         j = job['id']
-        spec = next_spec(job, item, now, press, disabled, plan.advice(item, now, estimates), fit=placement_fit)
+        # Score only reusable slots without rewriting a user's requested partitions.
+        limits = quota.get(j, {})
+        def accessible(node, *args, **kw):
+            return placement_fit(node, *args, **kw, allowed_indices=limits.get(node))
+        spec = next_spec(job, item, now, press, disabled, plan.advice(item, now, estimates), fit=accessible)
         if not spec or j in last:
             continue
         # During failover a new controller may not have accepted its
@@ -1120,3 +1131,4 @@ def tick(now, unit, *, snapshot=None, resources=None, forecasts=None):
         decisions.append(dict(job=j, result=result, spec=spec))
         print('lab-plan', j, result, *spec, flush=True)
     obs.write(plan.HOME / 'decisions.json', dict(ts=now, last=last, changes=decisions))
+    return quota

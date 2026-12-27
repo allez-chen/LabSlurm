@@ -251,6 +251,8 @@ def eligible(row, req, live, report, status, since, now, *, limit=1):
     j = req['id']
     if (
         row['reasons']
+        or (row['node'] in req.get('reuse_only', {})
+            and row.get('slot') not in req['reuse_only'][row['node']])
         or not req.get('mps')
         or req['width'] < 2
         or not 0 < since <= now
@@ -358,7 +360,9 @@ def dispatch(now, pending, live, report, ram, queue, replay):
             or set(item['widths'].values()) != {req['width']}
             or any(req['width'] * 4 >= pending.plan.HARDWARE[h][0] for h in item['widths'])
             or (item['prefer'] and now < req['start'] + item['wait'])
-            or any(pending.plan.read_fit(h, req['width'], 4, True, now) > 0 for h in req['nodes'])
+            or any(pending.plan.read_fit(h, req['width'], 4, True, now,
+                                         allowed_indices=req.get('reuse_only', {}).get(h)) > 0
+                   for h in req['nodes'])
         ):
             continue
         # Only signed, unmodified batch jobs with no existing recovery credit.

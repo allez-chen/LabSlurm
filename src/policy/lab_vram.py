@@ -220,6 +220,9 @@ def shadow(now, report, traces, queue, gpu, alloc, reserve=4096):
             for request in queue:
                 if request.get('gpus',1) != 1 or node not in request['nodes'] or not request['width'] or not request['priority']:
                     continue
+                limits = request.get('reuse_only', {})
+                if node in limits and int(g['slurm_idx']) not in limits[node]:
+                    continue
                 incoming = request['width'] * 4096
                 if incoming >= total or committed + incoming <= slots * 4096:
                     continue

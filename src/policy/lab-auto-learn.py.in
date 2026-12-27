@@ -492,6 +492,7 @@ def main():
         queue_audit(pending)
     except (OSError, ValueError, TypeError, AttributeError):
         logging.exception('queue audit unavailable')
+    quota = {}
     try:
         import lab_pending
 
@@ -518,8 +519,8 @@ def main():
             save(ROOT / 'forecast.json', dict(ts=now, jobs=forecasts))
         except Exception:
             logging.exception('release forecast unavailable; retaining deadline fallback')
-        lab_pending.tick(now, 4, snapshot=snapshot, resources=(live, gpu, allocations),
-                         forecasts=forecasts)
+        quota = lab_pending.tick(now, 4, snapshot=snapshot, resources=(live, gpu, allocations),
+                                 forecasts=forecasts) or {}
         try:
             lab_forecast.record_accuracy(ROOT / 'eta.sqlite3', live, forecasts, completed, now)
         except Exception:
@@ -547,7 +548,8 @@ def main():
         queue = list(queue_parser.pending(snapshot))
         for request in queue:
             v = live.get(request['id'], {})
-            request.update(mps=v.get('mps'), key=v.get('key', ''))
+            request.update(mps=v.get('mps'), key=v.get('key', ''),
+                           reuse_only=quota.get(request['id'], {}))
         replay = lab_vram.shadow(now, report, vram['traces'], queue, gpu, allocations)
         save(ROOT / 'vram-shadow.json', replay)
         import lab_vram_loan

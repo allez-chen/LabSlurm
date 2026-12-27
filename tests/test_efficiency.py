@@ -103,6 +103,47 @@ class Efficiency(unittest.TestCase):
         )
         self.assertEqual(jobs[0]['nodes'], ['a', 'b'])
 
+    def test_quota_uses_allocated_slots_but_only_running_shares_for_reuse(self):
+        live = {str(i): dict(st='R',node='a',acct='u_a') for i in range(1,7)}
+        live['2'].update(acct='lab',owner_account='u_a')
+        live['3']['st']='CG'
+        live['4']['node']='b'
+        live['6']['acct']='u_b'
+        alloc = {('a',0):dict(user_jobs=[dict(id='1',shards=2),dict(id='5',shards=1)]),
+                 ('a',1):dict(user_jobs=[dict(id='2',shards=3)]),
+                 ('a',2):dict(user_jobs=[dict(id='3',shards=1)]),
+                 ('b',1):dict(exclusive=True,user_jobs=[dict(id='4',exclusive=True)]),
+                 ('a',3):dict(user_jobs=[dict(id='6',shards=1)])}
+        shared={}
+        used=e.footprint(live,alloc,running_shares=shared)
+        self.assertEqual(len(used['u_a']),4)
+        self.assertEqual(shared['u_a'],{('a',0),('a',1)})
+        cards = {loc:slot() for loc in alloc}
+        cards['c',0]=slot(0,0)
+        def candidates(**kw):
+            j=dict(nodes=['a','b','c'],width=2,gpus=1,billing_owner='u_a')
+            j.update(kw)
+            return next(e.reservation_candidates([j],cards,used,shared))
+        self.assertEqual(candidates()['nodes'],['a'])
+        self.assertEqual(candidates()['reuse_only']['a'],(0,1))
+        self.assertEqual(candidates(gpus=2)['nodes'],['a'])
+        self.assertEqual(candidates(gpus=3)['nodes'],[])
+        self.assertEqual(candidates(width=0)['nodes'],[])
+        self.assertEqual(candidates(quota_account='u_b')['reuse_only'],{})
+        cards['c',1]=slot(0,0)
+        self.assertEqual(candidates()['nodes'],['a','b','c'])
+        self.assertEqual(candidates()['reuse_only'],{'a':(0,1)})
+        self.assertEqual(candidates(width=0)['nodes'],['b','c'])
+
+    def test_capped_multicard_hints_do_not_invent_an_extra_device(self):
+        cards={('a',i):dict(slot(2,1), physical=2-i,modes={2}) for i in range(3)}
+        job=dict(id='1', nodes=['a'], width=2, gpus=2, reuse_only={'a':(1,2)})
+        def evaluate():
+            return e.placement(10,[job],cards,{}, {},{}, {},{},lambda *a,**kw:2)['multi'][0]
+        self.assertEqual(sorted(evaluate()['physical']),[0,1])
+        job['reuse_only']['a']=(2,)
+        self.assertEqual(evaluate()['physical'],[])
+
     def test_replay(self):
         cards = {('a', i): dict(slot(2,1) if i==0 else slot(0,0), physical=i,modes={2} if i==0 else set()) for i in range(2)}
         j = dict(id='4', nodes=['a'], gpus=2, limit=90, width=2, tag='', priority=1, start=5)

@@ -543,6 +543,38 @@ class Whole(unittest.TestCase):
         self.assertEqual(cards['gpua',0]['ready'][3], NOW+300)
         self.assertEqual(cards['gpua',0]['ready'][4], NOW+3300)
 
+    def test_capped_placement_uses_owned_gres_index_only(self):
+        import lab_efficiency as eff
+        row = dict(self.job, start=NOW-7201, width=2, billing_owner='u_demo',
+                   nodes=['gpub','gpua'], tag='LAB_MPS=1;')
+        cards = pending.card_inventory(NOW,self.live,self.devices,self.alloc,[],set(),{},4)
+        used = {'u_demo': {('gpub',0), ('other',0), ('other',1), ('other',2)}}
+        shares = {'u_demo': {('gpub',0)}}
+        allowed = list(eff.reservation_candidates([row], cards, used, shares))
+        self.assertEqual(allowed[0]['nodes'], ['gpub'])
+        self.assertEqual(allowed[0]['reuse_only']['gpub'], (0,))
+        self.assertFalse(allowed[0]['reuse_only']['gpua'])
+        # Unowned slot 1 is earlier and preferred without the quota mask.
+        fit = lambda *a, index: 3 if index == 1 else 1
+        self.assertEqual(pending.shard_targets([row],NOW,cards,{},fit=fit)['42']['index'],1)
+        grant = pending.joint_targets(allowed, NOW, cards, fit=fit)[1]['42']
+        self.assertEqual((grant['node'],grant['index'],grant['physical']),('gpub',0,1))
+        for variant in (dict(row,width=0),dict(row,gpus=2,tag='LAB_MPS=0;')):
+            masked = list(eff.reservation_candidates([variant],cards,used,shares))
+            self.assertEqual(masked[0]['nodes'],[])
+            self.assertEqual(pending.joint_targets(masked,NOW,cards),({},{}))
+
+    def test_quota_slot_hints_never_include_an_unowned_empty_card(self):
+        rows = [f'v1 {NOW} {NOW} 2'] + [
+            f'{i} 0 0 0 30000 10 300 0 1 10 0 0 0 0 32000 0 {i} 1 0 0 0 0 1 -1 0'
+            for i in (0,1)]
+        def fit(ids, count=1):
+            return lab_plan.read_fit('gpua',2,4,1,NOW,context=(lambda n:rows,{},{}),
+                                     allowed_indices=ids,count_needed=count)
+        self.assertEqual(fit((),1),0)
+        self.assertEqual(fit((1,),2),0)
+        self.assertEqual(fit(None,2),3)
+
     def test_vram_advisory(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(lab_plan, 'STATE', Path(tmp)):
             for n, hw in lab_plan.HARDWARE.items():
@@ -553,6 +585,115 @@ class Whole(unittest.TestCase):
 
 
 class Native(unittest.TestCase):
+    def test_native_accounts_and_live_slot_masks(self):
+        # Feed the actual limit.h walk with synthetic GRES bitmaps. Every job
+        # has the same dispatch UID. Only scheduling accounts can authorize reuse.
+        code = r"""
+#define _POSIX_C_SOURCE 200809L
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <assert.h>
+typedef unsigned bitstr_t;
+typedef struct { char *name; } node_record_t;
+typedef struct { void *data[16]; int n; } list_t;
+typedef struct { list_t *s; int pos; } list_itr_t;
+typedef struct { char *gres_name; void *gres_data; } gres_state_t;
+typedef struct { int node_cnt; bitstr_t **gres_bit_alloc; uint64_t gres_per_node; } gres_job_state_t;
+typedef struct { char *account,*comment,*admin_comment; bitstr_t *node_bitmap;
+    list_t *gres_list_alloc,*gres_list_req; int state; time_t start_time; unsigned job_id; } job_record_t;
+static list_t jobs, *job_list=&jobs;
+static struct { list_t *active; } *lab_frame;
+static list_itr_t *list_iterator_create(list_t *s){
+    list_itr_t *i=calloc(1,sizeof(*i));i->s=s;return i;
+}
+static void *list_next(list_itr_t *it){
+    return it->pos < it->s->n ? it->s->data[it->pos++] : NULL;
+}
+#define list_iterator_destroy free
+#define list_create(d) calloc(1,sizeof(list_t))
+#define list_append(s,x) ((s)->data[(s)->n++]=(x))
+#define bit_size(b) 32
+#define bit_test(b,i) ((*(b)) & (1U<<(i)))
+#define IS_JOB_RUNNING(x) ((x)->state==1)
+#define IS_JOB_COMPLETING(x) ((x)->state==2)
+#define IS_JOB_SUSPENDED(x) ((x)->state==3)
+#define IS_JOB_CONFIGURING(x) ((x)->state==4)
+#define IS_NODE_DOWN(x) false
+#define IS_NODE_DRAIN(x) false
+#define IS_NODE_NO_RESPOND(x) false
+#define IS_NODE_FAIL(x) false
+#define IS_NODE_IDLE(x) true
+#define IS_NODE_MIXED(x) true
+#define IS_NODE_ALLOCATED(x) false
+#define LAB_DIR ""
+#define lab_reserved_mask(x) 0U
+#define lab_loan_width(s) ((s)!=NULL)
+#define lab_option(s,k,d) (d)
+static node_record_t nodes[]={{"a"},{"b"},{"c"}};
+static node_record_t *next_node(int *i){return *i<3?&nodes[*i]:NULL;}
+static node_record_t *next_node_bitmap(bitstr_t *bits,int *i){
+    while(*i<3 && !bit_test(bits,*i))(*i)++;
+    return next_node(i);
+}
+static unsigned idle;
+static int lab_read(const char *p,char *dest,size_t cap){
+    if(strcmp(p,"c.slots"))return 0;
+    long now=time(NULL);
+    int n=snprintf(dest,cap,"v1 %ld %ld %u\n",now,now,idle);
+    for(unsigned i=0;i<idle;i++)
+        n+=snprintf(dest+n,cap-n,"%u 0 0 0 30000 10 300 0 0\n",i);
+    return n;
+}
+#include "limit.h"
+int main(void) {
+    job_record_t req={.account="u_demo"}, live[6]={0};
+    bitstr_t hosts[]={1,1,2,2,1,1}, bits[]={1,2,1,4,4,1};
+    bitstr_t *gpu[6];gres_state_t gs[6];gres_job_state_t gd[6];list_t alloc[6]={0};
+    for(int i=0;i<6;i++){
+        live[i]=(job_record_t){.account="u_demo",.state=1,.node_bitmap=hosts+i,
+                               .gres_list_alloc=alloc+i,.job_id=100+i};
+        gpu[i]=bits+i;gd[i]=(gres_job_state_t){1,gpu+i,1};
+        gs[i]=(gres_state_t){"shard",gd+i};list_append(&alloc[i],gs+i);
+        list_append(job_list,live+i);
+    }
+    live[4].account="u_other";
+    idle=1;
+    assert(lab_allowed_cards(&req,"a")==3);
+    assert(lab_allowed_cards(&req,"b")==5);
+    assert(!lab_allowed_cards(&req,"c"));
+    assert(!lab_allowed_cards_for(&req,"a",1,false));
+    assert(!lab_allowed_cards_for(&req,"a",3,true));
+    assert(lab_allowed_cards_for(&req,"a",2,true)==3);
+    live[1].account="lab"; live[1].comment="LAB_OWNER=Demo;LAB_TARGET=auto;";
+    assert(lab_allowed_cards(&req,"a")==3);
+    req.account="lab";req.comment="LAB_OWNER=demo;LAB_TARGET=auto;";
+    assert(lab_allowed_cards(&req,"a")==3);
+    for(int k=2;k<=4;k++){live[1].state=k;assert(lab_allowed_cards(&req,"a")==1);}
+    live[1].state=1;gs[1].gres_name="gpu";
+    assert(lab_allowed_cards(&req,"a")==1);
+    gs[1].gres_name="shard";live[1].admin_comment="loan";
+    assert(lab_allowed_cards(&req,"a")==1);
+    live[1].admin_comment=NULL;idle=2;
+    assert(lab_allowed_cards(&req,"c")==~0U);
+    live[4].account="u_demo";
+    assert(lab_allowed_cards(&req,"a")==7);
+    assert(!lab_allowed_cards_for(&req,"a",1,false));
+    gd[2].gres_bit_alloc=NULL;
+    assert(!lab_allowed_cards(&req,"a"));
+    return 0;
+}
+"""
+        headers = HERE / 'render/build-input/slurm/cons_tres'
+        with tempfile.TemporaryDirectory() as d:
+            binary = Path(d) / 'quota'
+            subprocess.run(['cc','-std=c11','-Werror=implicit-function-declaration','-I',str(headers),
+                            '-x','c','-','-o',binary], input=code, text=True, check=True)
+            subprocess.run([binary],check=True,timeout=10,cwd=d)
+
     def test_real_picker(self):
         # Compile the rendered picker with synthetic Slurm records and a memory-only feed.
         headers = HERE / 'render/build-input/slurm/cons_tres'
@@ -606,8 +747,9 @@ static int lab_read(const char *p,char *out,size_t n) {
     return snprintf(out,n,"%s",s);
 }
 static job_record_t *find_job_record(unsigned id){return id==anchor.job_id?&anchor:id==owner.job_id?&owner:id==waiter.job_id?&waiter:NULL;}
-#define lab_allowed_cards(j,n) (~0U)
-#define lab_allowed_cards_for(j,n,d) (~0U)
+static unsigned shared_mask=~0U, whole_mask=~0U;
+#define lab_allowed_cards(j,n) shared_mask
+#define lab_allowed_cards_for(j,n,d,shared) ((shared) ? shared_mask : whole_mask)
 #define NO_VAL 0xfffffffeU
 static unsigned fake_demand=1;
 #define lab_shared_request(j,d,w) ((d)==fake_demand && (w)==2)
@@ -665,6 +807,18 @@ int main(void) {
       "1 1 1 1 2000 70 300 25 1 70 25 1 1 2 97887 0 1 1 1 100000 90000 0 1 25 0\n", \
       now,now,count,unused,external)
     #define guard() snprintf(fence,sizeof(fence),"v1 %ld 42 %ld 0",now,a.submit_time)
+    /* The unowned idle card is normally preferred. At the cap, only
+     * the shared slot may pass; normal capacity and load checks still apply. */
+    feed(2,95000,0);
+    shared_mask=2;whole_mask=0;
+    assert(pick(&job,false)==1);
+    assert(pick(&owner,true)==-1);
+    allocated[1]=23;
+    assert(pick(&job,false)==-1);
+    allocated[1]=1;
+    shared_mask=0;
+    assert(pick(&job,false)==-1);
+    shared_mask=whole_mask=~0U;
     /* Two protected slots: all-or-nothing, owner bypass, bounded backfill. */
     unsigned eligible=0;
     fake_demand=2;

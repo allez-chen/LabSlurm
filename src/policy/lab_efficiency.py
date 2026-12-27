@@ -208,28 +208,46 @@ def permits(now, state, targets, cards):
     return result
 
 
-def footprint(live, allocations):
+def footprint(live, allocations, *, running_shares=None):
+    """Count all allocated devices; only a running share can enable reuse."""
     result = defaultdict(set)
     for loc, slot in allocations.items():
         for row in slot.get('user_jobs', []):
-            account = live.get(str(row['id']), {}).get('acct')
+            job = live.get(str(row['id']), {})
+            account = job.get('acct')
             if account == 'lab':
-                account = live.get(str(row['id']), {}).get('owner_account')
-            if account and account != 'lab':
-                result[account].add(loc)
+                account = job.get('owner_account')
+            if not account or account == 'lab':
+                continue
+            result[account].add(loc)
+            if (running_shares is not None and job.get('st') == 'R'
+                    and job.get('node') == loc[0] and row.get('shards', 0) > 0
+                    and not row.get('exclusive') and not slot.get('exclusive')
+                    and not slot.get('hold_jids')):
+                running_shares.setdefault(account, set()).add(loc)
     return result
 
 
-def reservation_candidates(jobs, cards, used):
-    # Only the native plugin grants resources. Mirror the account limits
-    # here so a blocked head doesn't displace a usable reservation.
+def reservation_candidates(jobs, cards, used, running_shares=None):
+    # A missing node key is unrestricted. An empty tuple forbids this node.
+    # Use GRES indices, not physical device numbers (ordering can differ).
     idle = sum(c['count'] == 0 and c['used'] == 0 and not c['retry_until'] for c in cards.values())
     for row in jobs:
-        occupied = used.get(row.get('billing_owner'), ())
-        if idle < 2 and len(occupied) >= 4:
-            yield dict(row, nodes=[])
-        else:
-            yield dict(row, nodes=[n for n in row['nodes'] if sum(k[0] == n for k in occupied) < 3])
+        account = row.get('quota_account', row.get('billing_owner'))
+        occupied = used.get(account, ())
+        capped = idle < 2 and len(occupied) >= 4
+        limits = {}
+        for n in row['nodes']:
+            if not capped and sum(k[0] == n for k in occupied) < 3:
+                continue
+            shared = (running_shares or {}).get(account, ())
+            limits[n] = tuple(sorted(i for node, i in occupied
+                                     if node == n and (node, i) in shared and (node, i) in cards
+                                     and 0 < row.get('width', 0) < cards[node, i]['capacity']
+                                     and cards[node, i]['used'] > 0))
+        nodes = [n for n in row['nodes']
+                 if n not in limits or len(limits[n]) >= row.get('gpus', 1)]
+        yield dict(row, nodes=nodes, reuse_only=limits)
 
 
 def placement(now, jobs, cards, groups, aged, live, allocations, forecasts, fit):
@@ -256,6 +274,7 @@ def placement(now, jobs, cards, groups, aged, live, allocations, forecasts, fit)
             for (node, i), c in cards.items():
                 if (
                     node != n
+                    or (n in j.get('reuse_only', {}) and i not in j['reuse_only'][n])
                     or c['retry_until'] > now
                     or c['modes'] - {2}
                     or width >= c['capacity']
@@ -327,6 +346,7 @@ def placement(now, jobs, cards, groups, aged, live, allocations, forecasts, fit)
                 for j in sorted(jobs,key=lambda x:(-x['priority'],x['start'],int(x['id']))):
                     if (
                         n in j['nodes']
+                        and n not in j.get('reuse_only', {})  # backfill requires an empty GPU
                         and j['priority'] and j.get('gpus',1)==1
                         and j['reason'] in ('Resources','Priority','None')
                         and live.get(j['id'],{}).get('auto') and 0 < (j['limit'] or 0) < room

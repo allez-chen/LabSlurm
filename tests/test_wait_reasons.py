@@ -132,6 +132,7 @@ class Reasons(unittest.TestCase):
         history = {("51262", "gpub"): (NOW, [(0, "card_limit")])}
         self.assertIn("优先级", w.explanation(dict(J, reason="(Priority)"), history, {})[0])
         self.assertIn("上限", w.explanation(J, history, {})[0])
+        self.assertIn("复用本账号", w.explanation(J, history, {})[1][0])
         self.assertIn("前置", w.explanation(dict(J, reason="Dependency"), {}, {})[0])
         self.assertIn(
             "等待可用资源", w.explanation(dict(J, submitted="2099-01-01T00:00:00"), history, {})[0]

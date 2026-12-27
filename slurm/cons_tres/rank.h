@@ -29,19 +29,26 @@ static bool lab_record(struct lab_card *cards, unsigned *used,struct lab_card it
     cards[(*used)++]=item;
     return true;
 }
-/* Admission tests the incumbent footprint, not footprint + request.
- * A single gang allocation can cross a threshold; the next scheduling
- * decision sees every allocated card. No running allocation is evicted. */
+/* Below the gates, preserve single-job threshold crossing. At either gate
+ * a shard job may use only its own live shared devices on this node.
+ * 'reusable' excludes exclusive, suspended, starting and completing jobs.
+ * A whole-GPU request supplies zero. No running allocation is evicted. */
 static unsigned lab_retained(const struct lab_card *cards, unsigned used,
-                             unsigned idle, bool incomplete, uint64_t demand)
+                             unsigned idle, bool incomplete, uint64_t demand,
+                             unsigned reusable)
 {
     if (incomplete || !demand || demand > 16 || used > LAB_MAX_CARDS)
         return 0;
-    if (used >= LAB_ACCOUNT_CARDS && idle < LAB_IDLE_RELAX)
-        return 0;
     unsigned local = 0;
-    for (unsigned i = 0; i < used; i++)
-        if (cards[i].here && ++local >= LAB_NODE_CARDS)
-            return 0;
+    for (unsigned i = 0; i < used; i++) {
+        if (!cards[i].here) continue;
+        if (cards[i].gpu < 0 || cards[i].gpu >= 32) return 0;
+        local |= 1U << cards[i].gpu;
+    }
+    if ((used >= LAB_ACCOUNT_CARDS && idle < LAB_IDLE_RELAX) ||
+        (unsigned)__builtin_popcount(local) >= LAB_NODE_CARDS) {
+        unsigned mask = local & reusable;
+        return (uint64_t)__builtin_popcount(mask) >= demand ? mask : 0;
+    }
     return ~0U;
 }

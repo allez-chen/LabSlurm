@@ -76,6 +76,10 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(row['samples'], 1)
         self.assertIn('resident_risk', row['reasons'])
         self.assertIn('candidate_risk', row['reasons'])
+        queue[0]['reuse_only']={'gpua':(1,)}
+        self.assertFalse(run(points))
+        queue[0]['reuse_only']={'gpua':(2,)}
+        self.assertEqual(run(points)[0]['slot'],2)
         slot['hold_jids'] = ['1']
         self.assertFalse(run(points))
 
@@ -244,6 +248,10 @@ class RealLoans(unittest.TestCase):
         def ok(t=1100, **changes):
             return self.loan.eligible(dict(row,**changes), req, live, report, self.jobs, 100, t)
         self.assertTrue(ok())
+        req['reuse_only']={'gpua':(1,)}
+        self.assertFalse(ok(slot=0))
+        self.assertTrue(ok(slot=1))
+        del req['reuse_only']
         self.jobs['27']=('PD',0,'lv-expired')
         self.assertTrue(ok())
         self.assertFalse(ok(worst_free=4095))

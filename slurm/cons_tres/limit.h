@@ -55,12 +55,12 @@ static bool lab_owner_key(job_record_t *job, char *key, size_t size)
 
 /* Use the same bound primary account as lab-submit. Never count dispatcher UID
  * as a person. An existing allocation contributes once per (node, GRES index). */
-static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_t demand)
+static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_t demand,bool shared)
 {
     char owner[256], other[256];
     if (!lab_owner_key(job,owner,sizeof(owner)))
         return job->account && !strcmp(job->account,"lab") ? 0 : ~0U;
-    unsigned masks[LAB_MAX_CARDS]={0}, used=0, loans=0;
+    unsigned masks[LAB_MAX_CARDS]={0}, used=0, loans=0, reusable=0;
     struct lab_card cards[LAB_MAX_CARDS];
     bool incomplete=false;
     int idx;
@@ -118,6 +118,9 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
                     struct lab_card item={idx,t,j->start_time,j->job_id,
                                           !strcmp(nr->name,node),NULL};
                     if(!lab_record(cards,&used,item))incomplete=true;
+                    if(shared && item.here && IS_JOB_RUNNING(j) && !IS_JOB_COMPLETING(j) &&
+                       !strcmp(gs->gres_name,"shard"))
+                        reusable |= 1U<<t;
                 }
             }
             list_iterator_destroy(gi);
@@ -127,12 +130,12 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
     unsigned idle=0;
     for(unsigned i=0;i<LAB_MAX_CARDS && idle<LAB_IDLE_RELAX;i++)
         for(unsigned bits=masks[i];bits;bits&=bits-1)idle++;
-    return lab_retained(cards,used,idle,incomplete,demand) & ~loans;
+    return lab_retained(cards,used,idle,incomplete,demand,reusable & ~loans) & ~loans;
 }
 
 static unsigned lab_allowed_cards(job_record_t *job,const char *node)
 {
-    return lab_allowed_cards_for(job,node,1);
+    return lab_allowed_cards_for(job,node,1,true);
 }
 
 /* Reject a stale reservation immediately after an in-place GRES edit. */

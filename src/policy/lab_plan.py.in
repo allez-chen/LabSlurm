@@ -157,13 +157,13 @@ def tick_fit():
     context = (lines, read_json(HOME / 'whole.json'), read_json(HOME / 'aged.json'))
 
     @lru_cache(maxsize=None)
-    def fit(node, width, unit, mps, now, *, index=None, count_needed=1):
+    def fit(node, width, unit, mps, now, *, index=None, count_needed=1, allowed_indices=None):
         return read_fit(node, width, unit, mps, now, index=index,
-                        count_needed=count_needed, context=context)
+                        count_needed=count_needed, context=context, allowed_indices=allowed_indices)
     return fit
 
 
-def read_fit(n, width, unit, mps, now, *, index=None, count_needed=1, context=None):
+def read_fit(n, width, unit, mps, now, *, index=None, count_needed=1, context=None, allowed_indices=None):
     """Advisory only. Slurm repeats all admission, quota and GRES checks."""
     try:
         header, *rows = context[0](n) if context else (STATE / (n + '.slots')).read_text().splitlines()
@@ -197,6 +197,8 @@ def read_fit(n, width, unit, mps, now, *, index=None, count_needed=1, context=No
         for line in rows:
             fit = 0
             i, used, num, mode, free, watts, cap, util, sig, _, _, low, *rest = map(int, line.split())
+            if allowed_indices is not None and i not in allowed_indices:
+                continue
             if index is not None and index != i:
                 continue
             if (

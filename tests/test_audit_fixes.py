@@ -1034,19 +1034,35 @@ int main(void) {
     struct lab_card cards[128] = {0};
     unsigned used=0;
     for (unsigned i=0;i<4;++i) {
-        assert((lab_retained(cards,used,0,false,4)!=0)==(i<3));
+        assert((lab_retained(cards,used,0,false,4,0)!=0)==(i<3));
         struct lab_card c={0,i,1,4,true,"model"};
         assert(lab_record(cards,&used,c));
         c.job_id++;
         assert(lab_record(cards,&used,c) && used==i+1);
     }
-    assert(!lab_retained(cards,used,2,false,1));
+    /* Three local cards stay capped even with two eligible idle cards. */
+    assert(lab_retained(cards,3,2,false,1,~0U)==7);
+    assert(lab_retained(cards,3,2,false,2,5)==5);
+    assert(!lab_retained(cards,3,2,false,3,5));
+    assert(!lab_retained(cards,used,2,false,1,0));
+    /* Four physical cards, two per node, one free GPU cluster-wide. */
+    cards[1].here=cards[3].here=false;
+    assert(lab_retained(cards,4,1,false,1,~0U)==5);
+    assert(lab_retained(cards,4,1,false,1,4)==4);
+    assert(!lab_retained(cards,4,1,false,2,4));
+    assert(!lab_retained(cards,4,1,false,1,2));
+    assert(!lab_retained(cards,4,1,false,1,0));
+    assert(lab_retained(cards,4,2,false,1,0)==~0U);
+    cards[0].gpu=31;
+    assert(lab_retained(cards,4,1,false,2,~0U)==((1U<<31)|4));
+    cards[0].gpu=32;
+    assert(!lab_retained(cards,4,1,false,1,~0U));
     for (unsigned i=0;i<4;++i) cards[i].here=false;
-    assert(!lab_retained(cards,4,1,false,1));
-    assert(lab_retained(cards,4,2,false,1));
-    assert(lab_retained(cards,3,0,false,16));
-    assert(!lab_retained(cards,2,4,true,1));
-    assert(!lab_retained(cards,0,4,false,17));
+    assert(!lab_retained(cards,4,1,false,1,~0U));
+    assert(lab_retained(cards,4,2,false,1,0)==~0U);
+    assert(lab_retained(cards,3,0,false,16,0)==~0U);
+    assert(!lab_retained(cards,2,4,true,1,~0U));
+    assert(!lab_retained(cards,0,4,false,17,~0U));
     return 0;
 }
 """
