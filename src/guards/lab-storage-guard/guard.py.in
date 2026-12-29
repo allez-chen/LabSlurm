@@ -429,33 +429,47 @@ def growth(report, previous):
 
 def nfs_counters(mountinfo, mountstats, previous):
     """Only count each remote filesystem once, even when several views share it."""
-    paths = {'/shared','/shared_pools/p_5090','/shared_pools/p_ada','/shared_pools/p_pro6000'}
+    paths = {'/shared', '/shared_pools/p_5090', '/shared_pools/p_ada', '/shared_pools/p_pro6000'}
     devices = {}
     for line in mountinfo.splitlines():
-        lhs, rhs = line.split(' - ',1)
+        lhs, rhs = line.split(' - ', 1)
         cols = lhs.split()
         fs, src, opts = rhs.split()[:3]
-        if cols[4] in paths and fs in ('nfs','nfs4'):
-            devices[cols[4]] = (cols[2], bool({'soft','softerr'} & set(opts.split(','))))
-    result = {}
+        if cols[4] in paths and fs in ('nfs', 'nfs4'):
+            devices[cols[4]] = (cols[2], fs, src, bool({'soft', 'softerr'} & set(opts.split(','))))
+
+    # systemd automounts have an autofs record at the same path. Match the
+    # protocol and export before choosing a representative for the filesystem.
+    candidates = {}
     current = None
     for line in mountstats.splitlines():
         parts = line.split()
         if line.startswith('device '):
             current = None
-            if len(parts)<5 or parts[4] not in devices:
+            if (len(parts) < 8 or parts[2:4] != ['mounted', 'on']
+                    or parts[5:7] != ['with', 'fstype'] or parts[4] not in devices):
                 continue
-            dev, soft = devices[parts[4]]
-            if dev not in result:
-                current = result[dev] = dict(soft=soft, path=parts[4])
+            _, fs, src, _ = devices[parts[4]]
+            if parts[7] == fs and parts[1] == src:
+                current = candidates[parts[4]] = {}
         elif current is not None and parts:
-            if parts[0]=='age:':
+            if parts[0] == 'age:' and len(parts) > 1 and parts[1].isdigit():
                 current['age'] = int(parts[1])
-            elif parts[0] in ('WRITE:', 'COMMIT:') and len(parts)>=10:
-                current[parts[0][:-1]] = [int(parts[i]) for i in (1,3,9)]
+            elif parts[0] in ('WRITE:', 'COMMIT:') and len(parts) >= 10:
+                if all(parts[i].isdigit() for i in (1, 3, 9)):
+                    current[parts[0][:-1]] = [int(parts[i]) for i in (1, 3, 9)]
+
+    # Preserve unknown devices so consumers cannot mistake missing data for zero.
+    # Prefer a complete alias. Lexical order makes the choice stable across scans.
+    result = {}
+    for path, (dev, _, _, soft) in sorted(devices.items()):
+        row = dict(candidates.get(path, {}), soft=soft, path=path)
+        if dev not in result or len(row) > len(result[dev]):
+            result[dev] = row
     for dev,row in result.items():
         old = previous.get(dev, {})
-        if (row.get('path') != old.get('path') or row.get('age',-1) < old.get('age',0)):
+        if (row['path'] != old.get('path') or 'age' not in old or 'age' not in row
+                or row['age'] < old['age']):
             continue
         for op in ('WRITE','COMMIT'):
             if op in old and op in row and len(old[op])==3:
@@ -478,6 +492,10 @@ def apply(report):
         counters = nfs_counters(Path('/proc/self/mountinfo').read_text(),
                                 Path('/proc/self/mountstats').read_text(), last.get('nfs',{}))
         report['nfs'] = counters
+        incomplete = sorted(r['path'] for r in counters.values()
+                            if not {'age', 'WRITE', 'COMMIT'} <= r.keys())
+        if not counters or incomplete:
+            print(node, 'NFS counters incomplete', incomplete, flush=True)
         for entry in counters.values():
             for op in ('WRITE', 'COMMIT'):
                 delta = entry.get(op+'_delta')

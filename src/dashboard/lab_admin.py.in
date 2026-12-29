@@ -12,6 +12,8 @@ import threading
 import time
 from urllib.parse import quote
 
+from lab_metrics import nfs_sample_valid
+
 ROUTE = "/admin"
 TABS = ("overview", "nodes", "jobs", "accounts", "system")
 AUDIT_PATH = Path("/var/lib/slurm/lab_admin_audit.jsonl")
@@ -861,7 +863,13 @@ def _render_overview_tab(
         except (OSError,ValueError,TypeError,AttributeError,KeyError):
             pass
         report = node_states.get(n,{}).get('storage') or {}
-        for client in report.get('nfs',{}).values():
+        if not nfs_sample_valid(report, now):
+            findings.append(('warn', f'{n} NFS 写入计数不完整',
+                             '核对挂载类型、WRITE 和 COMMIT 计数以及采样时间。', ''))
+        clients = report.get('nfs') if isinstance(report, dict) else None
+        for client in clients.values() if isinstance(clients, dict) else ():
+            if not isinstance(client, dict):
+                continue
             for op in ('WRITE','COMMIT'):
                 diff = client.get(op+'_delta')
                 if isinstance(diff,list) and len(diff)==3 and (diff[1] or diff[2]):

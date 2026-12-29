@@ -20,8 +20,8 @@ LabSlurm 的主备各用一份本地状态。常规同步约每 15 秒发送一�
 
 ### 推荐目标
 
-1. 将两个控制器移到独立管理主机或可独立隔离的虚拟机。设置第三个独立投票点，投票成员分布在不同供电和网络故障域。可用 Pacemaker/Corosync 与独立仲裁设备。仲裁选择接管方，带外电源、虚拟化平台或存储隔离必须证明旧写端已失去写能力。不能使用与训练进程共用的整机断电作为日常切换方案。参考 [Red Hat 仲裁与隔离说明](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/10/html/configuring_and_managing_high_availability_clusters/configuring-cluster-quorum)。
-2. 采用 [Slurm 官方主备架构](https://slurm.schedmd.com/quickstart_admin.html)，给两端提供一致、低延迟、有独立高可用保护的 StateSaveLocation。迁移后关闭当前向状态目录整树替换的快照写入。只能有一个提升决策入口，不能让原生超时、自定义故障转移和集群管理器并行抢占。若选择由外部资源管理器串行启动唯一 slurmctld，就必须关闭冲突的自动升主路径。
+1. 将两个控制器移到独立管理主机或可独立隔离的虚拟机。设置第三个独立投票点，投票成员分布在不同供电和网络故障域。可用 Pacemaker/Corosync 与独立仲裁设备。仲裁选择接管方，带外电源、虚拟化平台或存储隔离必须证明旧写端已失去写能力。不能使用与训练进程共用的整机断电作为日常切换方案。参考 [Red Hat 仲裁与隔离说明](https://docs.redhat.com/en/documentation/red_hat_enterprise_linux/9/html/configuring_and_managing_high_availability_clusters/assembly_overview-of-high-availability-configuring-and-managing-high-availability-clusters)。
+2. 采用 [Slurm 官方主备架构](https://slurm.schedmd.com/quickstart_admin.html)，给两端提供一致、低延迟、有独立高可用保护的 StateSaveLocation。Slurm 官方不建议使用 NFS 共享该控制器状态目录，不宜直接复用训练共享盘。迁移后关闭当前向状态目录整树替换的快照写入。只能有一个提升决策入口，不能让原生超时、自定义故障转移和集群管理器并行抢占。若选择由外部资源管理器串行启动唯一 slurmctld，就必须关闭冲突的自动升主路径。
 3. 让持有仲裁的一端取得单调递增的写入代次。先完成旧端隔离与状态检查，再启动原生写端，最后开放提交代理、管理操作、预留与计费定时器、VIP 和 Web。所有变更入口核对代次，过期端不可提交。仅在 Web 或 Python 工具加锁不能阻止原生调度器写入。
 4. 旧主恢复时保持只读，核对代次、作业实例、账本覆盖和状态目录后先作为被动端加入。人工确认切换窗口，避免立即回切。若仍使用异步复制，明确记录最后确认与故障之间的风险区间，不宣称零数据丢失。
 
@@ -39,7 +39,7 @@ LabSlurm 的主备各用一份本地状态。常规同步约每 15 秒发送一�
 ## P0-2　分离共享盘和记账
 
 1. **先恢复演练。** 将最新及较早一份归档分别导入隔离数据库，校验集群、账号、关联、QoS、TRES、作业及步骤。将数据库实例号、SLUID、提交和开始时间与原始 sacct 记录核对。分开检查本地 usage.db 的有价、待核价及待确认区间。记录实际恢复时间和最多可能缺失的提交区间。
-2. **独立记账。** 先部署独立备份与单一可写数据库端点。可评估三数据节点的同步复制，验证主分区、同步状态和写入隔离后再接入。主备 slurmdbd 访问同一数据库，在 slurm.conf 配置 [AccountingStorageBackupHost](https://slurm.schedmd.com/slurm.conf.html)，在 slurmdbd.conf 配置 [DbdBackupHost](https://slurm.schedmd.com/slurmdbd.conf.html)。测试故障时缓存事件重放、去重和主库恢复，不把两个独立库当成统一记账。
+2. **独立记账。** 先部署独立备份与单一可写数据库端点。可评估三数据节点的同步复制，验证主分区、同步状态和写入隔离后再接入。按 [Slurm 记账指南](https://slurm.schedmd.com/accounting.html) 核对两端认证、服务账号及数据库访问条件，保留站点已验证的业务账号绑定。主备 slurmdbd 访问同一数据库，在 slurm.conf 配置 [AccountingStorageBackupHost](https://slurm.schedmd.com/slurm.conf.html)，在 slurmdbd.conf 配置 [DbdBackupHost](https://slurm.schedmd.com/slurmdbd.conf.html)。测试故障时缓存事件重放、去重和主库恢复，不把两个独立库当成统一记账。
 3. **独立存储。** 对共享根和每个池列出导出端点、源设备、文件系统标识、容量、带宽、NFS 视图、ACL 和跨机绑定。以独立高可用存储服务承接，保留路径、属主、硬链接、软链接、扩展属性、环境和数据依赖。客户端挂载策略和存储健康检查独立于 GPU 节点的状态。断连时只阻止相关新作业。
 4. **切换顺序。** 低优先级做首次复制并校验样本。停派相关新依赖，等活动任务释放旧句柄和未落盘日志，检查排队任务依赖。将旧导出冻结为只读，完成最后增量与双向清单核对。逐客户端切换并验证新后端，再开放新写入。不可在训练占用挂载时强制卸载。
 5. **验收。** 覆盖中途断连、写失败、目录同步、进程异常退出、旧检查点加载、跨机访问和故障切回。分别测量调度、存储、原生记账和本地计费的恢复时间与数据缺口。若需回退，先冻结新写端、回收并校验切换后增量，确认只剩一个可写端，再恢复原挂载和依赖映射。

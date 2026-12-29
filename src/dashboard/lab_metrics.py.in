@@ -22,6 +22,25 @@ def split_gpu_procs(g):
     return slr, active_leg, stub_leg
 
 
+def nfs_sample_valid(disks, now):
+    if not isinstance(disks, dict):
+        return False
+    stamp, clients = disks.get('timestamp'), disks.get('nfs')
+    if not (type(stamp) in (float, int) and -3 <= now - stamp <= 120
+            and isinstance(clients, dict) and clients):
+        return False
+    for client in clients.values():
+        if not (isinstance(client, dict) and type(client.get('soft')) is bool
+                and type(client.get('age')) is int and client['age'] >= 0):
+            return False
+        for op in ('WRITE', 'COMMIT'):
+            sample = client.get(op)
+            if not (isinstance(sample, list) and len(sample) == 3
+                    and all(type(count) is int and count >= 0 for count in sample)):
+                return False
+    return True
+
+
 def render_metrics(st):
     lines = [
         "# HELP slurm_lab_gpu_total Total GPUs per node",
@@ -51,18 +70,14 @@ def render_metrics(st):
         return now-stamp if type(stamp) in (float,int) and math.isfinite(stamp) else None
     for n, nd in st["nodes"].items():
         disks = nd.get('storage') or {}
-        t = age(disks.get('timestamp'))
-        clients = disks.get('nfs')
-        valid = (t is not None and -3 <= t <= 120 and isinstance(clients,dict)
-                 and all(isinstance(v,dict) and type(v.get('soft')) is bool for v in clients.values()))
+        valid = nfs_sample_valid(disks, now)
         lines.append(f'slurm_lab_nfs_sample_valid{{node="{n}"}} {int(valid)}')
         if valid:
-            lines.append(f'slurm_lab_nfs_soft_mounts{{node="{n}"}} {sum(v["soft"] for v in clients.values())}')
-            for op in ('WRITE','COMMIT'):
-                samples = [v.get(op) for v in clients.values()]
-                if all(isinstance(x,list) and len(x)==3 and type(x[2]) is int for x in samples):
-                    total = sum(x[2] for x in samples)
-                    lines.append(f'slurm_lab_nfs_io_errors{{node="{n}",operation="{op}"}} {total}')
+            clients = disks['nfs'].values()
+            lines.append(f'slurm_lab_nfs_soft_mounts{{node="{n}"}} {sum(v["soft"] for v in clients)}')
+            for op in ('WRITE', 'COMMIT'):
+                total = sum(v[op][2] for v in clients)
+                lines.append(f'slurm_lab_nfs_io_errors{{node="{n}",operation="{op}"}} {total}')
         gpus = nd.get('gpus') or []
         age_s = age(nd.get('data_timestamp', nd.get('timestamp')))
         generated = age(nd.get('timestamp'))

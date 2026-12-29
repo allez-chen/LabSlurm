@@ -126,6 +126,72 @@ class Mounts(unittest.TestCase):
         reset = guard.nfs_counters(mounts, body.replace('333', '1'), first)
         self.assertNotIn('WRITE_delta', reset['0:42'])
 
+    def test_automount_does_not_shadow_real_nfs_statistics(self):
+        path = '/shared_pools/p_ada'
+        mounts = (
+            f'1 1 0:01 / {path} rw - autofs systemd-1 rw\n'
+            f'3 1 0:03 / {path} rw - nfs4 storage:/export rw,soft\n'
+            '4 1 0:04 / /shared_pools/p_5090 rw - nfs4 other:/pool rw,hard\n'
+            '2 1 0:04 / /shared rw - nfs4 other:/pool rw,hard'
+        )
+        automount = f'device systemd-1 mounted on {path} with fstype autofs'
+        body = (
+            f'device storage:/export mounted on {path} with fstype nfs4 statvers=1.1\n'
+            ' age: 72\n WRITE: 150 160 2 1 2 3 4 5 7\n COMMIT: 4 4 0 1 2 3 4 5 3'
+        )
+        first = (
+            'device other:/pool mounted on /shared with fstype nfs4 statvers=1.1\n'
+            ' age: 102\n WRITE: 140 140 0 0 1 2 3 4 0\n COMMIT: 1 1 0 0 1 2 3 4 0'
+        )
+        second = first.replace('/shared', '/shared_pools/p_5090')
+        wrong = body.replace('storage:/export', 'storage:/wrong').replace('4 5 7', '4 5 9')
+        rows = [automount, wrong, second, body, first]
+        a = guard.nfs_counters(mounts, '\n'.join(rows), {})
+        self.assertEqual(set(a), {'0:03', '0:04'})
+        self.assertEqual(a['0:03']['WRITE'], [150, 2, 7])
+        self.assertEqual(a['0:03']['COMMIT'], [4, 0, 3])
+        self.assertEqual(a['0:04']['path'], '/shared')
+        self.assertFalse(a['0:04']['soft'])
+        self.assertEqual(a, guard.nfs_counters(mounts, '\n'.join(reversed(rows)), {}))
+        b = guard.nfs_counters(mounts, '\n'.join(rows).replace('4 5 7', '4 5 8'), a)
+        self.assertEqual(b['0:03']['WRITE_delta'], [0, 0, 1])
+
+    def test_missing_exports_and_incomplete_metrics_never_advertise_zero(self):
+        import lab_metrics as metrics
+
+        path = '/shared_pools/p_ada'
+        mounts = f'3 1 0:03 / {path} rw - nfs4 storage:/export rw,soft'
+        body = f'device systemd-1 mounted on {path} with fstype autofs'
+        incomplete = guard.nfs_counters(mounts, body, {})
+        self.assertNotIn('WRITE', incomplete['0:03'])
+        good = dict(soft=True, age=0, WRITE=[1, 0, 0], COMMIT=[1, 0, 3])
+        bad = [
+            None,
+            {},
+            incomplete,
+            {'other': good, 'a': {}},
+            {'a': dict(good, age=None)},
+            {'a': dict(good, COMMIT=[1, 0, -1])},
+            {'a': dict(good, WRITE=[True, 0, 3])},
+            {'a': dict(good, WRITE=None)},
+        ]
+
+        def output(clients):
+            nd = dict(storage=dict(timestamp=50, nfs=clients))
+            with patch.object(metrics.time, 'time', return_value=60):
+                return metrics.render_metrics(dict(nodes={'gpua': nd}, queue_error=True))
+
+        for clients in bad:
+            text = output(clients)
+            self.assertIn('slurm_lab_nfs_sample_valid{node="gpua"} 0', text)
+            self.assertNotIn('slurm_lab_nfs_io_errors{', text)
+        text = output({'0:3': good, '0:4': dict(good, soft=False)})
+        self.assertIn('slurm_lab_nfs_sample_valid{node="gpua"} 1', text)
+        self.assertIn('slurm_lab_nfs_soft_mounts{node="gpua"} 1', text)
+        self.assertIn('slurm_lab_nfs_io_errors{node="gpua",operation="WRITE"} 0', text)
+        self.assertIn('slurm_lab_nfs_io_errors{node="gpua",operation="COMMIT"} 6', text)
+        self.assertFalse(metrics.nfs_sample_valid(dict(timestamp=50, nfs={'x': good}), 171))
+
     def test_pressure_forecast_never_changes_level(self):
         prior = {}
 
