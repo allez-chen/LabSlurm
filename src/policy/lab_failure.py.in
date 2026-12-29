@@ -5,10 +5,12 @@ from pathlib import Path
 
 NODES = @@HOST_ALIASES@@
 NODE = NODES.get(socket.gethostname().split('.')[0])
-SOCK = '/run/lab-failure-events.sock'
+SOCK = '/run/lab-failure-collector.sock'
 # Existing one-boot listeners drain their descriptors; new submissions
 # go to the persistent, socket-activated collector only.
-DATA = Path('/var/lib/lab-failure-labels')
+DATA = Path('/var/lib/lab-failure-collector')
+PREVIOUS = Path('/var/lib/lab-failure-labels')
+RUNTIME = Path('/run/lab-failure-collector/status.json')
 LIMIT = 65536
 RULES = [
     ('acl_busy', r'\[lab-mps\].*(?:BlockingIOError|EAGAIN|EWOULDBLOCK|acl_busy)'),
@@ -312,13 +314,14 @@ def tag(fd, offset):
 
 
 def check(pending, now):
+    count = 0
     ended = {}
     for key, (_, _, pid, _) in pending.items():
         if not Path('/proc/%d' % pid).exists():
             jid = key[0] if isinstance(key, tuple) else key
             ended.setdefault(jid, []).append(key)
     if not ended:
-        return
+        return 0
     lines = subprocess.check_output(
         [
             '/opt/lab-slurm/25.11.9/bin/sacct',
@@ -347,13 +350,26 @@ def check(pending, now):
             code = tag(fd, offset)
             if code in LABELS:
                 store(DATA / (j + '-' + str(start) + '.json'), [j, start, end, code])
+                count += 1
                 print('classified', j, code, flush=True)
         finally:
             os.close(fd)
+    return count
 
 
 def serve():
+    import hashlib
+    global DATA
     sock = socket.socket(fileno=3)
+    endpoint = sock.getsockname()
+    if endpoint == '/run/lab-failure-events.sock':
+        DATA = PREVIOUS
+    elif endpoint != SOCK:
+        raise RuntimeError("unexpected activation socket")
+    # Fingerprint once at startup. Never report new bytes just because the file changed.
+    build = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    since = int(time.time())
+    classified = 0
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
     sock.settimeout(1)
     pending = {}
@@ -387,7 +403,10 @@ def serve():
                             os.close(fd)
                             pending.pop(j)
                             gone.pop(j, None)
-                check(pending, now)
+                classified += check(pending, now)
+                if endpoint == SOCK:
+                    store(RUNTIME, dict(ts=now, pid=os.getpid(), since=since, endpoint=endpoint,
+                                        loaded_sha256=build, pending=len(pending), classified=classified))
                 gone = {k: v for k, v in gone.items() if k in pending}
         except Exception as exc:
             print('diagnostic skipped', type(exc).__name__, flush=True)

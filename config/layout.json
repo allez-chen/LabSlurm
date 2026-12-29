@@ -230,7 +230,7 @@
       "worker",
       "edge"
     ],
-    "path": "/etc/systemd/system/lab-failure-labels.service",
+    "path": "/etc/systemd/system/lab-failure-collector.service",
     "source": "systemd/lab-failure-labels.service",
     "mode": "0o644"
   },
@@ -238,7 +238,7 @@
     "nodes": [
       "worker"
     ],
-    "path": "/etc/systemd/system/lab-failure-labels.service.d/ada.conf",
+    "path": "/etc/systemd/system/lab-failure-collector.service.d/ada.conf",
     "source": "systemd/lab-failure-labels.service.d/ada.conf.in",
     "mode": "0o644"
   },
@@ -249,7 +249,7 @@
       "worker",
       "edge"
     ],
-    "path": "/etc/systemd/system/lab-failure-labels.socket",
+    "path": "/etc/systemd/system/lab-failure-collector.socket",
     "source": "systemd/lab-failure-labels.socket",
     "mode": "0o644"
   },
@@ -2691,5 +2691,38 @@
     "path": "/etc/systemd/system/lab-orphan-recovery.timer",
     "source": "systemd/lab-orphan-recovery.timer",
     "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_request.py",
+    "source": "src/policy/lab_request.py",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab_hold.py",
+    "source": "src/policy/lab_hold.py.in",
+    "mode": "0o644"
+  },
+  {
+    "nodes": [
+      "head",
+      "standby",
+      "worker",
+      "edge"
+    ],
+    "path": "/opt/lab-slurm/bin/lab-checkpoint",
+    "source": "src/commands/lab-checkpoint",
+    "mode": "0o755"
   }
 ]

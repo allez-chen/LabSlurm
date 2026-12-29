@@ -1,6 +1,7 @@
 """Stateless resource, accounting and time formatting for the web and metrics endpoints."""
 
 import html
+import math
 import time
 
 PER_USER_NODES = frozenset(@@PER_USER_NODES@@)
@@ -36,33 +37,65 @@ def render_metrics(st):
         "# HELP slurm_lab_jobs_count Current Slurm jobs by state",
         "# TYPE slurm_lab_jobs_count gauge",
     ]
+    for name, help_text in (
+        ('queue_valid','The job query completed without an error'),
+        ('gpu_sample_valid','Complete, recent GPU and PID inventory'),
+        ('gpu_sample_age_seconds','Age of the effective GPU observation'),
+        ('nfs_io_errors','Cumulative per-mount WRITE and COMMIT errors'),
+        ('nfs_soft_mounts','Distinct writable client filesystems using soft timeouts'),
+        ('nfs_sample_valid','Fresh NFS counters are available'),
+    ):
+        lines += [f'# HELP slurm_lab_{name} {help_text}', f'# TYPE slurm_lab_{name} gauge']
+    now = time.time()
+    def age(stamp):
+        return now-stamp if type(stamp) in (float,int) and math.isfinite(stamp) else None
     for n, nd in st["nodes"].items():
-        gpus = nd.get("gpus", [])
-        lines.append(f'slurm_lab_gpu_total{{node="{n}"}} {len(gpus)}')
-        lines.append(
-            f'slurm_lab_gpu_legacy_busy{{node="{n}"}} {sum(1 for g in gpus if not g.get("slurm_pids") and split_gpu_procs(g)[1])}'
-        )
-        lines.append(
-            f'slurm_lab_gpu_slurm_busy{{node="{n}"}} {sum(1 for g in gpus if g.get("slurm_pids"))}'
-        )
+        disks = nd.get('storage') or {}
+        t = age(disks.get('timestamp'))
+        clients = disks.get('nfs')
+        valid = (t is not None and -3 <= t <= 120 and isinstance(clients,dict)
+                 and all(isinstance(v,dict) and type(v.get('soft')) is bool for v in clients.values()))
+        lines.append(f'slurm_lab_nfs_sample_valid{{node="{n}"}} {int(valid)}')
+        if valid:
+            lines.append(f'slurm_lab_nfs_soft_mounts{{node="{n}"}} {sum(v["soft"] for v in clients.values())}')
+            for op in ('WRITE','COMMIT'):
+                samples = [v.get(op) for v in clients.values()]
+                if all(isinstance(x,list) and len(x)==3 and type(x[2]) is int for x in samples):
+                    total = sum(x[2] for x in samples)
+                    lines.append(f'slurm_lab_nfs_io_errors{{node="{n}",operation="{op}"}} {total}')
+        gpus = nd.get('gpus') or []
+        age_s = age(nd.get('data_timestamp', nd.get('timestamp')))
+        generated = age(nd.get('timestamp'))
+        if age_s is not None:
+            lines.append(f'slurm_lab_gpu_sample_age_seconds{{node="{n}"}} {max(0,age_s):.3f}')
+        valid = (bool(gpus) and age_s is not None and -3 <= age_s <= 120
+                 and generated is not None and -3 <= generated <= 120
+                 and nd.get('probe_ok') is True and nd.get('apps_query_ok') is True
+                 and nd.get('telemetry_healthy', True) is True)
+        lines.append(f'slurm_lab_gpu_sample_valid{{node="{n}"}} {int(valid)}')
+        if not valid:
+            continue
+        active = [any(str(p.get('pid','')).isdigit() and int(p['pid'])>0
+                      for p in g.get('slurm_pids', [])) for g in gpus]
+        legacy = sum(1 for g, busy in zip(gpus,active) if not busy and
+                     split_gpu_procs(dict(g, slurm_pids=[]))[1])
+        lines.extend([f'slurm_lab_gpu_total{{node="{n}"}} {len(gpus)}',
+                      f'slurm_lab_gpu_legacy_busy{{node="{n}"}} {legacy}',
+                      f'slurm_lab_gpu_slurm_busy{{node="{n}"}} {sum(active)}'])
         for g in gpus:
-            idx = g["index"]
-            lines.append(f'slurm_lab_gpu_util_percent{{node="{n}",gpu="{idx}"}} {g.get("util_gpu", 0)}')
-            lines.append(f'slurm_lab_gpu_power_watts{{node="{n}",gpu="{idx}"}} {g.get("power_w", 0)}')
-    run_cnt = sum(
-        1 for j in st["jobs"] if j["state"] == "R" and not j["name"].startswith("legacy-gpu-hold-")
-    )
-    st_cnt = sum(
-        j["state"] == "ST" and not j["name"].startswith("legacy-gpu-hold-") for j in st["jobs"]
-    )
-    lines.append(f'slurm_lab_jobs_count{{state="stopped"}} {st_cnt}')
-    hold_cnt = sum(
-        1 for j in st["jobs"] if j["state"] == "R" and j["name"].startswith("legacy-gpu-hold-")
-    )
-    pd_cnt = sum(1 for j in st["jobs"] if j["state"] == "PD")
-    lines.append(f'slurm_lab_jobs_count{{state="running"}} {run_cnt}')
-    lines.append(f'slurm_lab_jobs_count{{state="legacy_hold"}} {hold_cnt}')
-    lines.append(f'slurm_lab_jobs_count{{state="pending"}} {pd_cnt}')
+            for field, metric in [('util_gpu','util_percent'), ('power_w','power_watts')]:
+                value = g.get(field)
+                if type(value) in (int,float) and math.isfinite(value) and value >= 0:
+                    lines.append(f'slurm_lab_gpu_{metric}{{node="{n}",gpu="{g["index"]}"}} {value}')
+    available = st.get('queue_error') is False and isinstance(st.get('jobs'),list)
+    lines.append(f'slurm_lab_queue_valid {int(available)}')
+    if available:
+        rows = st['jobs']
+        for state, code in [('stopped','ST'),('running','R'),('pending','PD')]:
+            count = sum(j['state']==code and not j.get('system_hold') for j in rows)
+            lines.append(f'slurm_lab_jobs_count{{state="{state}"}} {count}')
+        holds = sum(1 for j in rows if j['state']=='R' and j.get('system_hold'))
+        lines.append(f'slurm_lab_jobs_count{{state="legacy_hold"}} {holds}')
     grouped = {}
     for line in lines:
         family = line.split()[2] if line.startswith('#') else line.partition('{')[0]

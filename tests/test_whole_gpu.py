@@ -618,10 +618,11 @@ static void *list_next(list_itr_t *it){
 #define list_append(s,x) ((s)->data[(s)->n++]=(x))
 #define bit_size(b) 32
 #define bit_test(b,i) ((*(b)) & (1U<<(i)))
-#define IS_JOB_RUNNING(x) ((x)->state==1)
-#define IS_JOB_COMPLETING(x) ((x)->state==2)
-#define IS_JOB_SUSPENDED(x) ((x)->state==3)
-#define IS_JOB_CONFIGURING(x) ((x)->state==4)
+/* Slurm 25.11 stores flags above the base state. */
+#define IS_JOB_RUNNING(x) (((x)->state&0xff)==1)
+#define IS_JOB_COMPLETING(x) ((x)->state&(1<<15))
+#define IS_JOB_SUSPENDED(x) (((x)->state&0xff)==2)
+#define IS_JOB_CONFIGURING(x) ((x)->state&(1<<14))
 #define IS_NODE_DOWN(x) false
 #define IS_NODE_DRAIN(x) false
 #define IS_NODE_NO_RESPOND(x) false
@@ -672,7 +673,11 @@ int main(void) {
     assert(lab_allowed_cards(&req,"a")==3);
     req.account="lab";req.comment="LAB_OWNER=demo;LAB_TARGET=auto;";
     assert(lab_allowed_cards(&req,"a")==3);
-    for(int k=2;k<=4;k++){live[1].state=k;assert(lab_allowed_cards(&req,"a")==1);}
+    int transitional[]={2,1<<14,1|(1<<14),1|(1<<15)};
+    for(int k=0;k<4;k++){
+        live[1].state=transitional[k];
+        assert(lab_allowed_cards(&req,"a")==1);
+    }
     live[1].state=1;gs[1].gres_name="gpu";
     assert(lab_allowed_cards(&req,"a")==1);
     gs[1].gres_name="shard";live[1].admin_comment="loan";

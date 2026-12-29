@@ -387,6 +387,37 @@ def check_threads(tasks, expected, v1=V1):
     return total_tids > 0
 
 
+class RolledBack(ValueError):
+    """All cgroups and task affinities returned to the previous grant."""
+
+
+class RollbackUnverified(ValueError):
+    """Do not try another resize without re-reading the hierarchy."""
+
+
+def thread_generation(root, v1=V1):
+    # Only consulted on a failure or when reconsidering a cooled grant.
+    try:
+        _, leaves = _collect_cgroup_tree(root, v1)
+        tids = []
+        for d in leaves:
+            tids.extend((d / ('tasks' if v1 else 'cgroup.threads')).read_bytes().split())
+            if len(tids) > 16384:
+                return None
+        return hash(tuple(sorted(tids))) if tids else None
+    except (ValueError, OSError):
+        return None
+
+
+def retry_delay(last, reason, generation, now, operation):
+    repeated = (last.get('reason') == reason and last.get('generation') == generation
+                and 0 <= now - last.get('ts', 0) <= 1800)
+    count = min(5, last['count'] + 1) if repeated else 1
+    # Never delay a return because an expansion failed.
+    delay = min(900, 60 * 2**(count - 1)) if operation in ('borrow', 'shared') else 60
+    return dict(reason=reason, generation=generation, count=count, ts=now, after=now+delay)
+
+
 def change(root, ident, base, old, new, v1=V1):
     """Pin cgroup file descriptors. Expand ancestors first, contract leaves first."""
     if not base or not base <= old or not base <= new or old == new:
@@ -443,11 +474,18 @@ def change(root, ident, base, old, new, v1=V1):
                 raise ValueError('not effective')
             if not check_threads(leaves, new, v1):
                 raise ValueError('affinity did not follow')
-        except BaseException:
-            for fd in modified:
-                write(fd, old | new)
-            for fd in reversed(modified):
-                write(fd, old)
+        except BaseException as exc:
+            try:
+                for fd in modified:
+                    write(fd, old | new)
+                for fd in reversed(modified):
+                    write(fd, old)
+                if any(read(fd, effective) != old for fd in handles) or not check_threads(leaves, old, v1):
+                    raise ValueError('rollback mismatch')
+            except (OSError, ValueError) as failure:
+                raise RollbackUnverified('rollback not verified') from failure
+            if isinstance(exc, (ValueError, OSError)):
+                raise RolledBack(str(exc)) from exc
             raise
     finally:
         for fd in handles:
@@ -517,7 +555,9 @@ class Agent:
             for j, m in self.meta.items()
             if (j in q and self.q.get(j) == q[j] and self.generation.get(j) == generation.get(j))
         }
-        self.cool = {k: v for k, v in self.cool.items() if v > now and k[0] in q}
+        self.cool = {k: v for k, v in self.cool.items() if k[0] in q
+                     and generation.get(k[0]) == k[2] and q[k[0]].get('start') == k[1]
+                     and 0 <= now-v['ts'] <= 1800}
         self.q = q
         self.generation = generation
         self.qstamp = now
@@ -577,6 +617,7 @@ class Agent:
                 dt = now - prev['ts']
                 r.update(
                     first=prev['first'],
+                    resizes=prev.get('resizes', {}).copy(),
                     samples=prev['samples'],
                     hist=prev['hist'],
                     peak=prev['peak'],
@@ -612,8 +653,19 @@ class Agent:
         old = set(r['ids'])
         if not self.apply or r['mode'] != 'auto' or not r.get('key'):
             return False
-        if now < self.cool.get((j, r['start']), 0):
-            return False
+        operation = 'expand' if why in ('borrow', 'shared') else why
+        ident = (j, r['start'], r['inode'], operation)
+        last = self.cool.get(ident, {})
+        if now < last.get('after', 0):
+            if now-last['ts'] < 60 or now-last.get('checked', 0) < WINDOW:
+                return False
+            last['checked'] = now
+            generation = thread_generation(groups[j])
+            if not generation or generation == last.get('generation'):
+                return False
+        counts = r.setdefault('resizes', {})
+        def bump(field):
+            counts[field] = counts.get(field, 0) + 1
         try:
             fresh = queue()
             if fresh != self.q or self.generation != {k: p.stat().st_ino for k, p in paths().items()}:
@@ -623,11 +675,22 @@ class Agent:
                 return False
             if not goal <= self.online or abs(len(old) - len(goal)) > 1:
                 raise ValueError('out of range')
+            bump('attempts')
             change(groups[j], r['inode'], base, old, goal)
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            self.cool[(j, r['start'])] = now + 60
-            print('CPU Auto held', j, type(exc).__name__, str(exc)[:98], flush=True)
+            if isinstance(exc, RolledBack):
+                bump('rollbacks')
+            elif isinstance(exc, RollbackUnverified):
+                bump('unverified')
+                self.qstamp = 0
+            reason = str(exc)[:98] if isinstance(exc, ValueError) else type(exc).__name__
+            record = retry_delay(last, reason, thread_generation(groups[j]), now, why)
+            self.cool[ident] = record
+            print('CPU Auto held', j, type(exc).__name__, reason,
+                  'cooldown', int(record['after']-now), flush=True)
             return False
+        self.cool.pop(ident, None)
+        bump(operation)
         for field in ('cpu_window', 'core_raw', 'core30', 'own30'):
             r.pop(field, None)
         r.update(ids=sorted(goal), cap=len(goal), cold=0.0, last_change=now)

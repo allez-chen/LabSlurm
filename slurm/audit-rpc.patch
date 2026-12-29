@@ -1,0 +1,85 @@
+--- a/src/slurmctld/controller.c
++++ b/src/slurmctld/controller.c
+@@ -1633,0 +1634,65 @@
++/* LabSlurm, 2026-12-30. Coalesce only high-rate service inventory polls.
++ * No mutation, job-specific lookup, non-service caller or unknown RPC is
++ * admitted to the cache. RPC processing, statistics and errors are unchanged. */
++static bool _lab_query_log(slurm_msg_t *msg, unsigned *prior)
++{
++	typedef struct {
++		char ip[64];
++		uid_t uid;
++		uint16_t type, protocol;
++		unsigned repeats;
++		time_t first;
++	} query_t;
++	static query_t cache[256];
++	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
++	char ip[64] = {0};
++	time_t now;
++	unsigned i;
++	query_t *slot;
++	bool emit = true;
++
++	*prior = 0;
++	if ((msg->auth_uid != 0) && (msg->auth_uid != slurm_conf.slurm_user_id))
++		return true;
++	switch (msg->msg_type) {
++	case REQUEST_PARTITION_INFO:
++	case REQUEST_JOB_INFO:
++	case REQUEST_NODE_INFO:
++	case REQUEST_CONTROL_STATUS:
++		break;
++	default:
++		return true;
++	}
++	if ((msg->address.ss_family != AF_INET) &&
++	    (msg->address.ss_family != AF_INET6))
++		return true;
++	slurm_get_ip_str(&msg->address, ip, sizeof(ip));
++	if (!ip[0])
++		return true;
++	now = time(NULL);
++	i = msg->msg_type + 31 * msg->auth_uid + 17 * msg->protocol_version;
++	for (const char *p = ip; *p; p++)
++		i = 33 * i + (unsigned char) *p;
++	slot = &cache[i % 256];
++	slurm_mutex_lock(&lock);
++	if (slot->uid == msg->auth_uid && slot->type == msg->msg_type &&
++	    slot->protocol == msg->protocol_version && !strcmp(slot->ip, ip)) {
++		if ((now >= slot->first) && (now - slot->first < 60)) {
++			if (slot->repeats < UINT32_MAX)
++				slot->repeats++;
++			emit = false;
++		} else
++			*prior = slot->repeats;
++	}
++	if (emit) {
++		memcpy(slot->ip, ip, sizeof(ip));
++		slot->uid = msg->auth_uid;
++		slot->type = msg->msg_type;
++		slot->protocol = msg->protocol_version;
++		slot->first = now;
++		slot->repeats = 0;
++	}
++	slurm_mutex_unlock(&lock);
++	return emit;
++}
++
+@@ -1653,3 +1718,13 @@
+-	log_flag(AUDIT_RPCS, "[%s] msg_type=%s uid=%u client=[%pA] protocol=%u",
+-		 conmgr_fd_get_name(con), rpc_num2string(msg->msg_type),
+-		 msg->auth_uid, &msg->address, msg->protocol_version);
++	if (slurm_conf.debug_flags & DEBUG_FLAG_AUDIT_RPCS) {
++		unsigned prior;
++
++		if (_lab_query_log(msg, &prior)) {
++			log_flag(AUDIT_RPCS, "[%s] msg_type=%s uid=%u client=[%pA] protocol=%u",
++				 conmgr_fd_get_name(con), rpc_num2string(msg->msg_type),
++				 msg->auth_uid, &msg->address, msg->protocol_version);
++			if (prior)
++				log_flag(AUDIT_RPCS, "previous service queries=%u type=%s uid=%u client=[%pA]",
++					 prior, rpc_num2string(msg->msg_type),
++					 msg->auth_uid, &msg->address);
++		}
++	}

@@ -21,6 +21,7 @@ from lab_metrics import (
 )
 from lab_slurm_gres import query_slurm_gres_allocations
 import lab_billing_identity as billing_id
+import lab_hold
 import lab_profile
 import lab_accounts as accounts
 import lab_notices
@@ -41,6 +42,7 @@ import lab_dashboard as dashboard
 import lab_web_policy as web_policy
 from urllib.parse import parse_qs, quote, urlparse
 
+HA_RECEIVE = threading.Lock()
 STATE_DIR = Path("/run/lab-gpu-state")
 DISK_STATE_DIR = Path("/data/slurm_shared/logs/gpu_state")
 SHARED_USERS_DIR = Path("/data/slurm_shared/users")
@@ -774,9 +776,13 @@ def _read_status():
         [f"{SLURM_BIN}/squeue", "-h", "-o", "%i|%P|%j|%u|%U|%t|%M|%N|%n|%b|%R|%Q|%V|%S|%k"]
     )
     jobs = []
+    queue_error = squeue_raw.startswith("ERR:")
     for line in squeue_raw.splitlines():
         parts = line.split("|", 14)
-        if len(parts) >= 11:
+        if len(parts) != 15:
+            queue_error |= bool(line.strip())
+            continue
+        if len(parts) == 15:
             u = parts[3]
             uid_s = parts[4]
             alloc_node = parts[7]
@@ -818,6 +824,7 @@ def _read_status():
                     "id": parts[0],
                     "partition": parts[1],
                     "name": parts[2],
+                    "system_hold": lab_hold.verified(parts[2], uid_s, alloc_node or req_node, comment),
                     "user": u,
                     "target_user": target_u,
                     "state": parts[5],
@@ -865,9 +872,9 @@ def _read_status():
         ]
         cards, units = summary.get("configured_gres", (0, 0))
         verified = bool(cards and units == cards * max_sh and totals == summary.get("allocated_gres"))
-        nd_ts = float(nd.get("timestamp") or 0.0)
-        nd_stale = (nd_ts <= 0.0) or ((now_check - nd_ts) > 120.0)
-        nd_failed = (not nd.get("probe_ok", True)) or (not nd.get("apps_query_ok", True))
+        stamps = (nd.get("timestamp"),nd.get("data_timestamp",nd.get("timestamp")))
+        nd_stale = not all(type(t) in (float,int) and -3 <= now_check-t <= 120 for t in stamps)
+        nd_failed = nd.get("probe_ok") is not True or nd.get("apps_query_ok") is not True
         nd["telemetry_healthy"] = (not nd_stale) and (not nd_failed)
         nd["telemetry_state"] = "stale" if nd_stale else ("failed" if nd_failed else "ok")
         per_job_on_node = {}
@@ -1123,7 +1130,7 @@ def _read_status():
     return {
         "platform_version": dashboard.installed_version(),
         "timestamp": time.time(),
-        "queue_error": squeue_raw.startswith("ERR:"),
+        "queue_error": queue_error,
         "billing_pools": bs.get("pools", {}),
         "nodes": nodes,
         "slurm_nodes": slurm_nodes,
@@ -1302,7 +1309,12 @@ def storage_banners(sess, now=None):
             continue
         for label in labels:
             info = disks.get(label)
-            if not isinstance(info, dict) or info.get('level') == 'ok':
+            if not isinstance(info, dict):
+                continue
+            if info.get('level') == 'ok':
+                hours = info.get('hours_to_warn')
+                if type(hours) in (float, int) and 0 <= hours <= 72:
+                    alerts.append((1, node, label, 'trend', hours))
                 continue
             level, avail = info.get('level'), info.get('available_bytes')
             if level not in ('warn', 'block'):
@@ -1330,7 +1342,8 @@ def storage_banners(sess, now=None):
                 hide = ('<button type="button" class="btn btn-secondary" data-storage-ignore '
                         'title="在此浏览器暂时忽略 7 天">暂时忽略</button>')
         else:
-            text = '磁盘监测数据已过期' if level == 'stale' else '无法读取容量'
+            text = ('按近期增长，预计 %.1f 小时内达到容量告警线，当前仍可派发' % avail
+                    if level == 'trend' else '磁盘监测数据已过期' if level == 'stale' else '无法读取容量')
         key = 'shared' if label == 'shared' else node + '-' + label
         tone = 'err' if critical else 'warn'
         rows.append(
@@ -1618,7 +1631,7 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
             for j in st.get("jobs", [])
             if j.get("node") == n
             and j.get("state") in ("R", "CG", "S", "ST", "CF")
-            and not j["name"].startswith("legacy-gpu-hold-")
+            and not j.get("system_hold")
         ]
         waiting_txt = (
             f" · 等待以下任务释放资源：{', '.join(waiting_jobs)}"
@@ -2010,7 +2023,7 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
         _, alias_names, _ = expand_user_aliases(selected_user)
 
     real_jobs, ranks = views.queue(st['jobs'], alias_names)
-    hold_jobs = [j for j in st["jobs"] if j["name"].startswith("legacy-gpu-hold-")]
+    hold_jobs = [j for j in st["jobs"] if j.get("system_hold")]
     run_cnt = sum(1 for j in real_jobs if j["state"] == "R")
     pd_cnt = sum(1 for j in real_jobs if j["state"] == "PD")
     mps_cnt = sum(
@@ -2424,7 +2437,7 @@ def query_personal_accounting_with_benchmark(primary_user, login_node=None, logi
         if node in gpu_weight_map and shards > 0:
             shard_weight_map[node] = gpu_weight_map[node] / shards
     coloc_discounts = load_job_coloc_discounts()
-    new_hours = lab_billing.history(target_acct)
+    new_hours = lab_billing.history(target_acct, coverage=True)
     gpu_hours_7d = 0.0
     for h in all_hjobs:
         sec = parse_elapsed_seconds(h.get("elapsed", ""))
@@ -2462,11 +2475,11 @@ def query_personal_accounting_with_benchmark(primary_user, login_node=None, logi
             gh = (sec / 3600.0) * eq_gpus
         v2 = new_hours.get((str(h["id"]), je.epoch(h["start"])))
         if v2 and sec > 0:
-            dt2, cost2, raw2, act2 = v2
+            dt2, cost2, raw2, act2, unpriced = v2
             gh = max(0, sec - dt2) * eq_gpus / 3600 + cost2
             eq_gpus = gh * 3600 / sec
             h["v2_tip"] = (
-                f"已采样 {dt2} 秒 · 基础 {raw2:.4f} · 账本 {cost2:.4f} · QoS 推算 {act2:.4f} 卡时；其余使用历史估算"
+                f"已计价 {dt2-unpriced} 秒 · 待核价 {unpriced} 秒 · 基础 {raw2:.4f} · 账本 {cost2:.4f} · QoS 推算 {act2:.4f} 卡时；其余使用历史估算"
             )
         h["sec"] = sec
         h["eq_gpus"] = eq_gpus
@@ -2758,7 +2771,7 @@ def render_account_page(acct_sess, msg_ok="", msg_err="", job_query="", recent_e
             f"<td><span class='tag-mono'>{html.escape(h['partition'])}</span></td>"
             + (
                 f"<td class='mono' title='非 Slurm 进程占用 GPU 自动纳入个人 Fair-Share 统计'>非 Slurm 进程计分 ({html.escape(h['node'] or '-')})</td>"
-                if h['name'].startswith("legacy-gpu-hold-")
+                if h.get("system_hold")
                 else f"<td class='mono'>{html.escape(h['name'])}</td>"
             )
             + f"<td><span class='chip {cls}'><span class='dot {cls}'></span>{html.escape(h['state'])}</span></td>"
@@ -4577,10 +4590,79 @@ class Handler(BaseHTTPRequestHandler):
             body = renderer(collect_status(), user, sess=sess, mine_mode=mine)
             self._send(200, body.encode(), "text/html; charset=utf-8")
 
+    def _receive_snapshot(self):
+        began = time.monotonic()
+        try:
+            _, wire, data = web_policy.signed_payload(
+                self.headers, self.rfile, Path('/etc/slurm/dispatch_hmac.key'), broker=False, snapshot=True)
+        except (ValueError, OSError, RecursionError) as exc:
+            self._send(403 if isinstance(exc,PermissionError) else 400,
+                       b'{"ok":false,"error":"invalid request"}', 'application/json')
+            return
+        with role.lock():
+            if any(Path('/etc/slurm', f).exists() for f in (
+                    'lab-controller-receiving.json','lab-controller-delegated.json','uid-window.json')):
+                self._send(409,b'{"ok":false,"error":"maintenance"}','application/json')
+                return
+            status = get_ha_controller_status()
+            token = data.get('ack_promotion','')
+            if (status['backup_role'] != 'standby' or not role.permit_push(status,token)
+                    or not data.get('ctld_tar_gz')):
+                self._send(409,b'{"ok":false,"error":"not passive"}','application/json')
+                return
+            try:
+                previous = json.loads(role.RECEIPT.read_bytes()) if role.RECEIPT.exists() else {}
+                receipt, duplicate = role.incoming_receipt(data,wire,previous,time.time())
+                del wire
+                if not duplicate:
+                    snapshot = base64.b64decode(data.pop('ctld_tar_gz'),validate=True)
+                    stamp = role.install(snapshot,receipt['sha256'])
+                    del snapshot
+                    ub = data.get('user_bindings')
+                    if isinstance(ub, dict) and 'users' in ub:
+                        write_atomic_json(BINDINGS_PATH.parent, BINDINGS_PATH.name, ub)
+                    lab_notice_state.sync(data.get('notice_state'))
+                    views.sync(data.get('queue_views'))
+                    ws = data.get('web_sessions')
+                    if isinstance(ws,dict):
+                        sessions = _valid_sessions(ws)
+                        with STATE_LOCK:
+                            WEB_SESSIONS.clear()
+                            WEB_SESSIONS.update(sessions)
+                            _save_web_sessions_locked()
+                    uf = data.get('usage_factor')
+                    if uf in ('0.1','0.2','0.5','1.0'):
+                        Path('/run/lab-normal-usage-factor').write_text(uf+'\n', encoding='utf-8')
+                    receipt.update(received_at=time.time(),version=stamp,
+                                   elapsed_ms=round((time.monotonic()-began)*1000))
+                    write_atomic_json(role.RECEIPT.parent,role.RECEIPT.name,receipt)
+                if token and role.epoch() == token:
+                    role.FLAG.unlink()
+            except (OSError, TypeError, ValueError, KeyError, RuntimeError) as exc:
+                print('HA snapshot refused',type(exc).__name__,flush=True)
+                self._send(409,b'{"ok":false,"error":"snapshot refused"}','application/json')
+                return
+            reply = dict(ok=True,ack_promotion=token,generation=receipt['generation'],
+                         wire_digest=receipt['wire_digest'],received_at=receipt['received_at'])
+            self._send(200,json.dumps(reply).encode(),'application/json')
+
     def do_POST(self):
         parsed = urlparse(self.path)
         path = parsed.path
         client_ip = self.client_address[0]
+
+        if path == "/api/internal/ha_state_push":
+            if client_ip != "@@HEAD_IP@@" or not role.on_backup():
+                self._send(403, b'{"ok":false}', "application/json")
+                return
+            if not HA_RECEIVE.acquire(blocking=False):
+                self._send(503, b'{"ok":false,"error":"snapshot in progress"}', "application/json")
+                return
+            try:
+                self._receive_snapshot()
+            finally:
+                HA_RECEIVE.release()
+            return
 
         if path.startswith("/api/internal/"):
             broker = path == "/api/internal/broker"
@@ -4623,7 +4705,6 @@ class Handler(BaseHTTPRequestHandler):
         if path in (
             "/api/internal/gpu_state",
             "/api/internal/ha_status",
-            "/api/internal/ha_state_push",
             "/api/internal/ha_relinquish_and_pull",
         ):
             if path == "/api/internal/gpu_state":
@@ -4675,7 +4756,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if path in ("/api/internal/ha_state_push", "/api/internal/ha_relinquish_and_pull"):
+            if path == "/api/internal/ha_relinquish_and_pull":
                 if not role.on_backup() or client_ip != "@@HEAD_IP@@":
                     self._send(403, b'{"ok":false}', "application/json")
                     return
@@ -4686,78 +4767,6 @@ class Handler(BaseHTTPRequestHandler):
                     ):
                         self._send(409, b'{"ok":false,"error":"planned handoff"}', "application/json")
                         return
-                    if path == "/api/internal/ha_state_push":
-                        if Path("/etc/slurm/uid-window.json").exists():
-                            self._send(
-                                200,
-                                b'{"ok":false,"skipped":"identity_maintenance"}',
-                                "application/json",
-                            )
-                            return
-                        st_ha = get_ha_controller_status()
-                        if (
-                            st_ha['backup_role'] != 'standby'
-                            or not role.permit_push(st_ha, req_obj.get("ack_promotion", ""))
-                            or not req_obj.get("ctld_tar_gz")
-                        ):
-                            self._send(
-                                200,
-                                json.dumps({"ok": False, "skipped": "backup_in_control"}).encode(
-                                    "utf-8"
-                                ),
-                                "application/json",
-                            )
-                            return
-                        ctld_b64 = req_obj.get("ctld_tar_gz", "")
-                        ctld_sha = str(req_obj.get("ctld_sha256", "") or "")
-                        if ctld_b64:
-                            raw_tar = base64.b64decode(ctld_b64.encode("ascii"), validate=True)
-                            actual_sha = hashlib.sha256(raw_tar).hexdigest()
-                            if ctld_sha and actual_sha != ctld_sha:
-                                self._send(
-                                    400,
-                                    b'{"ok":false,"error":"ctld_sha256 mismatch"}',
-                                    "application/json",
-                                )
-                                return
-                            role.install(raw_tar, ctld_sha)
-                            write_atomic_json(
-                                Path("/run"),
-                                "lab-ha-last-sync.json",
-                                {
-                                    "ok": True,
-                                    "mode": "backup_received",
-                                    "ts": float(req_obj.get("snapshot_ts") or time.time()),
-                                    "received_at": time.time(),
-                                    "sha256": actual_sha,
-                                    "file_count": int(req_obj.get("file_count") or 0),
-                                },
-                            )
-                        ub = req_obj.get("user_bindings")
-                        if isinstance(ub, dict) and "users" in ub:
-                            write_atomic_json(BINDINGS_PATH.parent, BINDINGS_PATH.name, ub)
-                        lab_notice_state.sync(req_obj.get("notice_state"))
-                        views.sync(req_obj.get("queue_views"))
-                        ws = req_obj.get("web_sessions")
-                        if isinstance(ws, dict):
-                            snapshot = _valid_sessions(ws)
-                            with STATE_LOCK:
-                                WEB_SESSIONS.clear()
-                                WEB_SESSIONS.update(snapshot)
-                                _save_web_sessions_locked()
-                        uf = req_obj.get("usage_factor")
-                        if uf in ("0.1", "0.2", "0.5", "1.0"):
-                            Path("/run/lab-normal-usage-factor").write_text(f"{uf}\n", encoding="utf-8")
-                        token = req_obj.get("ack_promotion", "")
-                        if token and role.epoch() == token:
-                            role.FLAG.unlink()
-                        self._send(
-                            200,
-                            json.dumps({"ok": True, "ack_promotion": token}).encode(),
-                            "application/json",
-                        )
-                        return
-
                     if path == "/api/internal/ha_relinquish_and_pull":
                         st_ha = get_ha_controller_status()
                         had_ctrl = (
@@ -4808,7 +4817,7 @@ class Handler(BaseHTTPRequestHandler):
                             ws_out = _valid_sessions(WEB_SESSIONS)
                         self._send(
                             200,
-                            json.dumps(
+                            role.wire_bytes(
                                 {
                                     "ok": True,
                                     "had_control": True,
@@ -4820,8 +4829,7 @@ class Handler(BaseHTTPRequestHandler):
                                     "notice_state": lab_notice_state.safe_snapshot(),
                                     "queue_views": views.snapshot(),
                                 },
-                                ensure_ascii=False,
-                            ).encode("utf-8"),
+                            ),
                             "application/json; charset=utf-8",
                         )
                         return

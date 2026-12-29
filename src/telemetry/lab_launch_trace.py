@@ -14,6 +14,9 @@ STAGES = {
     'environment': '环境加载',
     'cwd': '工作目录访问',
     'route': '输出目录路由',
+    'storage': '共享存储可用性检查',
+    'health': '执行节点健康检查',
+    'input': '必需输入检查',
     'output': '日志文件打开',
     'command': '启动命令执行',
     'acl': 'MPS 授权与身份切换',
@@ -40,7 +43,7 @@ ERRORS = {
     'error': '未分类异常',
     'failed': '步骤返回非零',
 }
-SOCK = '/run/lab-failure-events.sock'
+SOCK = '/run/lab-failure-collector.sock'
 
 
 def failure(e):

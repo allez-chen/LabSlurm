@@ -1,18 +1,19 @@
 --- a/src/slurmd/slurmd/req.c
 +++ b/src/slurmd/slurmd/req.c
-@@ -116,6 +116,47 @@
+@@ -116,6 +116,50 @@
  #include "src/slurmd/slurmd/job_mem_limit.h"
  #include "src/slurmd/slurmd/launch_state.h"
  #include "src/slurmd/slurmd/slurmd.h"
 +
 +#include <spawn.h>
++#include "src/common/sluid.h"
 +
 +/* LabSlurm: barrier before the first terminating signal, never in a
-+ * controller lock or the epilog. Only numeric Slurm IDs cross this boundary. */
++ * controller lock or the epilog. Only scheduler IDs and a fixed reason cross this boundary. */
 +static void _lab_mps_exit(const slurm_step_id_t *id, uint32_t step,
 +                          time_t started, const char *cause)
 +{
-+	char job[16], scope[16], start[32];
++	char job[16], scope[16], start[32], sluid[15] = "unknown";
 +	pid_t child;
 +	int status, rc;
 +	const char *helper = "/usr/libexec/lab-mps-exit.py";
@@ -21,6 +22,8 @@
 +		return;
 +	snprintf(job, sizeof(job), "%u", id->job_id);
 +	snprintf(start, sizeof(start), "%ld", (long) started);
++	if (id->sluid)
++		print_sluid(id->sluid, sluid, sizeof(sluid));
 +	if (step == NO_VAL)
 +		strcpy(scope, "all");
 +	else if (step == INFINITE)
@@ -31,7 +34,7 @@
 +		snprintf(scope, sizeof(scope), "%u", step);
 +	char *argv[] = {"/usr/bin/timeout", "-k", "1", "4",
 +	                "/usr/bin/python3", "-ISB", (char *) helper,
-+	                job, scope, start, (char *) cause, NULL};
++	                job, scope, start, (char *) cause, sluid, NULL};
 +	char *env[] = {"PATH=/usr/bin:/bin", "LANG=C.UTF-8", NULL};
 +	rc = posix_spawn(&child, argv[0], NULL, NULL, argv, env);
 +	if (!rc) {
@@ -48,7 +51,7 @@
  
  #define RETRY_DELAY 15		/* retry every 15 seconds */
  #define MAX_RETRY   240		/* retry 240 times (one hour max) */
-@@ -2875,6 +2916,18 @@
+@@ -2875,6 +2919,18 @@
  		goto done;
  	}
  
@@ -67,7 +70,7 @@
  	/* security is handled when communicating with the stepd */
  	if ((req->flags & KILL_FULL_JOB) || (req->flags & KILL_JOB_BATCH)) {
  		debug("%s: sending signal %u to entire %pI flag %u",
-@@ -2930,6 +2983,7 @@
+@@ -2930,6 +2986,7 @@
  		goto done2;
  	}
  
@@ -75,7 +78,7 @@
  	rc = stepd_terminate(fd, protocol_version);
  	if (rc == -1)
  		rc = ESLURMD_STEP_NOTRUNNING;
-@@ -3298,6 +3352,8 @@
+@@ -3298,6 +3355,8 @@
  	 */
  	slurm_send_rc_msg(msg, SLURM_SUCCESS);
  
@@ -84,7 +87,7 @@
  	if (req->step_id.step_id != NO_VAL) {
  		slurm_conf_t *cf;
  		int delay;
-@@ -4383,6 +4439,7 @@
+@@ -4383,6 +4442,7 @@
  	conn_g_destroy(msg->conn, true);
  	msg->conn = NULL;
  
@@ -92,13 +95,13 @@
  	if (_kill_all_active_steps(&req->step_id, SIG_ABORT, 0, req->details,
  				   true, msg->auth_uid)) {
  		/*
-@@ -4526,6 +4583,9 @@
+@@ -4526,6 +4586,9 @@
  		}
  	}
  
 +	if (msg->msg_type == REQUEST_TERMINATE_JOB)
 +		_lab_mps_exit(&req->step_id, NO_VAL, req->start_time,
-+			      IS_JOB_PENDING(req) ? "requeue" : "cancel");
++			      IS_JOB_PENDING(req) ? "requeue" : (IS_JOB_CANCELLED(req) ? "cancel" : "terminate"));
  	if (IS_JOB_NODE_FAILED(req))
  		_kill_all_active_steps(&req->step_id, SIG_NODE_FAIL, 0,
  				       req->details, true, msg->auth_uid);

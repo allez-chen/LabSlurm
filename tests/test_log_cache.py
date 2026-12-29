@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 HOOKS = Path(__file__).resolve().parent / 'render/head/usr/libexec/lab-fast-logs'
-sys.path.insert(0, str(HOOKS))
+sys.path[:0] = [str(HOOKS), str(Path(__file__).resolve().parent / 'source')]
 import lab_log_cache as logs
 
 

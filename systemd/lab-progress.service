@@ -8,6 +8,7 @@ Group=slurm
 ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab-progress --serve
 RuntimeDirectory=lab-progress
 RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=restart
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict

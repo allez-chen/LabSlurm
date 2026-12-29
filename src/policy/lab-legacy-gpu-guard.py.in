@@ -9,6 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, "/opt/lab-slurm/bin")
 import lab_billing_identity as billing_id
+import lab_hold
 from lab_slurm_gres import query_slurm_gres_allocations
 from lab_observations import occupancy
 
@@ -155,44 +156,6 @@ def resolve_gpu_legacy_owner(node, g, node_user_to_primary, primary_by_lower, di
     return (primary, "root", False)
 
 
-def get_pending_hold_jobs():
-    out = run([f"{SLURM_BIN}/squeue", "-h", "-t", "PD", "-o", "%i|%j"])
-    res = {n: [] for n in NODES}
-    for line in out.splitlines():
-        if "|" not in line:
-            continue
-        jid, jname = line.split("|", 1)
-        jid = jid.strip()
-        jname = jname.strip()
-        for n in NODES:
-            if jname == f"legacy-gpu-hold-{n}":
-                res[n].append(jid)
-                subprocess.run(
-                    [f"{SLURM_BIN}/scontrol", "update", f"JobId={jid}", "Priority=9999999"],
-                    check=False,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                break
-    return res
-
-
-def get_running_hold_meta():
-    try:
-        out = run([f"{SLURM_BIN}/squeue", "-h", "-t", "R", "-o", "%i|%j|%a|%P"])
-    except Exception:
-        return {}
-    res = {}
-    for line in out.splitlines():
-        parts = line.split("|")
-        if len(parts) < 4:
-            continue
-        jid, jname, acct, part = [p.strip() for p in parts[:4]]
-        if jname.startswith("legacy-gpu-hold-"):
-            res[jid] = (acct.lower(), part)
-    return res
-
-
 def submit_hold_job(node, primary, acct, use_dispatch, partition):
     script = (
         "#!/usr/bin/env bash\n"
@@ -242,17 +205,16 @@ def submit_hold_job(node, primary, acct, use_dispatch, partition):
                 f"--comment=LAB_OWNER={primary};LEGACY_HOLD=1;",
             ]
         )
+    else:
+        cmd.extend(["-A", "root", "--comment=LAB_OWNER=root;LEGACY_HOLD=1;"])
     r = subprocess.run(cmd, input=script, text=True, check=False, capture_output=True)
     if r.returncode != 0:
         return None
     jid = (r.stdout or "").strip().split(";")[0].strip()
     if jid.isdigit():
-        subprocess.run(
-            [f"{SLURM_BIN}/scontrol", "update", f"JobId={jid}", "Priority=9999999"],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        rec = lab_hold.snapshot(jid).get(jid)
+        if rec and rec[5] == node and rec[3] == acct:
+            lab_hold.change(rec)
         return jid
     return None
 
@@ -272,8 +234,16 @@ def get_node_states():
 
 
 def main(alloc_map):
-    pd_holds = get_pending_hold_jobs()
-    running_hold_meta = get_running_hold_meta()
+    # One consistent list, followed by an instance check for every mutation.
+    try:
+        observed = lab_hold.snapshot()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        print("placeholder inventory unavailable, no hold changes", file=sys.stderr)
+        return
+    pd_holds = {n: [] for n in NODES}
+    for rec in observed.values():
+        if rec[1] == 'PD':
+            pd_holds[rec[5]].append(rec)
     node_states = get_node_states()
     node_user_to_primary, primary_by_lower = load_user_bindings()
     dispatch_accts = get_dispatch_accounts()
@@ -303,35 +273,22 @@ def main(alloc_map):
                 )
 
         held_need_sidxs = set()
-        swapped_any = False
         for (an, sidx), slot in alloc_map.items():
             if an != node or not slot.get("hold_jids"):
                 continue
-            if sidx not in need_sidxs:
-                for jid in slot["hold_jids"]:
-                    subprocess.run([f"{SLURM_BIN}/scancel", jid], check=False)
-            else:
+            if sidx in need_sidxs:
                 held_need_sidxs.add(sidx)
-                if not node_draining and not swapped_any:
-                    primary, exp_acct, use_dispatch = need_owners[sidx]
-                    for jid in slot["hold_jids"]:
-                        cur_acct, cur_part = running_hold_meta.get(jid, ("", ""))
-                        if cur_acct and (cur_acct != exp_acct or cur_part != part):
-                            # A replacement cannot target an occupied GRES slot.
-                            # Preserve physical protection until the original client exits.
-                            continue
+                continue
+            for jid in slot["hold_jids"]:
+                rec = observed.get(str(jid))
+                if rec and rec[1] == 'R' and rec[5] == node:
+                    lab_hold.change(rec, cancel=True)
 
         pd_ids = pd_holds.get(node, [])
         unheld_need = sorted(need_sidxs - held_need_sidxs)
-
-        if not unheld_need:
-            if pd_ids and not swapped_any:
-                subprocess.run([f"{SLURM_BIN}/scancel", *pd_ids], check=False)
-            continue
-
-        if node_draining:
-            if pd_ids:
-                subprocess.run([f"{SLURM_BIN}/scancel", *pd_ids], check=False)
+        if not unheld_need or node_draining:
+            for rec in pd_ids:
+                lab_hold.change(rec, cancel=True)
             continue
 
         max_target = max(unheld_need)
@@ -343,9 +300,9 @@ def main(alloc_map):
         )
         target_holds = max(len(unheld_need), reach_slots)
 
-        if len(pd_ids) > target_holds:
-            subprocess.run([f"{SLURM_BIN}/scancel", *pd_ids[target_holds:]], check=False)
-        elif len(pd_ids) < target_holds:
+        for idx, rec in enumerate(pd_ids):
+            lab_hold.change(rec, cancel=idx >= target_holds)
+        if len(pd_ids) < target_holds:
             needed = target_holds - len(pd_ids)
             for i in range(needed):
                 sidx_pick = unheld_need[i] if i < len(unheld_need) else unheld_need[-1]

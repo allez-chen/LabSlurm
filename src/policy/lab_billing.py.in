@@ -5,6 +5,7 @@ from pathlib import Path
 from collections import defaultdict, Counter
 from contextlib import closing
 import lab_billing_identity as billing_id
+import lab_hold
 from lab_wait_reason import RESOURCE_REASONS, normalize
 
 BASE = Path('/var/lib/lab-billing')
@@ -269,19 +270,24 @@ def collect(ctx, now, alloc, prev):
     samples = {}
     nodes = snapshot()
     pending = []
-    for x in call('squeue', '-h', '-r', '-t', 'PD', '-o', '%P|%r|%n|%C|%m|%b|%E|%f|%x|%k|%j').splitlines():
-        cells = x.split('|', 10)
-        if len(cells) == 11 and not cells[10].startswith('legacy-gpu-hold-'):
+    for x in call('squeue', '-h', '-r', '-t', 'PD', '-o', '%P|%r|%n|%C|%m|%b|%E|%f|%x|%k|%U|%a|%j').splitlines():
+        cells = x.split('|', 12)
+        if len(cells) == 13 and not lab_hold.verified(cells[12], cells[10], cells[2], cells[9], cells[11]):
             pending.append(cells[:10])
-    df = call(
-        'sacct',
-        '-nXDP',
-        '-a',
-        '-S',
-        'now-15minutes',
-        '-o',
-        'JobIDRaw,Start,End,State,AllocTRES,Account,QOS,NodeList,ElapsedRaw,Partition,AdminComment,JobName',
-    )
+    columns = ('JobIDRaw,Start,End,State,AllocTRES,Account,QOS,NodeList,ElapsedRaw,'
+               'Partition,AdminComment,UID,JobName,SubmitLine')
+    df = call('sacct', '-nXDP', '-a', '-S', 'now-15minutes', '-o', columns)
+    # Outstanding attempts can outlive the normal accounting lookback. Rotate small batches.
+    older = sorted({r['j'] for r in prev.get('unresolved', []) if r['left'] < now-840
+                    and re.fullmatch(r'[1-9][0-9]{0,8}', r['j'])})
+    if older:
+        pos = (now // 30 * 32) % len(older)
+        batch = (older[pos:] + older[:pos])[:32]
+        try:
+            more = call('sacct','-nXDP','-a','-j',','.join(batch),'-o',columns)
+            df = more + '\n' + df
+        except (OSError, subprocess.SubprocessError):
+            logging.warning('Deferred accounting repair for %s attempts', len(batch))
     import lab_vram_loan
 
     try:
@@ -292,11 +298,11 @@ def collect(ctx, now, alloc, prev):
     history = {}
     holds = set()
     for x in df.splitlines():
-        if x.count('|') < 11:
+        if x.count('|') < 13:
             continue
-        j, start, end, st, t, a, q, n, sec, part, admin, name = x.split('|', 11)
-        if name.startswith('legacy-gpu-hold-'):
-            holds.add(j)
+        j, start, end, st, t, a, q, n, sec, part, admin, uid, name, submit = x.split('|', 13)
+        if lab_hold.historical(name, uid, n, submit, a):
+            holds.add((j, epoch(start)))
         if n not in PART or not j.isdigit():
             continue
         start_ts = epoch(start)
@@ -310,14 +316,14 @@ def collect(ctx, now, alloc, prev):
     cards = defaultdict(list)
     old = ctx['_load_json_dict']((ctx['COLOC_LEDGER_RUN'], ctx['COLOC_LEDGER_SHARED']))
     for line in call(
-        'squeue', '-h', '-r', '-t', 'R,ST,S,CG,CF', '-o', '%A|%t|%a|%q|%N|%P|%b|%C|%m|%S|%j'
+        'squeue', '-h', '-r', '-t', 'R,ST,S,CG,CF', '-o', '%A|%t|%a|%q|%N|%P|%b|%C|%m|%S|%U|%k|%j'
     ).splitlines():
-        if line.count('|') < 10:
+        if line.count('|') < 12:
             continue
-        j, st, a, q, n, part, gres, cpu, mem, start, name = line.split('|', 10)
+        j, st, a, q, n, part, gres, cpu, mem, start, uid, tag, name = line.split('|', 12)
         if not j.isdigit() or n not in nodes:
             continue
-        hold = name.startswith('legacy-gpu-hold-')
+        hold = lab_hold.verified(name, uid, n, tag, a)
         start_ts = epoch(start)
         rec = history.get((j,start_ts))
         if (
@@ -449,7 +455,10 @@ def collect(ctx, now, alloc, prev):
         )
     missing = [j for j, r in current.items() if r[3] in ('R', 'ST') and j not in rows]
     return (
-        dict(ts=now, pools=pools, jobs=rows, pending=len(pending), missing=missing, holds=sorted(holds)),
+        dict(ts=now, pools=pools, jobs=rows, pending=len(pending), missing=missing,
+             missing_instances=[dict(j=j, start=starts[j], account=current[j][0], node=current[j][2],
+                                     qos=current[j][1], hold=current[j][4])
+                                for j in missing if starts.get(j)], holds=sorted(holds)),
         history,
         actual,
     )
@@ -480,10 +489,86 @@ def atomic(path, d, mode=0o600):
     os.replace(f.name, path)
 
 
+def uncovered(db, j, start, left, right):
+    """Return the half-open intervals not already accounted for this attempt."""
+    gaps = []
+    cursor = left
+    for end, dt in db.execute(
+        'SELECT t,dt FROM spans WHERE j=? AND start=? AND t>? AND t-dt<? ORDER BY t',
+        (j, start, left, right),
+    ):
+        if end-dt > cursor:
+            gaps.append((cursor, end-dt))
+        cursor = max(cursor, end)
+    if cursor < right:
+        gaps.append((cursor, right))
+    return gaps
+
+
+def record_unpriced(db, item, right):
+    """Account for time only. No synthetic rate, discount, QoS change or job fee."""
+    j, start = item['j'], item['start']
+    seconds = 0
+    for left, end in uncovered(db, j, start, max(start, item['left']), right):
+        wrote = db.execute(
+            "INSERT OR IGNORE INTO spans(t,j,start,account,node,hold,dt,qos,quality) "
+            "VALUES(?,?,?,?,?,?,?,?,'unpriced')",
+            (end, j, start, item['account'], item['node'], int(item.get('hold',False)),
+             end-left, item['qos']),
+        )
+        seconds += (end-left) * wrote.rowcount
+    return seconds
+
+
+def reconcile_intervals(db, prev, s, hist):
+    """Carry missing instance identities across samples, restarts and DB handoff."""
+    now, beg = s['ts'], prev.get('ts', s['ts'])
+    open_rows = {(r['j'],r['start']):r for r in prev.get('unresolved', [])}
+    def defer(j, r):
+        key = j, r['start']
+        if key not in open_rows:
+            open_rows[key] = dict(j=j, start=r['start'], account=r['account'], node=r['node'],
+                                  qos=r['qos'], hold=r.get('hold',False),
+                                  left=max(beg, r['start'], prev.get('since',beg)))
+
+    for item in s.get('missing_instances', []):
+        defer(item['j'], item)
+    for j,r in prev.get('jobs',{}).items():
+        h = hist.get((j,r['start']), hist.get(j))
+        live = s['jobs'].get(j)
+        same = live and all(live.get(k)==r[k] for k in ('start','account','node'))
+        ended = (h and h[0]==r['start'] and h[4]==r['account'] and h[6]==r['node']
+                 and h[1] and h[2].split()[0] in _DONE_STATES)
+        if not (same or ended) or now-beg>100:
+            defer(j,r)
+    unresolved = []
+    seconds = 0
+    for (j,start), item in open_rows.items():
+        live = s['jobs'].get(j)
+        h = hist.get((j,start), hist.get(j))
+        if live and all(live.get(k)==item[k] for k in ('start','node','account')):
+            right = now
+        elif (h and h[0]==start and h[4]==item['account'] and h[6]==item['node']
+              and h[1] and start <= h[1] <= now and h[2].split()[0] in _DONE_STATES):
+            right = h[1]
+        else:
+            # Never bill a guessed end or another job with a recycled numeric ID.
+            if item['left'] >= now-30*86400:
+                unresolved.append(item)
+            else:
+                logging.error('Unresolved billing interval outside retention job=%s start=%s',j,start)
+            continue
+        seconds += record_unpriced(db, item, right)
+    s['unresolved'] = unresolved
+    s['unpriced_seconds'] = seconds
+    return set(open_rows)
+
+
 def settle(db, prev, s, hist):
     t = s['ts']
     beg = prev.get('ts', t)
     gap = t - beg
+    pending = reconcile_intervals(db, prev, s, hist)
     if gap <= 0:
         return 0
     valid = gap <= 100
@@ -492,6 +577,7 @@ def settle(db, prev, s, hist):
         dt = max(0, min(t, right) - max(beg if quality != 'short_estimate' else prev['since'], left))
         if dt <= 0:
             return
+        end_at = min(t, right)
         factor = r['factor']
         if r.get('fee_points'):
             # A first observation or a short job can straddle the rollout.
@@ -500,7 +586,7 @@ def settle(db, prev, s, hist):
         wrote = db.execute(
             'INSERT OR IGNORE INTO spans VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
             (
-                t,
+                end_at,
                 j,
                 r['start'],
                 r['account'],
@@ -520,11 +606,13 @@ def settle(db, prev, s, hist):
             ),
         )
         if wrote.rowcount and r.get('native_base', r['base']) != r['base']:
-            db.execute('INSERT INTO native_rates VALUES(?,?,?,?)', (t, j, r['start'], r['native_base']))
+            db.execute('INSERT INTO native_rates VALUES(?,?,?,?)', (end_at, j, r['start'], r['native_base']))
 
     prev_jobs = prev.get('jobs', {})
     cur_jobs = s['jobs']
     for j, r in prev_jobs.items():
+        if (j,r['start']) in pending:
+            continue
         h = hist.get((j, r['start']), hist.get(j))
         end = h[1] if h and h[0] == r['start'] and h[1] else t
         quality = 'observed' if r.get('uuid') else 'unmapped'
@@ -532,17 +620,20 @@ def settle(db, prev, s, hist):
             quality = 'uncertain_end'
         insert(j, r, r['start'], end, quality)
     for j, r in cur_jobs.items():
+        if (j,r['start']) in pending:
+            continue
         if prev_jobs.get(j, {}).get('start') != r['start']:
             h = hist.get((j, r['start']), hist.get(j))
             end = h[1] if h and h[0] == r['start'] and h[1] else t
             insert(j, dict(r, actual=r['before']), r['start'], end, 'first_sample')
     # Jobs that both start and finish between samples. No invented sharing history.
-    holds_set = set(s.get('holds', ()))
+    holds_set = {tuple(k) if isinstance(k, list) else k for k in s.get('holds', ())}
     short_floor = max(prev.get('since', beg), beg - 600) if 'since' in prev or hist else beg - 600
     for key, (start, end, st, tres_, a, q, n, part) in hist.items():
         j = key[0] if isinstance(key,tuple) else key
         if (
-            prev_jobs.get(j, {}).get('start') == start
+            (j,start) in pending
+            or prev_jobs.get(j, {}).get('start') == start
             or cur_jobs.get(j, {}).get('start') == start
             or start < short_floor
             or not end
@@ -555,7 +646,7 @@ def settle(db, prev, s, hist):
         factor = prev['pools'].get(n, {}).get('factor', 1)
         w = s['pools'][n]['prices']
         bp = current_price(tres_, w)[0] if start >= s['repriced'] else float(tres_['billing'])
-        is_hold = j in holds_set
+        is_hold = (j, start) in holds_set or j in holds_set
         insert(
             j,
             dict(
@@ -687,15 +778,15 @@ def public(r):
     return {k: r[k] for k in _PUBLIC_KEYS if k in r}
 
 
-def history(acct):
-    return _history(tuple(billing_id.accounts(acct)))
+def history(acct, *, coverage=False):
+    return _history(tuple(billing_id.accounts(acct)), coverage=coverage)
 
 
 def _single_history(acct):
     return _history((acct,))
 
 
-def _history(accounts):
+def _history(accounts, *, coverage=False):
     out = {}
     if not accounts:
         return out
@@ -704,11 +795,16 @@ def _history(accounts):
         with closing(
             sqlite3.connect('file:' + str(BASE / 'usage.db') + '?mode=ro', uri=True, timeout=1)
         ) as db:
-            for j, start, dt_, cost, raw, actual in db.execute(
-                f"""SELECT j,start,sum(dt),sum(dt*base*factor)/360000.,sum(dt*base)/360000.,sum(dt*native_base*actual)/360000. FROM priced_spans WHERE account IN ({placeholders}) AND t>? GROUP BY j,start""",
+            for j, start, dt_, cost, raw, actual, unpriced in db.execute(
+                f"""SELECT j,start,sum(dt),sum(dt*base*factor)/360000.,sum(dt*base)/360000.,
+                           sum(dt*native_base*actual)/360000.,
+                           sum(CASE WHEN quality='unpriced' THEN dt ELSE 0 END)
+                    FROM priced_spans WHERE account IN ({placeholders}) AND t>? GROUP BY j,start""",
                 (*accounts, int(time.time() - 604800)),
             ):
-                out[j, start] = (dt_, cost, raw, actual)
+                out[j, start] = (dt_, cost or 0.0, raw or 0.0, actual or 0.0)
+                if coverage:
+                    out[j, start] += (unpriced,)
     except sqlite3.Error:
         pass
     return out

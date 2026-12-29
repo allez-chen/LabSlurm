@@ -6,10 +6,10 @@ import subprocess
 import time
 
 import lab_storage_view as storage
+import lab_hold
 
 SQUEUE = "/opt/lab-slurm/25.11.9/bin/squeue"
 NODES = frozenset(storage.NODES.values())
-HOLD_NAMES = {"legacy-gpu-hold-" + site for site in NODES}
 JOB = re.compile(r"[1-9][0-9]{0,9}(?:_[0-9]{1,10})?(?:\+[0-9]{1,4})?")
 NOTE = (
     "仅供人工核查，不能据此判定可以重启。提交机不一定是存储机。"
@@ -19,10 +19,9 @@ NOTE = (
 
 
 def _queue():
-    # JobName is needed only to recognize the four system placeholders.
-    # It is discarded at parse time. Never request commands, paths or comments.
+    # Discard the service label and name immediately after matching. Never read commands.
     result = subprocess.run(
-        [SQUEUE, "-a", "-h", "-o", "%i|%t|%N|%S|%j"],
+        [SQUEUE, "-a", "-h", "-o", "%i|%t|%N|%S|%U|%a|%n|%k|%j"],
         timeout=6,
         check=True,
         stdout=subprocess.PIPE,
@@ -39,16 +38,16 @@ def _parse(lines, out):
     for line in lines:
         if not line.strip():
             continue
-        parts = line.split("|", 4)
-        if len(parts) != 5 or not JOB.fullmatch(parts[0]):
+        parts = line.split("|", 8)
+        if len(parts) != 9 or not JOB.fullmatch(parts[0]):
             out["queue"] = "partial"
             continue
-        jid, state, node, start, name = parts
+        jid, state, node, start, uid, acct, requested, tag, name = parts
         if state not in storage.ACTIVE and state != "PD":
             out["queue"] = "partial"
             out["unknown_storage"][jid] = "unsupported_state"
             continue
-        if name in HOLD_NAMES:
+        if lab_hold.verified(name, uid, node if state != "PD" else requested, tag, acct):
             out["legacy_holds"].append(jid)
             continue
         if jid in jobs:

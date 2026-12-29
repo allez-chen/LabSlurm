@@ -1,12 +1,14 @@
 [Unit]
 Description=Bounded failure classification for lab Slurm jobs
-Requires=lab-failure-labels.socket
-After=lab-failure-labels.socket
+Requires=lab-failure-collector.socket
+After=lab-failure-collector.socket
 [Service]
 ExecStart=/usr/bin/python3 -IB /opt/lab-slurm/bin/lab_failure.py
 DynamicUser=yes
-StateDirectory=lab-failure-labels
+StateDirectory=lab-failure-collector
 StateDirectoryMode=0700
+RuntimeDirectory=lab-failure-collector
+RuntimeDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=true
 ProtectSystem=strict

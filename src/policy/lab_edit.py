@@ -31,7 +31,7 @@ def parse(args):
     parser.add_argument('--vram', type=int, help='GPU budget in GiB')
     parser.add_argument('--gpus', type=int, help='Physical GPU count for whole or multi-GPU jobs (1..16)')
     parser.add_argument('--cpus', help='CPU count or auto')
-    parser.add_argument('--mem', help='RAM, e.g. 12G, 4096M or auto')
+    parser.add_argument('--mem', help='Host RAM: 12G, 4096M or auto. Bare numbers are MiB, minimum 64 MiB')
     parser.add_argument('--time', help='Time limit, minutes or [days-]hh:mm:ss')
     place = parser.add_mutually_exclusive_group()
     place.add_argument('--auto', action='store_true', help='Return to automatic node selection')

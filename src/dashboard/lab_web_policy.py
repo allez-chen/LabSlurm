@@ -6,11 +6,12 @@ import ipaddress
 import json
 import re
 import time
+from lab_ha_role import MAX_WIRE as HA_LIMIT
 from urllib.parse import parse_qs, urlsplit
 
 FORM_LIMIT = 65536
 BROKER_LIMIT = 262144
-HA_LIMIT = 8388608
+INTERNAL_LIMIT = 8388608
 SESSION_FIELDS = (
     "primary_user",
     "login_user",
@@ -127,7 +128,7 @@ def form_data(headers, stream):
     return {k: values[0] for k, values in fields.items()}
 
 
-def signed_payload(headers, stream, key_file, *, broker):
+def signed_payload(headers, stream, key_file, *, broker, snapshot=False):
     """Validate the existing internal wire format before any endpoint acts on it."""
     stamp = headers.get("X-Lab-Ts", "").strip()
     signature = headers.get("X-Lab-Sig", "").strip()
@@ -135,11 +136,14 @@ def signed_payload(headers, stream, key_file, *, broker):
         raise PermissionError("stale or invalid timestamp")
     if not re.fullmatch(r"[0-9a-f]{64}", signature):
         raise PermissionError("invalid signature")
-    data = read_body(headers, stream, BROKER_LIMIT if broker else HA_LIMIT, allow_empty=not broker)
+    cap = BROKER_LIMIT if broker else HA_LIMIT if snapshot else INTERNAL_LIMIT
+    data = read_body(headers, stream, cap, allow_empty=not broker)
     key = key_file.read_bytes().strip()
     if not key:
         raise PermissionError("unavailable signing key")
-    expected = hmac.new(key, stamp.encode() + b"\n" + data, hashlib.sha256).hexdigest()
+    verifier = hmac.new(key, stamp.encode() + b"\n", hashlib.sha256)
+    verifier.update(data)
+    expected = verifier.hexdigest()
     if not hmac.compare_digest(expected, signature):
         raise PermissionError("invalid signature")
     request = json.loads(data.decode("utf8")) if data else {}

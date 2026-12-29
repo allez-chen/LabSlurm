@@ -24,26 +24,28 @@ LAST_SYNC_PATH = Path("/run/lab-ha-last-sync.json")
 BACKUP_URL_BASE = "http://@@STANDBY_IP@@:8766"
 
 
-def _write_last_sync(obj):
+def _write_last_sync(obj, path=LAST_SYNC_PATH):
     try:
-        fd, tmp = tempfile.mkstemp(dir=str(LAST_SYNC_PATH.parent), prefix=".ha_sync.")
+        fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".ha_sync.")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(obj, f, ensure_ascii=False)
             os.chmod(tmp, 0o644)
-            os.replace(tmp, LAST_SYNC_PATH)
+            os.replace(tmp, path)
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-    except Exception:
-        pass
+    except OSError as exc:
+        print('[lab-ha-sync] status write failed', type(exc).__name__, file=sys.stderr)
 
 
 def _post_hmac(url, obj, timeout=8):
     key = KEY_PATH.read_text(encoding="utf-8").strip().encode("utf-8")
-    raw = json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    raw = obj if isinstance(obj, bytes) else role.wire_bytes(obj)
     ts = str(int(time.time()))
-    sig = hmac.new(key, (ts + "\n").encode("utf-8") + raw, hashlib.sha256).hexdigest()
+    signer = hmac.new(key, (ts + "\n").encode(), hashlib.sha256)
+    signer.update(raw)
+    sig = signer.hexdigest()
     req = urllib.request.Request(
         url,
         data=raw,
@@ -52,7 +54,10 @@ def _post_hmac(url, obj, timeout=8):
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+        result = resp.read(role.MAX_WIRE + 1)
+        if len(result) > role.MAX_WIRE:
+            raise ValueError("oversized controller response")
+        return json.loads(result)
 
 
 def _pack_ctld_b64():
@@ -173,7 +178,8 @@ def main():
     if host == "@@HEAD@@":
         if health.probe(0).state != 'active':
             return
-        now_ts = time.time()
+        serial = time.time_ns()
+        now_ts = serial / 1e9
         for retry in range(3):
             generation = role.STATE.stat()
             ctld_b64, sha256_hex, fcnt = _pack_ctld_b64()
@@ -188,6 +194,7 @@ def main():
             "ctld_tar_gz": ctld_b64,
             "ctld_sha256": sha256_hex,
             "snapshot_ts": now_ts,
+            "generation": serial,
             "file_count": fcnt,
         }
         if BINDINGS_PATH.exists():
@@ -205,25 +212,35 @@ def main():
         uf_p = Path("/run/lab-normal-usage-factor")
         if uf_p.exists():
             payload["usage_factor"] = uf_p.read_text(encoding="utf-8").strip()
-        try:
-            resp = _post_hmac(f"{BACKUP_URL_BASE}/api/internal/ha_state_push", payload, timeout=8)
-            if not resp.get("ok"):
-                sys.stderr.write(f"[lab-ha-sync] backup rejected ha_state_push: {resp}\n")
-                sys.exit(1)
-            if token and resp.get("ack_promotion") == token and role.epoch(role.ACK) == token:
-                role.ACK.unlink(missing_ok=True)
-            _write_last_sync(
-                {
-                    "ok": True,
-                    "mode": "primary_push",
-                    "ts": now_ts,
-                    "sha256": sha256_hex,
-                    "file_count": fcnt,
-                }
-            )
-        except Exception as e:
-            sys.stderr.write(f"[lab-ha-sync] failed to push HA snapshot to {BACKUP_URL_BASE}: {e}\n")
-            sys.exit(1)
+        send_push(payload, token)
+
+
+def send_push(payload, token):
+    started = time.monotonic()
+    status = dict(ts=time.time(), generation=payload['generation'], ok=False, bytes=0)
+    try:
+        raw = role.wire_bytes(payload)
+        status['bytes'] = len(raw)
+        resp = _post_hmac(f"{BACKUP_URL_BASE}/api/internal/ha_state_push", raw, timeout=12)
+        if not (resp.get('ok') is True and resp.get('generation') == payload['generation']
+                and resp.get('wire_digest') == hashlib.sha256(raw).hexdigest()
+                and resp.get('ack_promotion') == token):
+            raise ValueError('unverified receiver acknowledgement')
+        if token and role.epoch(role.ACK) == token:
+            role.ACK.unlink(missing_ok=True)
+        status.update(ok=True, ack_at=time.time(), wire_digest=resp['wire_digest'])
+        _write_last_sync(dict(status,mode='primary_push',ts=payload['snapshot_ts'],
+                              received_at=resp.get('received_at'),sha256=payload['ctld_sha256'],
+                              file_count=payload['file_count'],
+                              elapsed_ms=round(1000*(time.monotonic()-started))))
+    except Exception as exc:
+        status['error'] = ('http_'+str(exc.code) if hasattr(exc,'code') else
+                           'wire_budget' if not status['bytes'] else type(exc).__name__)
+        print('[lab-ha-sync] transfer not acknowledged', status['error'], file=sys.stderr)
+        sys.exit(1)
+    finally:
+        status['elapsed_ms'] = round(1000*(time.monotonic()-started))
+        _write_last_sync(status,LAST_SYNC_PATH.with_name('lab-ha-last-attempt.json'))
 
 
 if __name__ == "__main__":

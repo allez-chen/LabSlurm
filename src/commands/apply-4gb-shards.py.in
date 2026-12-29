@@ -12,6 +12,7 @@ from pathlib import Path
 
 sys.path.insert(0, "/opt/lab-slurm/web")
 import server
+import lab_hold
 
 SLURM_BIN = "/opt/lab-slurm/25.11.9/bin"
 NODES = @@NODE_ORDER@@
@@ -52,13 +53,9 @@ def get_busy_user_nodes():
     """
     busy = {n: [] for n in NODES}
     try:
-        sq_bin = (
-            "/opt/lab-slurm/wrappers/squeue"
-            if Path("/opt/lab-slurm/wrappers/squeue").exists()
-            else f"{SLURM_BIN}/squeue"
-        )
+        sq_bin = f"{SLURM_BIN}/squeue"
         out = subprocess.check_output(
-            [sq_bin, "-h", "-o", "%i|%u|%j|%t|%N|%P|%R"],
+            [sq_bin, "-h", "-o", "%i|%u|%U|%t|%N|%P|%a|%k|%j"],
             text=True,
             timeout=10,
         )
@@ -68,11 +65,11 @@ def get_busy_user_nodes():
     for ln in out.splitlines():
         if not ln.strip():
             continue
-        parts = ln.split("|")
-        if len(parts) < 6:
-            continue
-        jid, user, jname, st, nodelist, _part = parts[:6]
-        if user == "root" or jname.startswith("legacy-gpu-hold-"):
+        parts = ln.split("|", 8)
+        if len(parts) != 9:
+            return {n: ["incomplete job evidence"] for n in NODES}
+        jid, user, uid, st, nodelist, _part, acct, tag, jname = parts
+        if lab_hold.verified(jname, uid, nodelist, tag, acct):
             continue
         if st in ("R", "CG", "S", "ST", "CF") or (st != "PD" and nodelist in NODES):
             desc = f"{jid}({user}:{jname}:{st})"
@@ -348,18 +345,9 @@ def main():
             return
 
         # Cancel ONLY legacy-gpu-hold placeholders on the idle ready_nodes being upgraded
-        hold_out = subprocess.check_output(
-            [f"{SLURM_BIN}/squeue", "-h", "-o", "%i|%j"], text=True, timeout=10
-        ).splitlines()
-        ready_hold_names = {f"legacy-gpu-hold-{n}" for n in ready}
-        to_cancel = [
-            ln.split("|")[0]
-            for ln in hold_out
-            if "|" in ln and ln.split("|")[1].strip() in ready_hold_names
-        ]
-        if to_cancel:
-            subprocess.run([f"{SLURM_BIN}/scancel", *to_cancel], check=False)
-            time.sleep(0.5)
+        for rec in lab_hold.snapshot().values():
+            if rec[5] in ready and not lab_hold.change(rec, cancel=True):
+                raise RuntimeError("System placeholder changed during maintenance")
 
         # Phase 3: Build & push incremental configs (register BEFORE mutating so mid-node failures roll back!)
         new_slurm, new_gres, upgraded_set = build_incremental_configs(cur_shards, ready)

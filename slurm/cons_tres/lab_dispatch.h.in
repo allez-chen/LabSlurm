@@ -794,8 +794,7 @@ static bool lab_filter_inner(list_t *socks,job_record_t *job,const char *node,ui
             }
             continue;
         }
-        if(whole && ((job->name && !strncmp(job->name,"legacy-gpu-hold-",16) &&
-           (job->user_id==0 || (job->user_id==@@DISPATCH_UID@@ && job->comment && strstr(job->comment,"LEGACY_HOLD=1;")))))) continue;
+        if(whole && lab_system_hold(job,node)) continue;
         int best=lab_choose(sg,job,node,whole,allocated,NULL);
         debug2("lab-filter job=%u node=%s result=%d",job->job_id,node,best);
         if(best<0){ok=false;break;}

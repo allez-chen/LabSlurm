@@ -6,6 +6,8 @@ from pathlib import Path
 sys.path.insert(0, '/opt/lab-slurm/bin')
 import lab_billing_identity as billing_id
 import lab_auto
+import lab_hold
+import lab_request
 import lab_drain
 
 sys.path.insert(0, '/usr/libexec')
@@ -82,21 +84,7 @@ def local_node_name():
 
 
 def parse_mem_gb(mem_s):
-    s = str(mem_s or "12G").strip().upper()
-    m = re.match(r"^(\d+(?:\.\d+)?)\s*([KMGTP]?)", s)
-    if not m:
-        return 24.0
-    val = float(m.group(1))
-    unit = m.group(2) or "M"
-    if unit == "K":
-        return val / (1024.0 * 1024.0)
-    if unit == "M":
-        return val / 1024.0
-    if unit == "G":
-        return val
-    if unit == "T":
-        return val * 1024.0
-    return val
+    return lab_request.ram_mib(mem_s) / 1024
 
 
 def load_states():
@@ -237,7 +225,7 @@ def main():
     p.add_argument(
         "--mem",
         default="auto",
-        help="Host RAM reservation (auto, cold start: 4G). Explicit sizes override learning.",
+        help="Host RAM: auto (cold 4G), 12G or 12288M. Bare integers are MiB. Managed minimum 64 MiB.",
     )
     p.add_argument(
         "--type",
@@ -371,11 +359,17 @@ def main():
 
     index = lab_auto.load_index()
     auto_compute = args.compute == "auto"
-    auto_ram = args.mem.lower() == "auto"
+    if lab_hold.reserved(args.name):
+        p.error("The system placeholder name prefix is reserved")
+    auto_ram = args.mem.strip().lower() == "auto"
     if auto_ram:
         cold_ram = max(lab_auto.COLD_GIB, 4 * args.gpus)
         args.mem = f"{12 * args.gpus}G" if args.strict_mem else f"{cold_ram}G"
-    req_mem_gb = parse_mem_gb(args.mem)
+    try:
+        args.mem = lab_request.normalize(args.mem)
+        req_mem_gb = parse_mem_gb(args.mem)
+    except ValueError as exc:
+        p.error(str(exc))
     states = load_states()
     try:
         primary_user, bound_map = route.resolve(local_node, caller_user, caller_uid, BINDINGS_PATH)
@@ -580,6 +574,7 @@ def main():
             f"[lab-submit] compute={mode} memory={memory} | RAM history on {coverage} candidate(s) | profile={key[:10]}",
             flush=True,
         )
+    print(f"[lab-submit] Host RAM {lab_request.ram_mib(args.mem)} MiB ({req_mem_gb:g} GiB)", flush=True)
     stepped = auto_ram and not args.strict_mem
     ram_tag = "" if args.strict_mem else ("LAB_RAM=E2;" if stepped else "LAB_RAM=E1;")
     if stepped:

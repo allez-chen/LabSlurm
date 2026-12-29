@@ -38,37 +38,82 @@ def call(*args):
     return subprocess.check_output([BIN + args[0], *args[1:]], text=True, timeout=timeout).splitlines()
 
 
+def reservation_counts(node, now, whole, aged, retries):
+    """Generic headroom excludes reservations. The owner may still claim its own."""
+    claims = Counter()
+    if not (0 <= now - whole.get('ts',0) <= 35 and 0 <= now - aged.get('ts',0) <= 35):
+        return None
+    for row in [*aged.get('jobs', {}).values(), *retries]:
+        if row['node'] != node:
+            continue
+        for idx in row.get('indices', [row['index']]):
+            claims[idx] += row.get('width') or row.get('shards') or 48
+    first = whole.get('nodes', {}).get(node,{})
+    for item in [first,*first.get('others',[])]:
+        if item.get('phase') == 2:
+            for idx in item.get('indices',[item['index']]):
+                claims[idx] = 48
+    return claims
+
+
+def slot_inventory(lines, now, reservations=None):
+    """Diagnostic only. A physically vacant shard is not permission to start."""
+    head, *rows = lines
+    version, written, sample, count = head.split()
+    if (version != 'v1' or not -5 <= now-int(written) <= 30 or not -5 <= now-int(sample) <= 60
+            or not 0 < len(rows) == int(count) <= 32):
+        raise ValueError('unavailable slot inventory')
+    free, blocked, reserved, unclaimed = [], [], [], []
+    for i,line in enumerate(rows):
+        values = list(map(int,line.split()))
+        if len(values) != 25 or values[0] != i:
+            raise ValueError('incomplete slot')
+        capacity = round(values[14] / 4096)
+        if not 0 <= values[1] <= capacity <= 48:
+            raise ValueError('inconsistent allocation')
+        free.append(str(capacity-values[1]))
+        blocked.append('hold' if values[15]==3 else 'blocked' if values[3]<0 else 'check')
+        if reservations is not None:
+            held = min(capacity,reservations[i])
+            reserved.append(str(held))
+            unclaimed.append(str(0 if values[3]<0 else max(0, capacity-values[1]-held)))
+    return ('/'.join(free), '/'.join(blocked), int(sample), '/'.join(reserved) or 'unknown',
+            '/'.join(unclaimed) or 'unknown')
+
+
 def queue_audit(pending):
-    # Slurm may reject before the GPU plugin is called. Preserve its reported
-    # reason separately from the contemporaneous raw free-shard snapshot.
     path = ROOT / 'pending-audit.json'
     previous = read(path)
     if not pending and not previous:
         return
+    from lab_job_events import gpu_retries
+    now = time.time()
+    attempts = list(gpu_retries(now).values())
+    whole, aged = read(ROOT/'whole.json'), read(ROOT/'aged.json')
     view = {}
     for partition, node in @@PART_NODE@@.items():
         try:
-            head, *rows = Path('/run/lab-dispatch', node + '.slots').read_text().splitlines()
-            if not -5 <= time.time() - int(head.split()[2]) <= 60:
-                continue
-            free = []
-            for line in rows:
-                vals = list(map(int, line.split()))
-                free.append(str(int(round(vals[14] / 4096)) - vals[1]))
-            view[partition] = '/'.join(free)
+            view[partition] = slot_inventory(
+                (Path('/run/lab-dispatch') / (node+'.slots')).read_text().splitlines(), now,
+                reservation_counts(node, now, whole, aged, attempts))
         except (IndexError, ValueError, OSError):
             continue
     current = {}
     for j, (reason, part, gres) in pending.items():
-        if not re.fullmatch(r'[a-zA-Z0-9_,.:/-]+', reason + part + gres):
+        if not re.fullmatch(r'[a-zA-Z0-9_,.:/-]+', reason+part+gres):
             continue
-        free = view.get(part, 'unknown')
-        msg = f'queue={reason} partition={part} requested={gres} raw_free_shards={free}'
+        parts = list(@@PART_NODE@@) if 'gpu-all' in part.split(',') else part.split(',')
+        details = []
+        for key in parts:
+            raw, gates, _, held, unclaimed = view.get(key, ('unknown','unknown',0,'unknown','unknown'))
+            details.append(f'{key}:raw={raw},status={gates},reserved={held},unclaimed={unclaimed}')
+        msg = f'queue={reason} partition={part} requested={gres} ' + ' '.join(details)
         current[j] = msg
         if previous.get(j) != msg:
-            print(f'lab-placement job={j} {msg}', flush=True)
+            stamps = ','.join(str(view.get(k,(None,None,0))[2]) for k in parts)
+            print(f'lab-placement job={j} {msg} samples={stamps}', flush=True)
     if current != previous:
-        save(path, current)
+        save(path,current)
 
 
 def queue_snapshot():
@@ -553,7 +598,13 @@ def main():
         replay = lab_vram.shadow(now, report, vram['traces'], queue, gpu, allocations)
         save(ROOT / 'vram-shadow.json', replay)
         import lab_vram_loan
-        lab_vram_loan.dispatch(now, queue_parser, live, report, ram, queue, replay)
+        path = ROOT / 'loan-backoff.json'
+        book = read(path)
+        book = book if isinstance(book, dict) else {}
+        before = dict(book)
+        lab_vram_loan.dispatch(now, queue_parser, live, report, ram, queue, replay, backoff=book)
+        if before != book:
+            save(path, book)
     except Exception:
         logging.exception('VRAM observation or loan reconciliation skipped')
     # Collect last: the separate 30-day query must not delay loan recovery.

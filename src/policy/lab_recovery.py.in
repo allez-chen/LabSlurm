@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lab_billing_identity as identities
 import lab_xid
 import lab_cpu
+import lab_hold
 
 BIN = '/opt/lab-slurm/25.11.9/bin/'
 ROOT = Path('/var/lib/lab-failure-credit')
@@ -58,7 +59,7 @@ def parse(line):
         name,
         submitline,
     ) = v
-    if name.startswith('legacy-gpu-hold-'):
+    if lab_hold.historical(name, uid, node, submitline, acct):
         return None
     owner = identities.dispatch_owner(submitline) if uid == '@@DISPATCH_UID@@' else user
     if not owner or identities.canonical('u_' + owner.lower()) != identities.canonical(acct):
@@ -245,11 +246,11 @@ def reconcile(state, rows, active, now, cutover, attested):
 
 def getq():
     q = {}
-    for line in cmd('squeue', '-h', '-r', '-o', '%A|%a|%t|%V|%y|%Q|%U|%j').splitlines():
-        v = line.split('|', 7)
-        if len(v) != 8 or not v[0].isdigit():
+    for line in cmd('squeue', '-h', '-r', '-o', '%A|%a|%t|%V|%y|%Q|%U|%n|%k|%j').splitlines():
+        v = line.split('|', 9)
+        if len(v) != 10 or not v[0].isdigit():
             continue
-        j, acct, st, t, nice, prio, uid, name = v
+        j, acct, st, t, nice, prio, uid, requested, tag, name = v
         q[int(j)] = dict(
             acct=acct,
             st=st,
@@ -257,7 +258,7 @@ def getq():
             nice=int(nice),
             priority=int(prio),
             uid=uid,
-            hold=name.startswith('legacy-gpu-hold-'),
+            hold=lab_hold.verified(name, uid, requested, tag, acct),
         )
     return q
 

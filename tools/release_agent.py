@@ -289,7 +289,53 @@ def rollback(tx):
         reload_web(meta['web'], local_only=True)
 
 
+# The web reload cannot refresh code imported once by other long-running services.
+# A maintenance rollout can drain them without discarding pending evidence.
+RESIDENTS = {
+    'lab-failure-collector': ('lab_failure.py','lab_launch_trace.py'),
+    'lab-cpu-auto': ('lab_cpu_agent.py','lab_cpu.py','lab_auto.py'),
+    'lab-elastic': ('lab_elastic.py',),
+    'lab-vram-guard': ('lab_vram_loan.py','lab_gpu_activity.py','lab_vram_probe.py'),
+    'lab-vram': ('lab_vram_probe.py','lab_gpu_activity.py'),
+    'lab-gpu-activity': ('lab_gpu_activity.py',),
+    'lab-gpu-recorder': ('lab_gpu_recorder.py',),
+    'lab-dram': ('lab_dram.py',),
+    'lab-progress': ('lab-progress','lab_failure.py'),
+    'lab-storage-acl': ('lab_storage_acl.py',),
+}
+
+
+def resident_changes(changes):
+    changed = {Path(k).name for k in changes}
+    return {unit:sorted(changed.intersection(paths)) for unit,paths in RESIDENTS.items()
+            if changed.intersection(paths)}
+
+
+def collector_receipt(pid, now, receipt, deployed):
+    require(type(pid) is int and pid>1 and receipt.get('pid') == pid
+            and receipt.get('endpoint') == '/run/lab-failure-collector.sock'
+            and receipt.get('loaded_sha256') == digest(deployed)
+            and type(receipt.get('ts')) in (float, int) and -3 <= now-receipt['ts'] <= 30
+            and type(receipt.get('since')) is int and 0 < receipt['since'] <= receipt['ts']
+            and type(receipt.get('classified')) is int and receipt['classified'] >= 0
+            and type(receipt.get('pending')) is int and 0 <= receipt['pending'] <= 128,
+            'unverified live failure collector')
+    return {k:receipt.get(k) for k in ('pid','endpoint','since','pending','classified','loaded_sha256','ts')}
+
+
+def runtime_status():
+    pid = int(run('systemctl','show','lab-failure-collector.service','-p','MainPID','--value'))
+    require(run('systemctl','is-active','lab-failure-collector.socket') == 'active',
+            'failure collector socket is not active')
+    r = json.loads(Path('/run/lab-failure-collector/status.json').read_bytes())
+    return collector_receipt(pid,time.time(),r,Path('/opt/lab-slurm/bin/lab_failure.py').read_bytes())
+
+
 def deploy(policy, packet, changes, *, reviewed=None, verified=None):
+    affected = resident_changes(changes)
+    require(not affected, 'maintenance needed: resident services ' + ', '.join(sorted(affected)))
+    if '/opt/lab-slurm/bin/lab_failure.py' in policy.get('targets',{}):
+        runtime_status()
     web = policy['web'] if any(p.endswith('.py') for p in changes) else 0
     healthy(policy['web'])
     tx = Path(tempfile.mkdtemp(prefix='rollback-', dir=ROOT))
@@ -399,4 +445,10 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    import sys
+    if sys.argv[1:] == ['--runtime-status']:
+        print(json.dumps(runtime_status(),sort_keys=True))
+    elif not sys.argv[1:]:
+        main()
+    else:
+        raise SystemExit('Expected no arguments or --runtime-status')

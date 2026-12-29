@@ -149,7 +149,7 @@ def reports(jobs, now=None):
             not jid.isdigit()
             or j['state'] not in ACTIVE
             or node not in cache
-            or j['name'].startswith('legacy-gpu-hold-')
+            or j.get('system_hold')
         ):
             continue
         t, rows = cache[node]
@@ -244,7 +244,7 @@ def node_note(node, jobs, report, failed=False):
         return ''
     rows = []
     for j in jobs:
-        if j['name'].startswith('legacy-gpu-hold-') or j['state'] not in ACTIVE or j['node'] == node:
+        if j.get('system_hold') or j['state'] not in ACTIVE or j['node'] == node:
             continue
         jid = str(j['id'])
         sample_rec = report.get(jid)

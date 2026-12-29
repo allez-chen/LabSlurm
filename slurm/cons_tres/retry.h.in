@@ -29,11 +29,24 @@ static uint64_t lab_digest(const char *s,int n)
     while(n-- && *s){v^=(unsigned char)*s++;v*=UINT64_C(1099511628211);}
     return v;
 }
+static bool lab_system_hold(job_record_t *j, const char *node)
+{
+    if(!j || !j->name || strncmp(j->name,"legacy-gpu-hold-",16) ||
+       !j->name[16] || (node && strcmp(j->name+16,node)) || !j->comment)
+        return false;
+    if (j->user_id == 0)
+        return !strcmp(j->comment,"LAB_OWNER=root;LEGACY_HOLD=1;");
+    if (j->user_id != @@DISPATCH_UID@@ || strncmp(j->comment,"LAB_OWNER=",10))
+        return false;
+    size_t owner_len=strspn(j->comment+10,"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-");
+    return owner_len && owner_len<=64 && !strcmp(j->comment+10+owner_len,";LEGACY_HOLD=1;");
+}
+
 static bool lab_identity(job_record_t *j,retry_grant *out)
 {
     if(!j || !j->account || strncmp(j->account,"u_",2) ||
        strlen(j->account)>=sizeof(out->account) || !j->name ||
-       !strncmp(j->name,"legacy-gpu-hold-",16))return false;
+       lab_system_hold(j,NULL))return false;
     if(j->user_id==@@DISPATCH_UID@@){
         if(!j->comment || sscanf(j->comment,"LAB_OWNER=%79[a-zA-Z0-9_.-];",out->owner)!=1 ||
            j->comment[10+strlen(out->owner)]!=';')return false;

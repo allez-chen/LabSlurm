@@ -1,0 +1,94 @@
+"""Only system-created GPU placeholders qualify for special handling. No user command parsing."""
+
+import datetime
+import re
+import subprocess
+
+PART = @@NODE_PART@@
+DISPATCH = '@@DISPATCH_UID@@'
+PREFIX = 'legacy-gpu-hold-'
+LABEL = re.compile(r'LAB_OWNER=([a-zA-Z0-9._-]+);LEGACY_HOLD=1;')
+BIN = '/opt/lab-slurm/25.11.9/bin/'
+FIELDS = '%i|%t|%U|%a|%P|%N|%n|%b|%V|%S|%k|%j'
+
+
+def reserved(name):
+    return isinstance(name, str) and name.strip().startswith(PREFIX)
+
+
+def verified(name, uid, node, comment, account=None):
+    if not reserved(name) or node not in PART or name != PREFIX + node:
+        return False
+    tag = LABEL.fullmatch(comment or '')
+    if not tag:
+        return False
+    if str(uid) == '0':
+        return tag[1] == 'root' and account in (None, 'root')
+    if str(uid) != DISPATCH or tag[1] == 'root':
+        return False
+    if account is None or account == 'u_' + tag[1].lower():
+        return True
+    if not account.startswith('u_'):
+        return False
+    import lab_billing_identity
+    return account == 'u_' + lab_billing_identity.owner(tag[1])
+
+
+def historical(name, uid, node, submit, account):
+    if not reserved(name):
+        return False
+    marker = submit.rsplit(' --comment=', 1)
+    return len(marker) == 2 and verified(name, uid, node, marker[1].strip(), account)
+
+
+def parse(line):
+    cells = line.split('|')
+    if len(cells) != 12:
+        return None
+    jid, state, uid, acct, partition, allocated, requested, gres, submitted, start, tag, name = cells
+    if (not re.fullmatch('[1-9][0-9]{0,8}', jid) or state not in ('PD','R')
+            or not verified(name, uid, requested, tag, acct) or partition != PART[requested]
+            or (state == 'R' and allocated != requested)
+            or not re.fullmatch(r'gres/gpu(?::[a-zA-Z0-9_]+)?:1', gres)):
+        return None
+    try:
+        sub = datetime.datetime.fromisoformat(submitted)
+        if state == 'R' and datetime.datetime.fromisoformat(start) < sub:
+            return None
+    except (ValueError, TypeError):
+        return None
+    # A pending job's predicted start time is not part of its identity.
+    return (jid, state, uid, acct, partition, requested, gres, submitted, start if state == 'R' else '', tag)
+
+
+def snapshot(job=None):
+    cmd = [BIN + 'squeue', '-h', '-t', 'PD,R', '-o', FIELDS]
+    if job is not None:
+        cmd += ['-j', job]
+    rows = subprocess.check_output(cmd, text=True, timeout=6, stderr=subprocess.DEVNULL)
+    result = {}
+    for s in rows.splitlines():
+        rec = parse(s)
+        if rec:
+            if rec[0] in result:
+                raise ValueError('ambiguous system placeholder')
+            result[rec[0]] = rec
+    return result
+
+
+def change(record, *, cancel=False):
+    """Re-read the full instance immediately before either privileged operation."""
+    if not record or (not cancel and record[1] != 'PD'):
+        return False
+    jid = record[0]
+    try:
+        if snapshot(jid).get(jid) != record:
+            return False
+        if cancel:
+            state = 'PENDING' if record[1] == 'PD' else 'RUNNING'
+            cmd = [BIN + 'scancel', '--state=' + state, '--name=' + PREFIX + record[5], jid]
+        else:
+            cmd = [BIN + 'scontrol', 'update', 'JobId=' + jid, 'Priority=9999999']
+        return subprocess.run(cmd, timeout=6, capture_output=True).returncode == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False

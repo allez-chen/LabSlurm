@@ -116,7 +116,7 @@ class Receipt(unittest.TestCase):
         import re
         uid = re.search(r"uid != '([0-9]+)'", Path(u.__file__).read_text())[1]
         node = next(iter(u.plan.PART))
-        raw = f'17|{uid}|u_alice|R|{node}|date|LAB_OWNER=alice;LAB_TARGET=auto;'
+        raw = f'17|{uid}|u_alice|R|{node}|date|submitted|LAB_OWNER=alice;LAB_TARGET=auto;'
         points = [[800,1,99]]
         sample = dict(ts=999,items={'_progress':{'17':points}})
         with patch.object(u,'run',return_value=raw), patch.object(u.time,'time',return_value=1000), \

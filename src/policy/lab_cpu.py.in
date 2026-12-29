@@ -226,7 +226,12 @@ def render_info(row):
     used = row.get('mean')
     if not all(isinstance(v, (int, float)) for v in (used, row.get('base'), row.get('p95'))):
         return ''
-    return f"{title} · 基础 {int(row['base'])} · 实际使用 {used:.1f} · P95 {row['p95']:.1f} 核"
+    label = f"{title} · 基础 {int(row['base'])} · 实际使用 {used:.1f} · P95 {row['p95']:.1f} 核"
+    counts = row.get('resizes')
+    if isinstance(counts, dict) and counts.get('attempts'):
+        label += (f" · 调整 {counts['attempts']} 次，扩容 {counts.get('expand',0)} 次"
+                  f"，已核验回退 {counts.get('rollbacks',0)} 次，未核验 {counts.get('unverified',0)} 次")
+    return label
 
 
 def follow_cpuset(job, node):

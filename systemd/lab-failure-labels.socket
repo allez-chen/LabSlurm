@@ -1,7 +1,7 @@
 [Unit]
 Description=Slurm job failure evidence socket
 [Socket]
-ListenDatagram=/run/lab-failure-events.sock
+ListenDatagram=/run/lab-failure-collector.sock
 PassCredentials=yes
 SocketMode=0666
 RemoveOnStop=yes

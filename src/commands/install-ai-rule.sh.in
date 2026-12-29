@@ -9,14 +9,14 @@ END_MARK="<!-- LAB-GPU-SLURM-RULE-END -->"
 
 CORE=$(cat <<'RULE'
 # lab-gpu | VERSION: @@RELEASE_VERSION@@
-2026-12-28. Apply only to LabSlurm on @@ENDPOINT_IPS@@.
+2026-12-30. Apply only to LabSlurm on @@ENDPOINT_IPS@@.
 Before each cluster task, refresh http://@@VIP@@/llms.txt and check http://@@VIP@@/api/status with curl --noproxy '*'. If the guide is unavailable, read /opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md on a cluster node. Use the current guide for admission, limits, sizing, storage and recovery. Report unavailable or stale data. Include http://@@VIP@@ in cluster reports without credentials.
 
 Default to Auto across authorized, compatible hosts. Omit node flags unless needed. For a preference use --prefer NODE --prefer-wait 5m. Honor explicit -w NODE or --strict NODE. Never pin based on a queue count or a GPU snapshot.
 NOT FIFO. Pending count, job ID and list order cannot predict rank or wait. Check eligible nodes, free shards, Fair-Share, eligible age, QoS and backfill. If authorized, submit once after preflight even with a long queue. Respect deadlines and wait constraints. Verify the job ID, owner, submit time, live priority and blockers. Never promise a start time or resubmit after a loan expires.
 At a physical GPU cap, only reuse existing running shares of the same scheduling account. Check live admission. GPU-Util alone cannot establish saturation. Compare shared and solo rates for comparable runs. Report unknown throughput when evidence is missing. Never override admission.
 
-Use lab-submit for training. Check inputs and output parents with --input-file and --out-dir before --. Run --dry-run, then --preflight-only for MPS with identical paths. Never send credentials to shared MPS. Check progress reporting before every training run and verify lab-progress --status JOB_ID after launch. Never infer progress from logs.
+Use lab-submit for training. Use --mem auto or explicit units such as 12G. Bare RAM sizes mean MiB. Stop monitoring at terminal status. Check inputs and output parents with --input-file and --out-dir before --. Run --dry-run, then --preflight-only for MPS with identical paths. Never send credentials to shared MPS. Check progress reporting before every training run and verify lab-progress --status JOB_ID after launch. Never infer progress from logs.
 LAB-GPU-JOB-SAFETY-v1 / LAB-GPU-GOAL-SCOPE-v1. Protect unfinished jobs, checkpoints and pending log spools. Respect drains, holds and owner authorization. Never pause to free resources. Preview authorized pending edits with lab-update JOB_ID --dry-run. Keep the original ID. Use lab-cancel only within scope.
 RULE
 )

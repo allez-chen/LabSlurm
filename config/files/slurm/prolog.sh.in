@@ -3,6 +3,12 @@
 # Never exits non-zero (which would DRAIN the entire node in Slurm);
 # steady-state legacy GPU locking is handled by lab-legacy-gpu-guard.timer.
 set -u
+# Match termination to this allocation without an RPC under the teardown deadline.
+if [[ "${SLURM_JOB_ID:-}" =~ ^[1-9][0-9]{0,8}$ ]]; then
+  /usr/bin/python3 -ISB /usr/libexec/lab-mps-exit.py --record "$SLURM_JOB_ID" \
+    "${SLURM_JOB_START_TIME:-0}" "${SLURM_JOB_SLUID:-unknown}" || \
+    logger -t slurm-prolog "MPS instance evidence unavailable job=$SLURM_JOB_ID" || true
+fi
 [[ "${SLURM_JOB_USER:-}" == "root" ]] && exit 0
 GPUS="${SLURM_JOB_GPUS:-}"
 [[ -z "$GPUS" ]] && exit 0

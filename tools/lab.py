@@ -274,6 +274,10 @@ def prepare(upstream, rendered, work):
         ['/usr/bin/patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', str(ROOT / 'slurm/qos-runtime.patch')],
         cwd=src, check=True,
     )
+    subprocess.run(
+        ['/usr/bin/patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', str(ROOT / 'slurm/audit-rpc.patch')],
+        cwd=src, check=True,
+    )
     target = src / 'src/plugins/select/cons_tres'
     for name in ('job_test.c', 'job_resources.c', 'select_cons_tres.c'):
         file = target / name

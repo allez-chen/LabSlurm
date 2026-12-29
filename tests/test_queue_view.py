@@ -126,7 +126,7 @@ class Queue(unittest.TestCase):
             job(90, 'CG'),
             job(99, 'S'),
             job(103, 'ST'),
-            job(104, 'PD', name='legacy-gpu-hold-104'),
+            job(104, 'PD', system_hold=True, name='legacy-gpu-hold-104'),
         ]
         ordered, positions = views.queue(rows, set())
         self.assertEqual(
@@ -144,7 +144,7 @@ class Queue(unittest.TestCase):
             job(91, 'PD', user='beta', priority=5, submitted='2023-12-15T00:00:01'),
             job(50, 'PD', user='beta', priority=2),
             job(55, 'R'),
-            job(9, 'PD', name='legacy-gpu-hold-9', priority=100),
+            job(9, 'PD', system_hold=True, name='legacy-gpu-hold-9', priority=100),
         ]
         owned, ranks = views.queue(rows, {'ada', 'node-login'})
         self.assertEqual([j['id'] for j in owned], ['55', '20', '110'])

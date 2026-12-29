@@ -21,6 +21,8 @@ LINE = re.compile(
 # Trace format is Slurm slot / physical device. Never expose a raw log or a job comment.
 SLOT = re.compile(r"^\d+/(\d{1,2}):([a-z_]+)$")
 LABEL = {
+    "vram_loan": "预借目标、成员或可用分片已变化，等待下一轮核验",
+    "unclassified": "本槽拒绝原因暂未识别",
     "policy_unavailable": "派发策略不可用，暂停新增分配",
     "trio_unproven": "已有 2 项，缺少支持第 3 项并行的性能记录，低负载条件也未满足",
     "count_or_power": "暂不允许增加并行作业",
@@ -125,10 +127,10 @@ def parse(raw, now):
             elif candidate == "-1":
                 for token in slots.split():
                     part = SLOT.fullmatch(token)
-                    if not part or part[2] not in LABEL:
-                        reasons = []
-                        break
-                    reasons.append((int(part[1]), part[2]))
+                    if not part or int(part[1]) >= 32:
+                        continue
+                    code = part[2] if part[2] in LABEL else 'unclassified'
+                    reasons.append((int(part[1]), code))
             recent[jid, node] = (jid, node, stamp, reasons)
         except (TypeError, ValueError, KeyError, OverflowError):
             continue
@@ -145,14 +147,14 @@ def collect():
                 "--no-pager",
                 "-r",
                 "-n",
-                "512",
+                "2048",
                 "--since=@" + str(now - MAX_AGE),
                 "-o",
                 "json",
                 "--output-fields=MESSAGE",
                 "_SYSTEMD_UNIT=slurmctld.service",
                 "_COMM=slurmctld",
-                "--grep=lab-placement job=[0-9]+ node=",
+                "--grep=lab_(choose|filter): lab-placement job=[0-9]+ node=",
             ],
             timeout=1,
             stderr=subprocess.DEVNULL,
@@ -316,6 +318,7 @@ def explanation(job, history, nodes, devices=None, now=0):
                 "vram": "等待显存余量",
                 "ram_admission": "等待主机内存检查",
                 "retry_hold": "等待重试预留释放",
+                "vram_loan": "等待显存预借核验",
                 "shards_or_allocation_mismatch": "等待可分配分片",
                 "process_mismatch": "等待 GPU 进程同步",
                 "disk": "磁盘空间保护中",

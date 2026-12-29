@@ -16,6 +16,8 @@ import lab_drain
 import lab_edit as edit
 import lab_input_check
 import lab_pending as pending
+import lab_request
+import lab_vram_loan as loans
 import lab_plan as plan
 import lab_route as route
 from lab_edit import Refused
@@ -68,10 +70,40 @@ def snapshot(j, owner):
     row['extra'] = extra[0]
     row['admin'] = edit.admin(j)
     if row['admin'] not in ('', '(null)') and not row['admin'].startswith(edit.PREFIX):
-        raise Refused('This job has an administrative reservation')
+        # Only a restored offer for this submission can pass the first gate.
+        if not expired_offer(row):
+            raise Refused('This job has an administrative reservation')
     if not re.search(r'\bRestarts=0\b', detail) or not re.search(r'\bNumNodes=1\b', detail):
         raise Refused('Only single-node first attempts are supported')
     return row
+
+
+def expired_offer(row, now=None):
+    marker = row['admin']
+    submitted = pending.epoch(row['submitted'])
+    if not loans.EXPIRED.fullmatch(marker) or not loans.loan_ready(
+            row['id'], submitted, marker, time.time() if now is None else now):
+        return False
+    tag = row['tag']
+    budget = re.search(r';LAB_VRAM=([1-9][0-9]{0,2});', tag)
+    if not budget or ';LAB_MPS=1;' not in tag or ';LAB_AUTO=1;' not in tag or ';LAB_GPUS=' in tag:
+        return False
+    width = (int(budget[1]) + 3) // 4
+    return width >= 2 and row['gres'] == f'gres/shard:{width}'
+
+
+def restored_targets(row, body, placement):
+    # Confirm the full signed candidate set, not merely one temporarily narrowed node.
+    targets = set(body['targets'])
+    selected = {plan.NODE[part] for part in row['parts'].split(',')}
+    if (not targets or targets != selected or body.get('gpu_count', 1) != 1
+            or body.get('exclusive_gpu') or (row['reqnodes'] and targets != {row['reqnodes']})):
+        return False
+    width = int(row['gres'].rsplit(':', 1)[1])
+    if not placement:
+        return len(targets) == 1
+    return (placement['mps'] and not placement['whole'] and placement.get('gpus', 1) == 1
+            and placement['widths'] == dict.fromkeys(targets, width))
 
 
 def envelope(row, secret, owner):
@@ -109,16 +141,18 @@ def envelope(row, secret, owner):
         placement = plan.decode(lines[1] + b'\n', row['tag'], secret)
         if not placement:
             raise Refused('Invalid initial plan')
+    if loans.EXPIRED.fullmatch(row['admin']) and not restored_targets(row, body, placement):
+        raise Refused('VRAM loan placement has not been fully restored')
     if row['site'] and not old.get('plan', {}).get('age_anchor'):
         raise Refused('Custom site priority cannot be replaced')
     return body, m[2].decode(), placement or {}, allowed
 
 
-def ram_mb(value):
-    m = re.fullmatch(r'([1-9][0-9]{0,7})([MGT]?)', value.upper())
-    if not m:
-        raise Refused('Expected a positive RAM size such as 12G')
-    return int(m[1]) * {'': 1, 'M': 1, 'G': 1024, 'T': 1048576}[m[2]]
+def ram_mb(value, *, launch=True):
+    try:
+        return lab_request.ram_mib(value, launch=launch)
+    except ValueError as exc:
+        raise Refused(str(exc)) from exc
 
 
 def duration(value):
@@ -240,7 +274,7 @@ def resource_plan(row, opts, body, signature, old, allowed, secret):
         if not strict:
             tag['LAB_RAM'] = 'E2'
     else:
-        mem = ram_mb(opts.mem if opts.mem is not None else row['mem'])
+        mem = ram_mb(opts.mem if opts.mem is not None else row['mem'], launch=opts.mem is not None)
         if opts.mem and not strict:
             tag['LAB_RAM'] = 'E1'
     minutes = duration(opts.time if opts.time is not None else row['limit'])
@@ -335,7 +369,7 @@ def spec(row):
         'CPUsPerTask=' + row['cpus'],
         'NumCPUs=' + row['cpus'],
         'MinCPUsNode=' + row['cpus'],
-        'MinMemoryNode=' + str(ram_mb(row['mem'])),
+        'MinMemoryNode=' + str(ram_mb(row['mem'], launch=False)),
         'TimeLimit=' + str(duration(row['limit'])),
         'Comment=' + row['tag'],
         'Extra=' + row['extra'],
@@ -391,18 +425,60 @@ def transact(owner, before, after, audit):
     raise Refused('Verification failed. Previous allocation restored.')
 
 
-def progress_status(job, owner):
+def terminal_status(job, owner, submitted):
+    # The final dispatch label and exact submission identify the attempt. Never
+    # expose other accounts' history when Slurm recycles a short numeric ID.
+    raw = run('sacct','-aXnDP','-j',job,'-o','JobIDRaw,UID,Account,Submit,End,State,SubmitLine')
+    rows = []
+    for line in raw.splitlines():
+        fields = line.split('|',6)
+        if len(fields) != 7 or fields[0] != job:
+            continue
+        stamp = pending.epoch(fields[3])
+        if stamp and (submitted is None or stamp == submitted):
+            rows.append((stamp,fields))
+    if not rows:
+        raise Refused('No matching managed attempt')
+    newest = max(t for t,_ in rows)
+    exact = [r for t,r in rows if t==newest]
+    if len(exact) != 1:
+        raise Refused('Ambiguous managed attempt')
+    _,uid,acct,_,ended,state,submit = exact[0]
+    if (uid != '@@DISPATCH_UID@@' or ';LEGACY_HOLD=' in submit.rsplit('--comment=',1)[-1]
+            or acct not in (*identity.accounts('u_'+owner.lower()),'lab')
+            or identity.dispatch_owner(submit) != owner):
+        raise Refused('No matching managed attempt')
+    if (state.split(' ',1)[0] not in {'COMPLETED','FAILED','CANCELLED','TIMEOUT','OUT_OF_MEMORY',
+            'NODE_FAIL','BOOT_FAIL','PREEMPTED','DEADLINE','REVOKED','SPECIAL_EXIT'}
+            or pending.epoch(ended)<newest):
+        raise TimeoutError('Accounting is not terminal')
+    return dict(job=job,submitted=newest,state=state.split(' ',1)[0],status='terminal',poll=False)
+
+
+def progress_status(job, owner, submitted=None):
     """Read only the current attempt of a managed job owned by this broker caller."""
     from pathlib import Path
     from lab_forecast import progress, merge_points
 
     if not edit.JID.fullmatch(job):
         raise Refused('Invalid job')
-    raw = run('squeue', '-h', '-j', job, '-o', '%i|%U|%a|%t|%N|%S|%k')
+    try:
+        raw = run('squeue', '-h', '-j', job, '-o', '%i|%U|%a|%t|%N|%S|%V|%k')
+    except subprocess.CalledProcessError as exc:
+        if 'invalid job id' not in str(exc.stderr).lower():
+            raise
+        raw = ''
+    if not raw.strip():
+        return terminal_status(job,owner,submitted)
     fields = raw.strip().split('|')
-    if len(fields) != 7:
+    if len(fields) != 8 or len(raw.strip().splitlines()) != 1:
         raise Refused('No unique active job')
-    j, uid, account, state, node, started, tag = fields
+    j, uid, account, state, node, started, submit, tag = fields
+    epoch = pending.epoch(submit)
+    if not epoch:
+        raise Refused('Unknown submit time')
+    if submitted is not None and epoch != submitted:
+        return terminal_status(job,owner,submitted)
     if (
         j != job
         or uid != '@@DISPATCH_UID@@'
@@ -411,7 +487,7 @@ def progress_status(job, owner):
         or identity.dispatch_owner('--comment=' + tag) != owner
     ):
         raise Refused('Not your managed job')
-    result = dict(job=j, state=state, status='not_running')
+    result = dict(job=j, state=state, submitted=epoch, status='not_running',poll=True)
     if state != 'R':
         return result
     start = pending.epoch(started)
@@ -477,9 +553,22 @@ def handle(origin, login, uid, owner, text, log):
             )
         ):
             raise Refused('Invalid update arguments')
-        if len(args) == 2 and args[0] == '--progress-status':
+        if len(args) in (2,3) and args[0] == '--progress-status':
             audit.update(operation='progress-status', job=args[1])
-            print(json.dumps(progress_status(args[1], owner)))
+            if len(args) == 3 and not re.fullmatch('[1-9][0-9]{9}',args[2]):
+                raise Refused('Invalid submission timestamp')
+            try:
+                result = progress_status(args[1], owner, int(args[2]) if len(args)==3 else None)
+            except (OSError, subprocess.SubprocessError):
+                audit['progress_result'] = 'temporarily_unavailable'
+                print(json.dumps(dict(job=args[1], status='temporarily_unavailable',poll=True)))
+                rc = 75
+                return rc
+            except Refused:
+                audit['progress_result'] = 'refused'
+                raise
+            audit['progress_result'] = result['status']
+            print(json.dumps(result))
             rc = 0
             return rc
         opts = edit.parse(args)
@@ -531,5 +620,5 @@ def handle(origin, login, uid, owner, text, log):
             file=sys.stderr,
         )
     finally:
-        log(audit, 'ok' if not rc else 'refused', rc)
+        log(audit, 'ok' if not rc else 'unavailable' if rc==75 else 'refused', rc)
     return rc

@@ -25,12 +25,16 @@ def slurm_config(order):
         alias = f' NodeHostname={n.hostname}' if n.hostname != n.name else ''
         gpu = h['gpus']
         shards = gpu * n.shards
+        suffix = ' Parameters=allow_ecores' if h.get('allow_ecores') else ''
+        if n.hardware_cpus > n.cpus:
+            last = n.hardware_cpus - 1
+            suffix += f' CpuSpecList={n.cpus}' + (f'-{last}' if last != n.cpus else '')
         servers.append(
-            f'NodeName={n.name}{alias} NodeAddr={n.ip} CPUs={n.cpus} Boards=1 '
+            f'NodeName={n.name}{alias} NodeAddr={n.ip} CPUs={n.hardware_cpus} Boards=1 '
             f'SocketsPerBoard={h["sockets"]} CoresPerSocket={h["cores_per_socket"]} '
             f'ThreadsPerCore={h["threads_per_core"]} RealMemory={h["memory_mib"]} '
             f'Gres=gpu:{h["gres_type"]}:{gpu},shard:{shards} '
-            f'Feature={n.profile},{h["arch"]},mem{h["vram_gib"]}g State=UNKNOWN Weight={h["weight"]}'
+            f'Feature={n.profile},{h["arch"]},mem{h["vram_gib"]}g State=UNKNOWN Weight={h["weight"]}{suffix}'
         )
         gres.extend(
             [

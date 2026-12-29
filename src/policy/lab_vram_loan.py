@@ -193,6 +193,7 @@ def recover(j, st, restarts, tag, loan, now, events, packet=None, pending=None):
         if tokens().get(j) == (st, restarts, tag):
             marker = f"lv-expired:{j}:{loan['submit']}:{int(now) + COOLDOWN}"
             update(j, *parts, 'Gres=shard:' + str(width), 'AdminComment=' + marker)
+            return True
         return
     if st == 'PD' and restarts == 1:
         if tokens().get(j) != (st, restarts, tag):
@@ -294,7 +295,23 @@ def eligible(row, req, live, report, status, since, now, *, limit=1):
     return bool(row['members'])
 
 
-def dispatch(now, pending, live, report, ram, queue, replay):
+def offer_key(j, submitted, node, slot, width, signature):
+    return f'{j}:{submitted}:{node}:{slot}:{width}:{signature}'
+
+
+def defer_repeat(book, j, loan, tag, now):
+    """Back off repeated expiries only on the same card and resident set."""
+    signature = TAG.fullmatch(tag)[6]
+    key = offer_key(j, loan['submit'], loan['node'], loan['slot'], loan['width'], signature)
+    old = book.get(key, {})
+    if old.get('expiry') == loan['until']:
+        return
+    failures = min(4, old.get('failures', 0) + 1) if 0 <= now-old.get('at', 0) <= 1800 else 1
+    book[key] = dict(failures=failures, expiry=loan['until'], at=now,
+                     after=now + min(300, COOLDOWN * 2**(failures-1)))
+
+
+def dispatch(now, pending, live, report, ram, queue, replay, *, backoff=None):
     import lab_auto
     import socket
 
@@ -306,6 +323,13 @@ def dispatch(now, pending, live, report, ram, queue, replay):
     ):
         return
     status = tokens()
+    if backoff is None:
+        backoff = {}
+    for key, record in list(backoff.items()):
+        if (not isinstance(record, dict) or not all(type(record.get(k)) == int
+                for k in ('failures','expiry','at','after')) or not 0 <= now-record['at'] <= 1800
+                or not 0 <= record['after']-record['at'] <= 300):
+            backoff.pop(key)
     for j, (st, restarts, tag) in status.items():
         # A controller may have stopped between restoring the GRES and release.
         if st == 'PD' and restarts == 1 and tag == 'lv-retry:' + j:
@@ -322,7 +346,21 @@ def dispatch(now, pending, live, report, ram, queue, replay):
         if not loan:
             continue
         events = ram.get(loan['node'], {}).get('items', {}).get('_job_events', [])
-        recover(j, st, restarts, tag, loan, now, events, ram.get(loan['node']), pending)
+        if st == 'PD' and not restarts and now > loan['until']:
+            import lab_edit
+            try:
+                with lab_edit.lock(j):
+                    fresh = pending.query(j)
+                    if (len(fresh) != 1 or fresh[0]['start'] != loan['submit']
+                            or fresh[0]['nodes'] != [loan['node']]
+                            or fresh[0]['width'] != loan['physical']):
+                        continue
+                    if recover(j, st, restarts, tag, loan, now, events, ram.get(loan['node']), pending):
+                        defer_repeat(backoff, j, loan, tag, int(now))
+            except BlockingIOError:
+                continue
+        else:
+            recover(j, st, restarts, tag, loan, now, events, ram.get(loan['node']), pending)
     if not ENABLE.is_file() or not replay['rows']:
         return
     since = int(ENABLE.read_text().strip())
@@ -340,6 +378,9 @@ def dispatch(now, pending, live, report, ram, queue, replay):
         if not eligible(row, req, live, report, status, since, now, limit=limit):
             continue
         n, j = row['node'], req['id']
+        key_id = offer_key(j, req['start'], n, row['slot'], req['width'], lab_auto.signature(row['members']))
+        if backoff.get(key_id, {}).get('after', 0) > now:
+            continue
         if req['reason'] not in pending.RESOURCE_REASONS:
             continue
         # Reject unavailable layouts before reading signed plans or issuing

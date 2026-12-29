@@ -2,7 +2,7 @@
 
 import os, time, stat, json, re, subprocess
 from pathlib import Path
-from lab_failure import NODE, DATA, LABELS, store
+from lab_failure import NODE, DATA, PREVIOUS, LABELS, store
 from lab_xid import tag
 
 CACHE = Path('/var/lib/lab-xid-events')
@@ -255,7 +255,7 @@ def launch_sample(now):
     from lab_launch_trace import STAGES, ERRORS
 
     result = []
-    for p in DATA.glob('*.stage'):
+    for p in (f for d in (DATA, PREVIOUS) for f in d.glob('*.stage')):
         try:
             if not re.fullmatch(r'[1-9][0-9]{0,8}', p.stem):
                 continue
@@ -285,8 +285,8 @@ def sample(node, report=None):
         return []
     now = int(time.time())
     out = []
-    if DATA.is_dir():
-        for path in DATA.glob('*.json'):
+    for folder in (DATA, PREVIOUS):
+        for path in folder.glob('*.json'):
             try:
                 fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
                 try:

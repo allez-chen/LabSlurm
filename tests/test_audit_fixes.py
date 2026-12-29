@@ -844,7 +844,7 @@ while True:
                     },
                     {
                         'id': '99',
-                        'name': 'legacy-gpu-hold-gpua-0',
+                        'name': 'legacy-gpu-hold-gpua-0', 'system_hold': True,
                         'user': '_labdispatch',
                         'state': 'R',
                         'reason': 'None',

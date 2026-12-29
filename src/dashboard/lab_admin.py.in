@@ -329,7 +329,7 @@ def _confirm_job(slurm_bin, job, stamp, action):
         and state in ("PD", "R", "S", "ST", "CF")
         and (state == "PD" or start == job.get("started"))
         and (state == "PD" or action not in ("job_hold", "job_release"))
-        and not name.startswith("legacy-gpu-hold-") and "LEGACY_HOLD=" not in comment
+        and not job.get("system_hold") and "LEGACY_HOLD=" not in comment
     )
 
 
@@ -425,7 +425,7 @@ def handle_post(ctx, sess, form, client_ip):
         if len(matches) != 1:
             return fail(jid, "无法唯一确认作业，未执行。请刷新后重试。")
         job_row = matches[0]
-        if job_row and str(job_row.get("name", "")).startswith("legacy-gpu-hold-"):
+        if job_row and job_row.get("system_hold"):
             return fail(jid, "系统非 Slurm 进程保护占位（legacy-gpu-hold-*）由探针自动托管，禁止在此手动终止。")
 
         if action == "job_hold":
@@ -632,8 +632,8 @@ def render_admin_page(ctx, admin_sess, qs=None, msg_ok="", msg_err=""):
     rel_paused = RELEASE_PAUSED.is_file()
 
     jobs = st.get("jobs", [])
-    real_jobs = [j for j in jobs if not str(j.get("name", "")).startswith("legacy-gpu-hold-")]
-    hold_placeholders = [j for j in jobs if str(j.get("name", "")).startswith("legacy-gpu-hold-")]
+    real_jobs = [j for j in jobs if not j.get("system_hold")]
+    hold_placeholders = [j for j in jobs if j.get("system_hold")]
     run_cnt = sum(1 for j in real_jobs if j.get("state") == "R")
     pd_cnt = sum(1 for j in real_jobs if j.get("state") == "PD")
     held_cnt = sum(
@@ -697,7 +697,10 @@ def render_admin_page(ctx, admin_sess, qs=None, msg_ok="", msg_err=""):
         f"主控 {'在线' if ha.get('primary_up') else '离线'} · 备控 {'可达' if ha.get('backup_up') else '不可达'}"
     )
     if ha_sync.get("ts"):
-        ha_foot += f" · 同步 {_fmt_age(ha_sync['ts'], now)}"
+        ack = ha_sync.get('ack_at') or ha_sync.get('received_at') or ha_sync['ts']
+        ha_foot += f" · 确认 {_fmt_age(ack, now)}"
+        if type(ha_sync.get('elapsed_ms')) is int:
+            ha_foot += f" · {ha_sync['elapsed_ms']} ms"
 
     kpi_html = f"""
     <div class="kpi-ledger">
@@ -825,6 +828,45 @@ def _render_overview_tab(
 ):
     fmt_bytes = ctx["fmt_bytes"]
     findings = []
+    try:
+        last = json.loads(Path('/run/lab-ha-last-sync.json').read_bytes())
+        stamp = last.get('ack_at') or last.get('received_at') or last['ts']
+        if not last.get('ok') or not -5 <= now-stamp <= 45:
+            findings.append(('err', '主备同步确认超时', '请核对接收端确认时间和控制器角色。',''))
+        attempt_path = Path('/run/lab-ha-last-attempt.json')
+        if attempt_path.exists():
+            attempt = json.loads(attempt_path.read_bytes())
+            if not attempt.get('ok') and attempt['ts'] > stamp:
+                findings.append(('warn','最近一次主备复制未确认',
+                                 '类别 ' + str(attempt.get('error','unknown'))[:36],''))
+    except (OSError,ValueError,TypeError,AttributeError,KeyError):
+        findings.append(('warn','主备复制确认信息不可用','请核对主备最近一次成功接收的记录。',''))
+    for n in nodes_order:
+        try:
+            packet = json.loads((Path('/run/lab-private-ram')/(n+'.json')).read_bytes())
+            if not -3<=now-packet['ts']<60:
+                continue
+            health=packet['items'].get('_event_health',{})
+            if health.get('ok') is False:
+                findings.append(('warn', f'{n} 作业事件读取异常',
+                                 f"连续 {int(health['failures'])} 次，最后成功 {_fmt_age(health.get('last_success') or 0,now)}",''))
+            backlog=packet['items'].get('_orphan_health',{})
+            if backlog and now-backlog['timestamp']>2400:
+                findings.append(('warn',f'{n} 暂存恢复报告已过期','检查恢复定时器及日志。',''))
+            elif backlog.get('retained',0):
+                failures=backlog['logs_failed']+backlog['caches_failed']
+                findings.append(('err' if failures else 'warn', f'{n} 有暂存数据待处理',
+                                 f"日志待复核 {backlog['logs_review']}，缓存待复核 {backlog['caches_review']}，"
+                                 f"失败 {failures}，本轮净增加 {backlog['added']}。原件保留。",''))
+        except (OSError,ValueError,TypeError,AttributeError,KeyError):
+            pass
+        report = node_states.get(n,{}).get('storage') or {}
+        for client in report.get('nfs',{}).values():
+            for op in ('WRITE','COMMIT'):
+                diff = client.get(op+'_delta')
+                if isinstance(diff,list) and len(diff)==3 and (diff[1] or diff[2]):
+                    findings.append(('err', f'{n} NFS {op} 异常',
+                                     f'本轮超时 {diff[1]}，写错误 {diff[2]}。核对目标盘和数据完整性。',''))
     if st.get("queue_error"):
         findings.append(("err", "Slurm 队列查询异常", "squeue 返回错误，请检查本机 slurmctld 服务与 MUNGE 认证状态。", ""))
     for n in down_nodes:
@@ -1107,7 +1149,7 @@ def _render_jobs_tab(csrf, qs, jobs):
     for j in filtered[:200]:
         jid = str(j.get("id", ""))
         jname = str(j.get("name", ""))
-        is_sys_hold = jname.startswith("legacy-gpu-hold-")
+        is_sys_hold = j.get("system_hold")
         st_c = str(j.get("state", "")).upper()
         rsn = str(j.get("reason", ""))
         is_held = "Held" in rsn

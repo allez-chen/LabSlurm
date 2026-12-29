@@ -153,8 +153,13 @@ class Node:
         return self.slot if self.slot in BASE else 'edge'
 
     @property
-    def cpus(self):
+    def hardware_cpus(self):
         return self.hw['sockets'] * self.hw['cores_per_socket'] * self.hw['threads_per_core']
+
+    @property
+    def cpus(self):
+        # CPU Auto enumerates the prefix [0, cpus). Reservations are a suffix only.
+        return self.hardware_cpus - self.hw.get('reserved_tail', 0)
 
     @property
     def shards(self):
@@ -196,14 +201,30 @@ def inventory(cfg):
     for row in raw:
         require(
             type(row) == dict
-            and NODE_FIELDS == row.keys() - {'user_root'}
-            and all(type(v) == str for v in row.values()),
+            and NODE_FIELDS == row.keys() - {'user_root', 'cpu_topology'}
+            and all(type(v) == str for k, v in row.items() if k != 'cpu_topology'),
             'Invalid node fields',
         )
         require(row['profile'] in profiles, 'Unknown hardware profile')
         user_root = row.get('user_root', '/data' if row['slot'] == 'edge' else row['data_mount'])
         mount(user_root)
-        n = Node(**{**row, 'user_root': user_root}, hw=profiles[row['profile']])
+        hw = profiles[row['profile']]
+        if 'cpu_topology' in row:
+            row = row.copy()
+            cpu = row.pop('cpu_topology')
+            dims = ('sockets', 'cores_per_socket', 'threads_per_core')
+            require(type(cpu) == dict and set(cpu) == set(dims) | {'reserved_tail', 'allow_ecores'},
+                    'Expected complete CPU topology')
+            hw = dict(hw, **{k: cpu[k] for k in dims})
+            verify_profile(hw)
+            tail = cpu['reserved_tail']
+            count = math.prod(hw[k] for k in dims)
+            require(type(tail) == int and 0 <= tail < count and type(cpu['allow_ecores']) == bool,
+                    'Invalid CPU reservation')
+            require(not tail or hw['threads_per_core'] == 1,
+                    'CPU suffix reservations require single-threaded cores')
+            hw.update(reserved_tail=tail, allow_ecores=cpu['allow_ecores'])
+        n = Node(**{**row, 'user_root': user_root}, hw=hw)
         require(
             re.fullmatch('[a-z][a-z0-9_]{0,29}', n.slot)
             and n.slot not in nodes

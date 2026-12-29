@@ -119,6 +119,7 @@ static unsigned lab_allowed_cards_for(job_record_t *job,const char *node,uint64_
                                           !strcmp(nr->name,node),NULL};
                     if(!lab_record(cards,&used,item))incomplete=true;
                     if(shared && item.here && IS_JOB_RUNNING(j) && !IS_JOB_COMPLETING(j) &&
+                       !IS_JOB_CONFIGURING(j) &&
                        !strcmp(gs->gres_name,"shard"))
                         reusable |= 1U<<t;
                 }

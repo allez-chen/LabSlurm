@@ -1,5 +1,7 @@
 """Project selected metadata from trusted journald fields, retaining CLI and controller evidence separately."""
 
+import select, tempfile
+from contextlib import closing
 import datetime as dt, sys, sqlite3, socket, signal, json, subprocess, re, time, argparse, hashlib
 
 HOSTS = @@IP_NODES@@
@@ -12,7 +14,7 @@ KEEP = r'REQUEST_(?:SUSPEND|KILL_JOB\w*|CANCEL_JOB\w*|SIGNAL\w*|JOB_REQUEUE\w*|R
 # extra diagnostics and records containing another RPC retain the full parser.
 _QUERY = re.compile(
     r'(?:\[[0-9T:.,+Z -]+\] )?AUDIT_RPCS: \[[^\s\]]+\] '
-    r'msg_type=REQUEST_(?:PARTITION_INFO|JOB_INFO|NODE_INFO) '
+    r'msg_type=REQUEST_(?:PARTITION_INFO|JOB_INFO|NODE_INFO|CONTROL_STATUS) '
     r'uid=[0-9]+ client=\[[0-9a-fA-F:.%]+\] protocol=[0-9]+'
 )
 
@@ -51,7 +53,7 @@ def parse(rows):
         )
         if row.get('SYSLOG_IDENTIFIER') == 'lab-dispatch-status':
             a = re.fullmatch(
-                r'job=([0-9]+) stage=(binding|identity|cwd|output|input|command) class=(access|env)', m
+                r'job=([0-9]+) stage=(binding|identity|cwd|output|input|command|storage|health|node|route) class=(access|env)', m
             )
             cg = row.get('_SYSTEMD_CGROUP', '')
             if a and re.search(r'/job_' + a[1] + r'(?:/|$)', cg):
@@ -69,6 +71,7 @@ def parse(rows):
             '0',
             '@@SLURM_UID@@',
         ):
+            m = re.sub(r'^\[[0-9]{4}-[0-9T:.,+Z -]+\] ', '', m)
             job = re.search(r'(?:\[|\b(?:JobId|StepId|jobid|job)[ =]+)(\d{1,9})(?:\.|\]|\b)', m, re.I)
             cause = None
             if re.search(r'oom[_ -]?kill|out of memory|exceeded.*memory limit', m, re.I):
@@ -242,57 +245,100 @@ def parse(rows):
         yield row, 0, dict(base, layer='controller')
 
 
-def ingest():
-    db = sqlite3.connect(DB)
-    db.executescript(
-        '''CREATE TABLE IF NOT EXISTS event(id TEXT PRIMARY KEY, ts REAL,job TEXT,uid INTEGER,body TEXT);
-    CREATE INDEX IF NOT EXISTS ix_job ON event(job,ts);
-    CREATE INDEX IF NOT EXISTS ix_time ON event(ts);
-    CREATE TABLE IF NOT EXISTS progress(ts INTEGER);'''
-    )
-    now = int(time.time())
-    last = db.execute('SELECT max(ts) FROM progress').fetchone()[0] or now - 900
+BATCH_SECONDS = 300
+MAX_BYTES = 8 * 1024**2
+MAX_LAG = 86400
+
+
+def first_available():
+    """Read the oldest timestamp only on catch-up, never copy the entire journal."""
+    argv = ['journalctl','--quiet','--no-pager','--output=json','--output-fields=__REALTIME_TIMESTAMP']
+    with subprocess.Popen(argv,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
+        try:
+            if not select.select([proc.stdout],[],[],3)[0]:
+                raise TimeoutError('journal inventory unavailable')
+            return int(json.loads(proc.stdout.readline(8192))['__REALTIME_TIMESTAMP'])//1000000
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+
+
+def window(last, now, first):
+    since = max(last-5, now-MAX_LAG, first)
+    end = min(now,since+BATCH_SECONDS)
+    return since, end, (last,since) if since>last else None
+
+
+def journal_batch(start, end):
     cmd = [
-        'journalctl',
-        '--quiet',
-        '--no-pager',
-        '--output=json',
+        'journalctl','--quiet','--no-pager','--output=json',
         '--output-fields=_SYSTEMD_CGROUP,MESSAGE,SYSLOG_IDENTIFIER,_SYSTEMD_UNIT,_UID,_PID,_AUDIT_LOGINUID,_COMM',
-        '--since=@' + str(max(last - 5, now - 86400)),
-        '--until=@' + str(now),
-        'SYSLOG_IDENTIFIER=lab-dispatch-status',
-        '+',
-        'SYSLOG_IDENTIFIER=lab-broker-action',
-        '+',
-        'SYSLOG_IDENTIFIER=lab-job-action',
-        '+',
-        '_SYSTEMD_UNIT=slurmctld.service',
-        '+',
-        '_COMM=slurmstepd',
-        '+',
-        '_COMM=slurmd',
+        '--since=@'+str(start),'--until=@'+str(end),
+        '--grep=^(?!'+_QUERY.pattern+'$)',
+        'SYSLOG_IDENTIFIER=lab-dispatch-status','+','SYSLOG_IDENTIFIER=lab-broker-action',
+        '+','SYSLOG_IDENTIFIER=lab-job-action','+','_SYSTEMD_UNIT=slurmctld.service',
+        '+','_COMM=slurmstepd','+','_COMM=slurmd',
     ]
-    events = subprocess.check_output(cmd, timeout=35, text=True)
+    # Spill bounded time slices to disk, not an unbounded JSON string plus splitlines copy.
+    with tempfile.TemporaryFile() as events:
+        result = subprocess.run(cmd, stdout=events, stderr=subprocess.PIPE, timeout=12)
+        if result.returncode and not (result.returncode==1 and not result.stderr.strip()
+                                      and not events.tell()):
+            raise RuntimeError('journal query failed')
+        if events.tell() > MAX_BYTES and end-start>6:
+            return None
+        events.seek(0)
+        return [(hashlib.sha256((row['__CURSOR']+':'+str(i)).encode()).hexdigest(),
+                 int(row['__REALTIME_TIMESTAMP'])/1e6,e['job'],e['uid'],json.dumps(e,ensure_ascii=False))
+                for row,i,e in parse(json.loads(line) for line in events)]
+
+
+def collect_batches(db, now):
+    db.executescript(
+        """CREATE TABLE IF NOT EXISTS event(id TEXT PRIMARY KEY,ts REAL,job TEXT,uid INTEGER,body TEXT);
+        CREATE INDEX IF NOT EXISTS ix_job ON event(job,ts);
+        CREATE INDEX IF NOT EXISTS ix_time ON event(ts);
+        CREATE TABLE IF NOT EXISTS progress(ts INTEGER);
+        CREATE TABLE IF NOT EXISTS coverage_gap(begin INTEGER,end INTEGER,PRIMARY KEY(begin,end));"""
+    )
+    mark = db.execute('SELECT max(ts) FROM progress').fetchone()[0]
+    last = mark if mark is not None else now-900
+    if last > now+5:
+        raise RuntimeError('journal checkpoint in the future')
+    first = first_available() if now-last > 90 else 0
+    deadline = time.monotonic()+40
+    for _ in range(16):
+        if last >= now or time.monotonic() >= deadline:
+            break
+        start, end, missing = window(last, now, first)
+        if start>now:
+            raise RuntimeError('future journal boundary')
+        while True:
+            records = journal_batch(start,end)
+            if records is not None:
+                break
+            if time.monotonic()>=deadline:
+                return
+            end = start+max(6,(end-start)//2)
+        with db:
+            if missing and mark is not None:
+                db.execute('INSERT OR IGNORE INTO coverage_gap VALUES(?,?)',missing)
+                print('audit history unavailable from', missing[0], 'until', missing[1],flush=True)
+            db.executemany('INSERT OR IGNORE INTO event VALUES(?,?,?,?,?)',records)
+            db.execute('DELETE FROM progress')
+            db.execute('INSERT INTO progress VALUES(?)',(end,))
+        last = end
     with db:
-        for row, i, e in parse(json.loads(line) for line in events.splitlines()):
-            id_ = hashlib.sha256((row['__CURSOR'] + ':' + str(i)).encode()).hexdigest()
-            db.execute(
-                'INSERT OR IGNORE INTO event VALUES(?,?,?,?,?)',
-                (
-                    id_,
-                    int(row['__REALTIME_TIMESTAMP']) / 1e6,
-                    e['job'],
-                    e['uid'],
-                    json.dumps(e, ensure_ascii=False),
-                ),
-            )
-        db.execute('DELETE FROM event WHERE ts<?', (now - 30 * 86400,))
-        db.execute(
-            'DELETE FROM event WHERE rowid IN (SELECT rowid FROM event ORDER BY ts DESC LIMIT -1 OFFSET 100000)'
-        )
-        db.execute('DELETE FROM progress')
-        db.execute('INSERT INTO progress VALUES(?)', (now,))
-    db.close()
+        db.execute('DELETE FROM coverage_gap WHERE end<?',(now-30*86400,))
+        db.execute('DELETE FROM event WHERE ts<?',(now-30*86400,))
+        db.execute('DELETE FROM event WHERE rowid IN (SELECT rowid FROM event ORDER BY ts DESC LIMIT -1 OFFSET 100000)')
+    if last < now:
+        print('audit backlog seconds', now-last, flush=True)
+
+
+def ingest():
+    with closing(sqlite3.connect(DB)) as db:
+        collect_batches(db, int(time.time()))
 
 
 def query():

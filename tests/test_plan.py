@@ -7,13 +7,7 @@ import sys, json, io, contextlib, subprocess, tempfile, unittest
 
 base = P(__file__).resolve().parent
 sys.path[:0] = [str(base / 'source')]
-billing = NS()
-code = (base / 'source/lab_billing_identity.py').read_text()
-ctx = {}
-with patch.object(P, 'read_text', return_value='{"billing_aliases":{}}'):
-    exec(code, ctx)
-billing = NS(**{k: v for k, v in ctx.items() if not k.startswith('_')})
-sys.modules['lab_billing_identity'] = billing
+import lab_billing_identity as billing
 import lab_plan as plan, lab_auto, lab_drain, lab_observations as obs, lab_pending as watcher
 import lab_job_events
 

@@ -77,6 +77,7 @@ def main():
     if time.time() > float(req.get("exp", 0)):
         sys.stderr.write("lab-dispatch-suid: dispatch token expired\n")
         sys.exit(1)
+    phase = 'node'
     targets = req.get("targets")
     if isinstance(targets, dict) and targets:
         if not local_node or local_node not in targets:
@@ -96,6 +97,7 @@ def main():
         target_uid = int(req["target_uid"])
 
     if req.get('v') == 2:
+        phase = 'storage'
         import lab_storage_gate as gate
         storage = set(req.get('storage_hosts', ())) | gate.dependencies(req)
         if gate.unavailable(storage):
@@ -206,8 +208,10 @@ def main():
     routed = [target_cwd, path]
     if req.get("v") == 2:
         routed.extend(translate(v) for v in gate.paths(req) if v)
+        phase = 'health'
         if not gate.drain.node_ready(local_node):
             sys.exit("LabSlurm: local health unavailable at launch. Training not started.")
+        phase = 'storage'
         gate.verify_routes(routed, local_node)
     if cmd[:2] == ['/opt/lab-slurm/bin/lab-pool-exec', '--out-dir']:
         # Older queued payloads did not carry a routing mode.
@@ -227,11 +231,12 @@ def main():
                 instance=instance, routed=routed, shared_home=shared_home
             )
         except (ValueError, OSError) as e:
-            abort('output', e, 126, pw)
+            abort(phase, e, 126, pw)
     try:
-        phase = 'output'
         if req.get('v') == 2:
+            phase = 'storage'
             gate.verify_routes(routed, local_node, fresh=True)
+        phase = 'output'
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOCTTY, 0o640)
         os.dup2(fd, 1)
@@ -239,7 +244,7 @@ def main():
         if fd > 2:
             os.close(fd)
     except (OSError, ValueError) as e:
-        abort('output', e, 126, pw)
+        abort(phase, e, 126, pw)
     # Nothing from the submitter's environment is used while privileged.
     # Observation is optional; never delay exec for a missing collector.
     try:
@@ -250,7 +255,7 @@ def main():
         pass
     if route_notes:
         print('[lab-pool] ' + ', '.join(route_notes), file=sys.stderr, flush=True)
-    phase = 'command'
+    phase = 'input'
     try:
         lab_input_check.check_launch(dependencies, translate)
     except (OSError, ValueError) as exc:

@@ -7,6 +7,8 @@ import lab_route as route
 
 sys.path.insert(0, "/opt/lab-slurm/bin")
 import lab_billing_identity as billing_id
+import lab_request
+import lab_hold
 
 SLURM_BIN = "/opt/lab-slurm/25.11.9/bin"
 BINDINGS_PATH = Path("/etc/slurm/user_bindings.json")
@@ -439,9 +441,10 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
         sys.stderr.write(f"lab-submit-broker: cpus out of range (1..{MAX_CPUS})\n")
         return 1
 
-    mem_s = str(req.get("mem", "12G")).strip().upper()
-    if not re.fullmatch(r"[1-9][0-9]{0,5}[KMG]?", mem_s):
-        sys.stderr.write(f"lab-submit-broker: invalid mem {mem_s!r}\n")
+    try:
+        mem_s = lab_request.normalize(req.get("mem", "12G"), req_nodes)
+    except ValueError as exc:
+        print("lab-submit-broker:", exc, file=sys.stderr)
         return 1
 
     tlim_s = str(req.get("time_limit", "7-00:00:00")).strip()
@@ -453,6 +456,9 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
         re.sub(r"[|\r\n\t\x00-\x1f]", "_", str(req.get("job_name", "lab-job"))).strip()[:64]
         or "lab-job"
     )
+    if lab_hold.reserved(raw_jn):
+        print("lab-submit-broker: system placeholder name is reserved", file=sys.stderr)
+        return 1
     if raw_jn.startswith("-"):
         raw_jn = "_" + raw_jn[:63]
 

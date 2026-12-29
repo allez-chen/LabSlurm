@@ -35,11 +35,13 @@
 !/docs/images/disk-usage.png
 !/docs/images/jobs-queue.png
 !/docs/operations.md
+!/docs/recovery-plan.md
 !/docs/review.md
 !/docs/stability.md
 !/release-files.txt
 !/slurm/COPYING
 !/slurm/DISCLAIMER
+!/slurm/audit-rpc.patch
 !/slurm/cons-tres.patch
 !/slurm/cons_tres/lab_dispatch.h.in
 !/slurm/cons_tres/limit.h
@@ -51,6 +53,7 @@
 !/src/commands/apply-4gb-shards.py.in
 !/src/commands/install-ai-rule.sh.in
 !/src/commands/lab-cancel.in
+!/src/commands/lab-checkpoint
 !/src/commands/lab-env-check
 !/src/commands/lab-mps-daemons.sh
 !/src/commands/lab-mps-run
@@ -156,6 +159,7 @@
 !/src/policy/lab_failure_history.py
 !/src/policy/lab_forecast.py
 !/src/policy/lab_gpu_admit.py
+!/src/policy/lab_hold.py.in
 !/src/policy/lab_identity.py.in
 !/src/policy/lab_idle.py.in
 !/src/policy/lab_job_events.py.in
@@ -165,6 +169,7 @@
 !/src/policy/lab_profile.py.in
 !/src/policy/lab_ram.py.in
 !/src/policy/lab_recovery.py.in
+!/src/policy/lab_request.py
 !/src/policy/lab_slurm_gres.py
 !/src/policy/lab_storage_view.py.in
 !/src/policy/lab_update.py.in
@@ -227,6 +232,8 @@
 !/systemd/lab-legacy-gpu-guard.timer
 !/systemd/lab-mdns-float.service.d/50-auto-restart.conf
 !/systemd/lab-mdns-float.service.in
+!/systemd/lab-orphan-recovery.service.in
+!/systemd/lab-orphan-recovery.timer
 !/systemd/lab-peer-direct.service
 !/systemd/lab-peer-direct.timer
 !/systemd/lab-pool-balancer.service
@@ -248,8 +255,6 @@
 !/systemd/lab-shared-mps-watchdog.timer
 !/systemd/lab-slurm-web.service.in
 !/systemd/lab-storage-acl.service
-!/systemd/lab-orphan-recovery.service.in
-!/systemd/lab-orphan-recovery.timer
 !/systemd/lab-storage-guard.service.in
 !/systemd/lab-storage-guard.timer
 !/systemd/lab-vram-guard.service.in
@@ -262,6 +267,7 @@
 !/systemd/slurmctld.service.d/80-lab-planned.conf
 !/systemd/slurmd.service
 !/systemd/slurmdbd.service
+!/tests/test_accounting_gaps.py
 !/tests/test_audit_fixes.py
 !/tests/test_bound_access.py
 !/tests/test_cpu_auto.py
@@ -272,6 +278,7 @@
 !/tests/test_enrollment.py
 !/tests/test_forecast.py
 !/tests/test_idle_context.py
+!/tests/test_incident_fixes.py
 !/tests/test_input_check.py
 !/tests/test_links.py
 !/tests/test_log_cache.py
@@ -289,8 +296,11 @@
 !/tests/test_release_agent.py
 !/tests/test_resilience.py
 !/tests/test_retry_view.py
+!/tests/test_runtime_fixes.py
+!/tests/test_service_fixes.py
 !/tests/test_snapshot.py
 !/tests/test_stability.py
+!/tests/test_storage_integrity.py
 !/tests/test_topology.py
 !/tests/test_update.py
 !/tests/test_vram.py
@@ -307,6 +317,7 @@
 !/tools/lab-release.service
 !/tools/lab-release.timer
 !/tools/lab.py
+!/tools/nfs_plan.py
 !/tools/package.py
 !/tools/release_agent.py
 !/tools/release_maintain.py

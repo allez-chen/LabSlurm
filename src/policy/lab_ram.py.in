@@ -18,6 +18,7 @@ _CPU_REPORT_KEYS = frozenset(
         'cap',
         'peer',
         'peak_cap',
+        'resizes',
         'samples',
         'first',
         'p95',
@@ -76,6 +77,29 @@ def stats(path, legacy=False, oom=None):
     return [current, peak, hits]
 
 
+def event_sample(out, now, read, state=Path('/run/lab-job-events-health.json')):
+    try:
+        prior = json.loads(state.read_bytes())
+        if not isinstance(prior,dict):
+            prior = {}
+    except (OSError,ValueError):
+        prior = {}
+    try:
+        out['_job_events'] = read()
+        row = dict(ok=True, last_success=now, failures=0)
+        if prior.get('failures'):
+            print('Job event reader recovered', flush=True)
+    except Exception as exc:
+        row = dict(ok=False,last_success=prior.get('last_success'),failures=prior.get('failures',0)+1,
+                   error=type(exc).__name__,sqlite_code=getattr(exc,'sqlite_errorcode',None))
+        print('Job event reader unavailable', json.dumps(row), flush=True)
+    out['_event_health'] = row
+    if not row['ok'] or not prior.get('ok') or now-prior.get('last_success',0) >= 30:
+        with tempfile.NamedTemporaryFile(dir=state.parent, mode='w', delete=False) as handle:
+            json.dump(row,handle)
+        os.replace(handle.name,state)
+
+
 def sample(node=None):
     out = {}
     groups = {}
@@ -106,9 +130,9 @@ def sample(node=None):
     try:
         from lab_job_events import evidence
 
-        out['_job_events'] = evidence()
+        event_sample(out,now,evidence)
     except Exception as exc:
-        print('job event upload unavailable', type(exc).__name__, flush=True)
+        print('job event health recording unavailable', type(exc).__name__, flush=True)
     try:
         from lab_storage_view import sample as refs
 
@@ -127,6 +151,14 @@ def sample(node=None):
     except (OSError, ValueError, KeyError, TypeError):
         pass
     if node:
+        try:
+            recovery = json.loads(Path('/var/lib/lab-orphan-recovery/status.json').read_bytes())
+            if recovery.get('node') == node:
+                out['_orphan_health'] = {k:recovery[k] for k in (
+                    'logs_review','caches_review','logs_failed','caches_failed','retained','added','timestamp')
+                    if type(recovery.get(k)) in (int,float)}
+        except (OSError,ValueError,AttributeError):
+            pass
         if node in ('@@HEAD@@', '@@STANDBY@@'):
             try:
                 import lab_queue_wait

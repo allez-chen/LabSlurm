@@ -187,13 +187,25 @@ def machine(x, attested):
 
 
 def evidence():
-    """Export only time, job number and action class over the private node channel."""
+    """Retry local contention once, never treat unavailable evidence as proof."""
+    for retry in (False,True):
+        try:
+            return _evidence()
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, 'sqlite_errorcode', 0) & 255
+            busy = code in (5,6) or 'locked' in str(exc).lower()
+            if retry or not busy:
+                raise
+            time.sleep(.01)
+
+
+def _evidence():
     import pwd
 
     db = '/var/lib/lab-job-audit/events.sqlite'
     result = []
     uid_cache = {}
-    with closing(sqlite3.connect('file:' + db + '?mode=ro', uri=True, timeout=0.15)) as conn:
+    with closing(sqlite3.connect('file:' + db + '?mode=ro', uri=True, timeout=0.065)) as conn:
         for t, j, raw in conn.execute(
             """SELECT ts,job,body FROM event WHERE ts>? AND job IS NOT NULL
              AND (body LIKE '%"cancel"%' OR body LIKE '%"launch_class"%') ORDER BY ts DESC LIMIT 2500""",
@@ -486,7 +498,6 @@ def parse(raw, now, attested, history=None):
             or not state
             or not restarts.isdigit()
             or not elapsed.isdigit()
-            or name.startswith('legacy-gpu-hold-')
         ):
             continue
         sub_ts = epoch(sub)

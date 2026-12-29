@@ -79,6 +79,26 @@ class Inventory(unittest.TestCase):
         self.cfg['nodes'].reverse()
         self.assertEqual(x, lab.settings(self.save()))
 
+    def test_explicit_cpu_reservations(self):
+        cpu = dict(sockets=20, cores_per_socket=1, threads_per_core=1,
+                   reserved_tail=2, allow_ecores=True)
+        self.cfg['nodes'][3]['cpu_topology'] = cpu
+        nodes, x = lab.site_config(self.save())
+        self.assertEqual((nodes[3].hardware_cpus, nodes[3].cpus), (20, 18))
+        self.assertIn('CPUs=20 Boards=1 SocketsPerBoard=20', x['SLURM_NODES'])
+        self.assertIn('Parameters=allow_ecores CpuSpecList=18-19', x['SLURM_NODES'])
+        for k in ('NODE_META', 'LEGACY_HW'):
+            self.assertEqual(ast.literal_eval(x[k])['gpud']['max_cpus'], 18)
+        self.assertEqual(ast.literal_eval(x['HARDWARE'])['gpud'][3], 18)
+        self.assertEqual(ast.literal_eval(x['NODE_CPUS'])['gpud'], 18)
+        self.assertEqual(ast.literal_eval(lab.settings(None)['NODE_CPUS'])['gpud'], 8)
+        for patch in [dict(reserved_tail=v) for v in (-1, True, 20, 21)] + [
+            dict(threads_per_core=2), dict(allow_ecores=1), dict(sockets=257),
+            dict(hardware_override='x')]:
+            self.cfg['nodes'][3]['cpu_topology'] = dict(cpu, **patch)
+            with self.assertRaises(ValueError):
+                lab.settings(self.save())
+
     def test_role_boundaries(self):
         m = lab.render(self.out, self.save())
         self.assertEqual(set(m), set(lab.NODES) | {'compute5'})

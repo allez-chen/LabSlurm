@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+root = Path(__file__).resolve().parent
+sys.path.insert(0, str((root.parent if root.name == 'tests' else root) / 'tools'))
 import release_agent as agent
 
 

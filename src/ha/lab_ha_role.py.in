@@ -1,5 +1,6 @@
 #!/usr/bin/python3 -I
 """SlurmctldPrimaryOnProg and replication guards for the lab's Slurm 25.11 cluster."""
+import json
 import base64, stat, contextlib, fcntl, hashlib, io, os, secrets, socket, tarfile, tempfile, time
 from pathlib import Path
 
@@ -58,9 +59,50 @@ def version(head):
 # Both senders use the same regular-file wire format. Bound decoding and
 # reject incomplete snapshots before replacing any controller state.
 MAX_ARCHIVE = 64 * 1024**2
+# Includes base64, queue views, user metadata, sessions and the complete JSON framing.
+MAX_WIRE = 96 * 1024**2
+RECEIPT = Path('/run/lab-ha-last-sync.json')
 MAX_UNPACKED = 512 * 1024**2
 MAX_ENTRIES = 65536
 REQUIRED = {"job_state", "node_state", "part_state", "assoc_mgr_state"}
+
+
+def wire_bytes(payload):
+    raw = json.dumps(payload, separators=(',', ':'), ensure_ascii=False, allow_nan=False).encode()
+    if len(raw) > MAX_WIRE:
+        raise ValueError('controller message exceeds wire budget')
+    return raw
+
+
+def incoming_receipt(payload, wire, previous, now):
+    """Inside the receiver lock. A retry must be byte-identical to the acknowledged push."""
+    stamp = payload.get('snapshot_ts')
+    if type(stamp) not in (int, float) or not -5 <= now - stamp <= 75:
+        raise ValueError('stale snapshot')
+    serial = payload.get('generation', int(stamp * 1e9))
+    if type(serial) != int or serial <= 0 or abs(serial/1e9-stamp) > .001:
+        raise ValueError('invalid snapshot generation')
+    checksum = hashlib.sha256(wire).hexdigest()
+    if previous.get('mode') == 'backup_received':
+        prior = previous.get('generation', int(previous['ts'] * 1e9))
+        if serial < prior:
+            raise ValueError('older transfer')
+        if serial == prior:
+            if previous.get('wire_digest') != checksum:
+                raise ValueError('conflicting transfer')
+            return previous, True
+    count = payload.get('file_count')
+    if type(count) != int or not len(REQUIRED) <= count <= MAX_ENTRIES:
+        raise ValueError('bad snapshot inventory')
+    return dict(ok=True,mode='backup_received',ts=stamp,generation=serial,bytes=len(wire),
+                wire_digest=checksum,sha256=payload['ctld_sha256'],file_count=count), False
+
+
+def _file_hash(stream):
+    sha = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024**2), b''):
+        sha.update(chunk)
+    return sha.digest()
 
 
 def _transient(name):
@@ -133,7 +175,13 @@ def validate(raw, digest, local=STATE):
             files.add(m.name)
         if not REQUIRED <= files:
             raise ValueError('incomplete controller snapshot')
-        inc = version(tf.extractfile('job_state').read(35))
+        with tf.extractfile('job_state') as job_state:
+            inc = version(job_state.read(35))
+            if local.exists():
+                with local.open('rb') as existing:
+                    if (version(existing.read(35)) == inc
+                            and _file_hash(job_state) != _file_hash(existing)):
+                        raise ValueError('conflicting job_state at equal version')
     if inc[0] > time.time() + 5:
         raise ValueError('future controller state')
     if local.exists():

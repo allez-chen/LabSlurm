@@ -68,6 +68,8 @@ def summary():
         if sec <= 0:
             continue
         valid[r['quality']] += sec
+        if r['quality'] == 'unpriced':
+            continue
         basehr = r['base'] * sec / 360000
         nativehr = r['native_base'] * sec / 360000
         if r['hold']:
@@ -104,6 +106,7 @@ def summary():
         s['errors'],
     )
     print('new samples missing metadata', len(s['missing']))
+    print('unresolved intervals', len(s.get('unresolved', [])))
 
 
 if __name__ == '__main__':

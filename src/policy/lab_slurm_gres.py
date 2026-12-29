@@ -4,6 +4,7 @@ Shared by lab-legacy-gpu-guard.py, lab-submit, and Web server.py so monitoring,
 scheduling, and hold-protection always share the exact same deployment source.
 """
 import json, re, subprocess
+import lab_hold
 
 SLURM_BIN_DEFAULT = "/opt/lab-slurm/25.11.9/bin"
 _ACTIVE_STATES = frozenset(("RUNNING", "COMPLETING", "STOPPED", "SUSPENDED", "CONFIGURING"))
@@ -73,11 +74,14 @@ def query_slurm_gres_allocations(slurm_bin=SLURM_BIN_DEFAULT, timeout=5):
             m_own = _RE_LAB_OWNER.search(m_com.group(1))
             if m_own:
                 owner = m_own.group(1)
-        is_hold = jname.startswith("legacy-gpu-hold-")
+        uid = m_user[2] if m_user else ''
+        comment = m_com[1].strip() if m_com else ''
+        acct = re.search(r'\bAccount=(\S+)', blk)
 
         for m_line in _RE_NODES_GRES.finditer(blk):
             node = m_line.group(1)
             gres_s = m_line.group(2)
+            is_hold = bool(acct and lab_hold.verified(jname, uid, node, comment, acct[1]))
 
             # Whole GPU: gpu[:type]:N(IDX:0) or (IDX:0-1,3)
             if "gpu" in gres_s:

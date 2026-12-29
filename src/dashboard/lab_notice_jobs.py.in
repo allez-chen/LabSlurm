@@ -1,6 +1,7 @@
 """Private per-job alerts. Share the job-events snapshot, never read a job's files."""
 
 import collections
+import lab_hold
 import json
 import re
 import threading
@@ -43,8 +44,10 @@ def snapshot(api):
             p = line.split('|', 17)
             # Broker forbids separators inside job names. Never trust a
             # user-supplied command or job name for dispatch ownership.
+            if len(p) == 18 and lab_hold.historical(p[15], p[2], p[10], p[17], p[3]):
+                continue
             clean.append('|'.join(p[:16]))
-            if len(p) != 18 or not p[14].isdigit() or p[15].startswith('legacy-gpu-hold-'):
+            if len(p) != 18 or not p[14].isdigit():
                 continue
             owner = p[1]
             mode = ''

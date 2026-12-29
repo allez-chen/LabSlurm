@@ -1,0 +1,196 @@
+"""Temporary files and synthetic mount records only. No live mount, ACL or credential changes."""
+
+import contextlib
+import hashlib
+import importlib.util
+import importlib.machinery
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE / 'tools'), str(HERE / 'source')]
+import lab
+import nfs_plan
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+check = load('checkpoint', HERE / 'source/lab-checkpoint')
+guard = load('disk_policy', HERE / 'render/head/usr/local/lib/lab-storage-guard/guard.py')
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        d = Path(root.name)
+        self.src = d / 'local.bin'
+        self.dst = d / 'shared.bin'
+        self.src.write_bytes(b'payload' * 200000)
+        self.dst.write_bytes(b'known good')
+
+    def test_verified_rotation(self):
+        expected = hashlib.sha256(self.src.read_bytes()).hexdigest()
+        receipt = check.publish(self.src, self.dst, expected)
+        self.assertEqual(receipt['sha256'], expected)
+        self.assertEqual(self.dst.read_bytes(), self.src.read_bytes())
+        self.assertEqual((self.dst.parent / receipt['previous']).read_bytes(), b'known good')
+        self.assertEqual(self.dst.stat().st_nlink, 1)
+        fresh = self.dst.parent / 'new'
+        self.assertIsNone(check.publish(self.src, fresh)['previous'])
+        self.assertEqual(fresh.read_bytes(), self.src.read_bytes())
+
+    def test_preserve_original_on_error(self):
+        for operation in ('fsync', 'replace', 'link'):
+            with self.subTest(operation=operation), patch.object(
+                check.os, operation, side_effect=OSError(5, 'test')
+            ):
+                self.assertRaises(OSError, check.publish, self.src, self.dst)
+            self.assertEqual(self.dst.read_bytes(), b'known good')
+            self.assertEqual(self.dst.stat().st_nlink, 1)
+        with patch.object(check, 'readback', return_value='invalid'):
+            self.assertRaises(ValueError, check.publish, self.src, self.dst)
+        self.assertRaises(ValueError, check.publish, self.src, self.dst, 'a' * 64)
+        self.assertEqual(self.dst.read_bytes(), b'known good')
+        self.assertEqual(len(list(self.dst.parent.glob('.lab-checkpoint-*'))), 0)
+
+    def test_same_or_foreign_destination(self):
+        self.assertRaises(ValueError, check.publish, self.src, self.src)
+        link = self.dst.with_name('alias')
+        link.symlink_to(self.dst)
+        self.assertRaises(ValueError, check.publish, self.src, link)
+        self.assertRaises(OSError, check.publish, link, self.dst)
+        os.link(self.dst, self.dst.with_name('link'))
+        self.assertRaises(ValueError, check.publish, self.src, self.dst)
+        self.assertEqual(self.dst.read_bytes(), b'known good')
+
+    def test_post_rename_uncertainty_is_visible(self):
+        with patch.object(check.os, 'fsync', side_effect=[None, None, OSError(5, 'test')]):
+            self.assertRaises(OSError, check.publish, self.src, self.dst)
+        (backup,) = self.dst.parent.glob('shared.bin.previous-*')
+        self.assertEqual(backup.read_bytes(), b'known good')
+        self.assertEqual(self.src.read_bytes(), self.dst.read_bytes())
+
+
+class Mounts(unittest.TestCase):
+    def test_targets_and_idempotence(self):
+        ns, _ = lab.site_config(None)
+        for node, count in zip(ns, [2, 3, 3, 4]):
+            expected = nfs_plan.endpoints(ns, node.name)
+            self.assertEqual(len(expected), count)
+            other = 'other:/unknown /archive nfs4 rw,soft 0 0\n'
+            text = other + ''.join(
+                f'{src}\t{target} nfs4   rw,soft,timeo=50,retrans=2,noauto 0 0 # site\n'
+                for target, src in expected.items()
+            )
+            after, changes = nfs_plan.candidate(text, expected)
+            self.assertEqual(len(changes), len(expected))
+            self.assertEqual(after, other + text[len(other) :].replace(',soft,', ',hard,'))
+            self.assertEqual(nfs_plan.candidate(after, expected), (after, []))
+            for bad in (
+                other,
+                text + text,
+                text.replace('rw,soft', 'rw,hard,soft'),
+                text.replace('rw,soft', 'ro,soft'),
+                text.replace('192.0.2.', '192.0.2.9'),
+            ):
+                self.assertRaises(ValueError, nfs_plan.candidate, bad, expected)
+
+    def test_mount_counters(self):
+        targets = ['/shared', '/shared_pools/p_5090']
+        mounts = '\n'.join(
+            f'5 1 0:42 / {p} rw - nfs4 example:/pool rw,soft,timeo=50' for p in targets
+        )
+        body = '\n'.join(
+            f'device example:/pool mounted on {p} with fstype nfs4 statvers=1.1\n age: 333\n'
+            ' WRITE: 300 300 1 100 0 10 10 11 3\n COMMIT: 4 4 0 12 2 13 15 15 0'
+            for p in targets
+        )
+        first = guard.nfs_counters(mounts, body, {})
+        self.assertEqual(len(first), 1)
+        self.assertTrue(first['0:42']['soft'])
+        changes = guard.nfs_counters(mounts, body.replace('11 3', '11 8'), first)
+        self.assertEqual(changes['0:42']['WRITE_delta'], [0, 0, 5])
+        reset = guard.nfs_counters(mounts, body.replace('333', '1'), first)
+        self.assertNotIn('WRITE_delta', reset['0:42'])
+
+    def test_pressure_forecast_never_changes_level(self):
+        prior = {}
+
+        def sample(i, free, dev=1):
+            nonlocal prior
+            disk = dict(device=dev, level='ok', available_bytes=free * guard.GB, warn_gb=10)
+            prior = guard.growth(dict(timestamp=600 * i, disks=dict(system=disk)), prior)
+            return disk
+
+        for i in range(3):
+            self.assertNotIn('hours_to_warn', sample(i, 60 - i))
+        last = sample(3, 57)
+        self.assertEqual(last['hours_to_warn'], 7.8)
+        self.assertEqual(last['level'], 'ok')
+        self.assertNotIn('hours_to_warn', sample(4, 80))
+        self.assertNotIn('hours_to_warn', sample(5, 11, dev=2))
+        self.assertEqual(guard.level(guard.GB, 10, 2), 'block')
+        self.assertEqual(guard.level(5 * guard.GB, 10, 2), 'warn')
+
+
+class Review(unittest.TestCase):
+    def run_orphan(self, fail):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        var, tmp, cg, mps = [root / k for k in ('var', 'tmp', 'cg', 'mps')]
+        for p in [var, tmp, cg, mps, mps / 'alice']:
+            p.mkdir()
+        old = mps / 'alice/home-37-abc'
+        old.mkdir(mode=0o700)
+        (old / 'keep').write_text('keep')
+        os.utime(old, (10, 10))
+        status = root / 'status.json'
+        with patch.object(guard, 'MPS_UID', os.geteuid()), patch.object(
+            guard, 'mps_binding', side_effect=fail
+        ), patch.object(
+            guard, '_run_as_owner', side_effect=AssertionError('must never assume ownership')
+        ), patch(
+            'syslog.syslog'
+        ), contextlib.redirect_stdout(
+            io.StringIO()
+        ):
+            if isinstance(fail, guard.NoBinding):
+                for _ in range(2):
+                    r = guard.cleanup_orphans(
+                        'gpua', now=9000, cg_root=cg, roots=(var, tmp, mps), status_path=status
+                    )
+                    self.assertEqual(r['caches_review'], 1)
+                self.assertEqual(json.loads(status.read_text())['added'], 0)
+            else:
+                with self.assertRaises(RuntimeError):
+                    guard.cleanup_orphans(
+                        'gpua', now=9000, cg_root=cg, roots=(var, tmp, mps), status_path=status
+                    )
+        self.assertEqual((old / 'keep').read_text(), 'keep')
+        return json.loads(status.read_text())
+
+    def test_review_is_not_io_success(self):
+        entry = self.run_orphan(guard.NoBinding('no account'))
+        self.assertEqual(entry['retained'], 1)
+        self.assertEqual(entry['caches_failed'], 0)
+        self.assertEqual(entry['reasons'], {'binding_absent': 1})
+
+    def test_io_and_ambiguous_evidence_still_fail(self):
+        for exc in (OSError(5, 'fault'), KeyError('unknown local group'), ValueError('ambiguous')):
+            entry = self.run_orphan(exc)
+            self.assertEqual(entry['caches_failed'], 1)
+            self.assertEqual(entry['caches_review'], 0)

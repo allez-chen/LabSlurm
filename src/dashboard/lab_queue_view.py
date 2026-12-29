@@ -32,7 +32,7 @@ def _sort_key(job):
 
 def queue(jobs, aliases):
     """Order once, derive global pending positions before filtering by owner."""
-    ordered = sorted((j for j in jobs if not j["name"].startswith("legacy-gpu-hold-")), key=_sort_key)
+    ordered = sorted((j for j in jobs if not j.get("system_hold", False)), key=_sort_key)
     pending = [j["id"] for j in ordered if j["state"] == "PD"]
     positions = {job: i for i, job in enumerate(pending, 1)}
     if aliases:

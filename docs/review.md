@@ -57,3 +57,9 @@ CHROMIUM_PATH=/usr/bin/google-chrome node tests/test_web_session.cjs
 
 - **受信局域网与传输安全**：当前 Web 面板假设运行在受信实验室内网，用户认证直接对接节点系统账号，原生 HTTP 服务不提供传输层加密（`lab-shell` 局域网 PTY 桥接使用一次性 Fernet 票据独立加密认证）。如需将 Web 面板跨网段或公网暴露，部署前**必须**前置可信 HTTPS 反向代理、限制代理源地址与内部管理路由，并独立复核会话 Cookie 策略（注意无 Cookie 浏览器兼容路径依赖页面脚本可读的标签页存储）。
 - **不可由离线测试替代的实机项**：真实 NVIDIA 驱动与 NVML 行为、物理 GPU 设备序号映射、SUID 包装器属主与权限位、共享存储 ACL、systemd 服务沙盒隔离、Slurm 主备故障切换以及高并发压测，均必须在与生产隔离的测试集群上完成验收；升级 `lab-disk-walk` 时需与调用侧同步升级。切勿仅凭离线单元测试结果推断生产环境无运行风险。
+
+## v0.8.7 的独立回归
+
+运行 `python3 -B tools/test.py --isolated --shuffle 8730` 逐模块启动独立解释器。运行 `python3 -B tools/test.py --shuffle 1230` 在共享进程下改变加载顺序。可以在命令末尾指定模块名。测试只在临时沙箱改写别名配置路径，不依赖生产账号。
+
+新增的 test_incident_fixes、test_accounting_gaps、test_runtime_fixes、test_storage_integrity 和 test_service_fixes 覆盖受管占位、主机内存、缺样补齐、进程代次、预借恢复、磁盘与 NFS、审计分批、CPU 回退和主备报文。真实故障演练边界见[恢复方案](recovery-plan.md)。

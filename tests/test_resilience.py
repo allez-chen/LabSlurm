@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 BASE = Path(__file__).resolve().parent
-sys.path.insert(0, str(BASE / 'source'))
+sys.path[:0] = [str(BASE / 'source'), str(BASE / 'render/head/usr/libexec/lab-fast-logs')]
 import lab_drain as drain
 import lab_storage_gate as gate
 import lab_xid_drain as xid
@@ -193,7 +193,7 @@ class Recovery(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError,'incomplete orphan recovery'):
                     g.cleanup_orphans(NODE,now=NOW,cg_root=cg,roots=(var,tmp))
             summary = json.loads(output.getvalue().splitlines()[-1])
-            self.assertEqual(summary,dict(logs_review=1,logs_failed=0,caches_failed=1,
+            self.assertEqual(summary,dict(logs_review=1,caches_review=0,logs_failed=0,caches_failed=1,
                                           logs_recovered=0,caches_removed=0,retained=2))
             self.assertTrue((var/'lab-log-23-old').exists())
             self.assertTrue((tmp/'lab-cache-51-old').exists())
