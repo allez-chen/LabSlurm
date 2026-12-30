@@ -596,7 +596,7 @@ def pressure_pools(now, state=Path('/run/lab-gpu-state')):
                 continue
             if not -5 <= now - report['timestamp'] <= 120:
                 continue
-            if disk.get('migration_due') is not True or disk['level'] not in ('warn', 'block'):
+            if disk.get('migration_due') is not True or disk['level'] not in ('warn', 'critical', 'block'):
                 continue
             if not 0 <= disk['available_bytes'] < config['floor']:
                 continue

@@ -32,10 +32,10 @@ class Health(unittest.TestCase):
                         dict(report(), timestamp=NOW+5), dict(report(), node='wrong'),
                         dict(report(), disks={'data': dict(level='ok')})):
             self.assertFalse(drain.disk_ready(invalid, NODE, NOW))
-        for level in ['warn', 'ok', 'block', 'unknown', None]:
+        for level in ['warn', 'critical', 'ok', 'block', 'unknown', None]:
             d = report()
             d['disks']['data']['level'] = level
-            self.assertEqual(drain.disk_ready(d, NODE, NOW), level in ('warn', 'ok'))
+            self.assertEqual(drain.disk_ready(d, NODE, NOW), level in ('warn', 'critical', 'ok'))
         snap = dict(node=NODE, storage=report(), guard=dict(node=NODE, timestamp=NOW, clear=True, gpu_ok=True))
         self.assertTrue(drain.placement_ready(snap, NODE, NOW))
         self.assertFalse(drain.placement_ready(snap, NODE, NOW+76))
@@ -60,6 +60,14 @@ class Health(unittest.TestCase):
         for reason in ['operator', 'lab_reboot', xid.REASON, xid.recorder.COUNT_REASON]:
             self.assertFalse(decide(reason))
             self.assertFalse(decide(reason, xid.REASON))
+        for k in drain.DISKS:
+            disks['disks'][k]['level']='critical'
+            self.assertFalse(xid.decision({'IDLE'},'', '',True,disks,ram,NOW))
+            self.assertEqual(decide(disk), ('State=UNDRAIN',))
+            disks['disks'][k]['level']='block'
+            self.assertEqual(xid.decision({'IDLE'},'', '',True,disks,ram,NOW),
+                             ('State=DRAIN','Reason=lab_storage_low_'+k))
+            disks['disks'][k]['level']='ok'
         disks['disks']['data']['level']='block'
         self.assertEqual(decide(xid.RAM_REASON), ('Reason='+disk,))
         ram['level']='critical'

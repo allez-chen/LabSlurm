@@ -213,6 +213,34 @@ def gpu_memory_meter(g, valid):
     return dual_meter(actual, total, 100 * used / shards, tip)
 
 
+DISK_PRIORITY = {'ok': 0, 'unknown': 1, 'warn': 2, 'critical': 3, 'block': 4}
+DISK_TEXT = {'ok': '空间正常', 'warn': '容量预警', 'critical': '严重警告',
+             'block': '暂停派发', 'unknown': '容量待核实'}
+
+
+def disk_signal(report, key, now=None):
+    """Use one guard sample for styling, even on a host exporting its data volume."""
+    now = time.time() if now is None else now
+    if not isinstance(report, dict):
+        return {}
+    stamp, disks = report.get('timestamp'), report.get('disks')
+    if type(stamp) not in (int, float) or not -5 <= now - stamp <= 120 or not isinstance(disks, dict):
+        return {}
+    current = disks.get(key)
+    if not isinstance(current, dict):
+        return {}
+    shared = disks.get('shared')
+    if (key == 'data' and isinstance(shared, dict)
+            and type(current.get('device')) is int and current['device'] == shared.get('device')
+            and DISK_PRIORITY.get(shared.get('level'), 1) > DISK_PRIORITY.get(current.get('level'), 1)):
+        return shared
+    return current
+
+
+def disk_tone(level):
+    return {'ok': 'ok', 'warn': 'warn', 'critical': 'err', 'block': 'err'}.get(level, 'unknown')
+
+
 def _disk_usage(nd, key, disk):
     """Prefer the same fresh mount reading that triggered the storage banner."""
     used, free = disk.get("used", 0), disk.get("available", 0)
@@ -223,7 +251,7 @@ def _disk_usage(nd, key, disk):
     capacity = used + free
     if (
         disk.get("path") and reading.get("path") == disk["path"]
-        and reading.get("level") in ("warn", "block", "ok")
+        and reading.get("level") in ("warn", "critical", "block", "ok")
         and isinstance(stamp, (int, float)) and -5 <= time.time() - stamp <= 120
         and type(available) is int and 0 <= available <= capacity
     ):
@@ -247,7 +275,7 @@ def render_host_metrics(nd, node_name="", slurm_node=None):
             return f"{v:.0f} GiB" if v >= 100.0 else f"{v:.1f} GiB"
         return fmt_bytes(val)
 
-    def meter(label, pct, detail, tip, sub_html=""):
+    def meter(label, pct, detail, tip, sub_html="", disk_level=None):
         if not fresh or pct is None:
             msg = "数据已过期" if (not fresh and metrics) else "等待采样"
             cells.append(
@@ -258,8 +286,9 @@ def render_host_metrics(nd, node_name="", slurm_node=None):
             )
             return
         pct = min(100.0, max(0.0, float(pct)))
-        tone = "err" if pct >= 90.0 else ("warn" if pct >= 78.0 else "info")
-        pct_cls = f" {tone}" if tone in ("warn", "err") else ""
+        tone = (disk_tone(disk_level) if disk_level is not None else
+                "err" if pct >= 90.0 else "warn" if pct >= 78.0 else "info")
+        pct_cls = f" {tone}" if tone != "info" else ""
         bar_w = max(pct, 1.5) if pct > 0.2 else 0.0
         sub_part = f'<span class="host-sub">{sub_html} · </span>' if sub_html else ""
         kind = "host-stat cpu-stat" if label == "CPU" else "host-stat"
@@ -304,6 +333,11 @@ def render_host_metrics(nd, node_name="", slurm_node=None):
     for key, label in (("system", "系统盘"), ("data", "数据盘")):
         disk = (metrics.get("disks") or {}).get(key) or {}
         d_used, d_free = _disk_usage(nd, key, disk)
+        signal = disk_signal(nd.get("storage"), key)
+        level = signal.get("level", "unknown")
+        status = DISK_TEXT.get(level, DISK_TEXT["unknown"])
+        if key == "data" and signal.get("path") == "/shared":
+            status = "/shared · " + status
         capacity = d_used + d_free
         raw_path = str(disk.get("path", "") or "")
         dev = str(disk.get("device", "") or "")
@@ -317,10 +351,12 @@ def render_host_metrics(nd, node_name="", slurm_node=None):
             label,
             (100.0 * d_used / capacity) if capacity else None,
             f"{_fmt_cap(d_used)} / {_fmt_cap(capacity)}" if capacity else "",
-            f"{disp_path} · 已用 {fmt_bytes(d_used)} / 可用总容量 {fmt_bytes(capacity)} · 剩余 {fmt_bytes(d_free)}（分区总容量 {fmt_bytes(disk.get('total', 0))}）",
+            f"{disp_path} · {status} · 已用 {fmt_bytes(d_used)} / 可用总容量 {fmt_bytes(capacity)} · 剩余 {fmt_bytes(d_free)}（分区总容量 {fmt_bytes(disk.get('total', 0))}）",
             sub_html=(
-                f'剩 <span class="mono">{html.escape(fmt_bytes(d_free))}</span>' if capacity else ""
+                (html.escape(status) + ' · ' if level != 'ok' else '')
+                + f'剩 <span class="mono">{html.escape(fmt_bytes(d_free))}</span>' if capacity else ""
             ),
+            disk_level=level,
         )
 
     cls = "host-metrics cols-3" if len(cells) == 3 else "host-metrics"

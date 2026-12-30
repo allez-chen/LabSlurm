@@ -680,10 +680,12 @@ def render_admin_page(ctx, admin_sess, qs=None, msg_ok="", msg_err=""):
                 continue
             lvl = str(fobj.get("level") or "ok")
             avail_b = int(fobj.get("avail_bytes", 0))
-            if lvl in ("block", "warn") or (kind_k == "system" and avail_b < 25 * 1024**3):
+            if lvl in ("block", "critical", "warn"):
                 disk_alerts.append((n, kind_lbl, avail_b, lvl))
+    disk_tone = 'ok'
     if disk_alerts:
-        worst = min(disk_alerts, key=lambda x: x[2])
+        worst = min(disk_alerts, key=lambda x: ({"block":0,"critical":1,"warn":2}[x[3]],x[2]))
+        disk_tone = 'warn' if worst[3] == 'warn' else 'err'
         min_free_label = f"{worst[0]} {worst[1]} 仅剩 {fmt_bytes(worst[2])}"
     elif shared_fs.get("avail_bytes"):
         min_free_label = f"/shared 余 {fmt_bytes(int(shared_fs['avail_bytes']))}"
@@ -722,7 +724,7 @@ def render_admin_page(ctx, admin_sess, qs=None, msg_ok="", msg_err=""):
         <div class="kpi-foot">暂停/挂起 {held_cnt} · 显存借用：{html.escape(loan_label)}</div>
       </div>
       <div class="kpi-cell">
-        <div class="kpi-label"><span class="dot {'err' if disk_alerts else 'ok'}"></span>存储水位与版本</div>
+        <div class="kpi-label"><span class="dot {disk_tone}"></span>存储水位与版本</div>
         <div class="kpi-val mono">{html.escape(st.get('platform_version', 'dev'))}</div>
         <div class="kpi-foot">{html.escape(min_free_label)} · 自动更新 {'已暂停' if rel_paused else '运行中'}</div>
       </div>
@@ -888,7 +890,7 @@ def _render_overview_tab(
             ("err", f"节点 {n} 存在 GPU Xid 硬件故障隔离", json.dumps(hdata, ensure_ascii=False)[:140], f"{ROUTE}?tab=nodes")
         )
     for n, klbl, avail_b, lvl in disk_alerts:
-        sev = "err" if lvl == "block" else "warn"
+        sev = "err" if lvl in ("block", "critical") else "warn"
         findings.append(
             (sev, f"节点 {n} {klbl}空间紧张 ({lvl})", f"当前可用空间仅剩 {fmt_bytes(avail_b)}", f"{ROUTE}?tab=nodes")
         )

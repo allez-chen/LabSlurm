@@ -25,6 +25,8 @@ HOST_METRICS_CSS = """
 .host-detail{font-size:11.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .host-sub{font-size:11px;font-weight:400;color:var(--text-muted);white-space:nowrap}
 .host-pct{font-size:12px;font-weight:600;color:var(--text-primary);flex-shrink:0;white-space:nowrap}
+.host-pct.ok{color:var(--ok-fg)}
+.host-pct.unknown{color:var(--text-muted)}
 .host-pct.warn{color:var(--warn-fg)}
 .host-pct.err{color:var(--err-fg)}
 .host-track,.dual-track{height:4px;position:relative;background:var(--bar-track);border-radius:999px;overflow:hidden}
@@ -224,7 +226,8 @@ pre{background:var(--bg-code);border:1px solid var(--border-subtle);border-radiu
 .cap-avail{font-size:14px;font-weight:600;font-variant-numeric:tabular-nums}
 .cap-track{height:6px;background:var(--bar-track);border-radius:2px;overflow:hidden;display:flex;align-items:stretch}
 .cap-seg-me{background:var(--violet-dot);flex-shrink:0}
-.cap-seg-other-ok{background:var(--bar-other)}
+.cap-seg-other-ok{background:var(--ok-dot)}
+.meter-fill.unknown,.cap-seg-other-unknown{background:var(--bar-other)}
 .cap-seg-other-warn{background:var(--warn-dot)}
 .cap-seg-other-err{background:var(--err-dot)}
 .cap-meta{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;margin-top:6px;font-size:11.5px;color:var(--text-muted);font-variant-numeric:tabular-nums}

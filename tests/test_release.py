@@ -123,6 +123,24 @@ class Web(unittest.TestCase):
         guard['timestamp'] -= 180
         self.assertEqual(metrics._disk_usage(node, 'data', disk), (800, 200))
 
+    def test_capacity_tone_tracks_guard_not_percentage(self):
+        import lab_metrics as m
+        now=time.time()
+        disk=dict(path='/',used=95,available=5,total=100)
+        live=dict(path='/',level='ok',available_bytes=5,device=71)
+        nd=dict(host_metrics=dict(sampled_at=now,disks=dict(system=disk)),
+                storage=dict(timestamp=now,disks=dict(system=live)))
+        for lv,cls in [('ok','ok'),('warn','warn'),('critical','err'),('block','err')]:
+            live['level']=lv
+            self.assertIn('host-pct mono '+cls+'">95.0%',m.render_host_metrics(nd))
+        nd['storage']['timestamp']=now-200
+        self.assertIn('host-pct mono unknown">95.0%',m.render_host_metrics(nd))
+        guard=dict(timestamp=now,disks=dict(data=dict(level='warn',device=1),
+                                          shared=dict(level='block',device=1)))
+        self.assertEqual(m.disk_signal(guard,'data')['level'],'block')
+        guard['disks']['shared']['device']=2
+        self.assertEqual(m.disk_signal(guard,'data')['level'],'warn')
+
     def test_no_native_sources_on_nodes(self):
         for role in ('head', 'standby', 'worker', 'edge'):
             self.assertFalse(list((here / 'render' / role / 'opt/lab-slurm').glob('*.c')))

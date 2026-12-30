@@ -9,6 +9,7 @@ sys.path.insert(0, '/opt/lab-slurm/bin')
 from lab_gpu_admit import blocked as legacy_blocked
 from lab_metrics import (
     split_gpu_procs,
+    disk_signal, disk_tone, DISK_PRIORITY, DISK_TEXT,
     render_metrics,
     short_gpu_model,
     gpu_memory_meter,
@@ -1292,68 +1293,87 @@ def query_user_history(user, limit=30, login_node=None, login_uid=None):
 
 
 def storage_banners(sess, now=None):
-    """Use fresh guard snapshots regardless of page, job filter or login."""
+    """Rank actual mount alarms above forecasts and deduplicate shared views."""
     now = time.time() if now is None else now
     labels = {'system': '系统盘', 'data': '数据盘', 'shared': '共享存储'}
-    alerts = []
+    order = {'block': 0, 'critical': 1, 'warn': 2, 'unknown': 3, 'stale': 4, 'trend': 5}
+    alerts = {}
+
+    def add(node, label, key, level, info):
+        # Same severity: use the least remaining capacity (or shortest forecast).
+        val = info.get('hours_to_warn' if level == 'trend' else 'available_bytes')
+        rank = (order[level], val if type(val) in (int, float) else float('inf'), label != 'shared')
+        if key not in alerts or rank < alerts[key][0]:
+            alerts[key] = (rank, node, label, key, level, info)
+
     for node in NODES:
         report = (read_node_state_json(node) or {}).get('storage')
         if not isinstance(report, dict):
             continue
         stamp = report.get('timestamp')
-        if not isinstance(stamp, (int, float)) or not -5 <= now - stamp <= 120:
-            alerts.append((2, node, '', 'stale', None))
+        if type(stamp) not in (int, float) or not -5 <= now - stamp <= 120:
+            add(node, '', node + '-stale', 'stale', {})
             continue
         disks = report.get('disks')
         if not isinstance(disks, dict):
             continue
+        shared = disks.get('shared')
         for label in labels:
             info = disks.get(label)
             if not isinstance(info, dict):
                 continue
-            if info.get('level') == 'ok':
+            level = info.get('level')
+            if level == 'ok':
                 hours = info.get('hours_to_warn')
-                if type(hours) in (float, int) and 0 <= hours <= 72:
-                    alerts.append((1, node, label, 'trend', hours))
-                continue
-            level, avail = info.get('level'), info.get('available_bytes')
-            if level not in ('warn', 'block'):
+                if type(hours) not in (float, int) or not 0 <= hours <= 72:
+                    continue
+                level = 'trend'
+            elif level not in ('warn', 'critical', 'block'):
                 level = 'unknown'
-            alerts.append((0 if level == 'block' else 1, node, label, level, avail))
+            # Device IDs only have meaning within one node's report.
+            alias = (label == 'data' and isinstance(shared, dict)
+                     and type(info.get('device')) is int and info['device'] == shared.get('device'))
+            key = 'shared' if label == 'shared' or alias else node + '-' + label
+            add(node, label, key, level, info)
     rows = []
-    seen_shared = False
-    for _, node, label, level, avail in sorted(alerts):
-        if label == 'shared' and level in ('warn', 'block'):
-            if seen_shared:
-                continue
-            seen_shared = True
-        critical = level == 'block'
+    for _, node, label, key, level, info in sorted(alerts.values()):
+        urgent = level in ('critical', 'block')
         title = ('共享存储 /shared' if label == 'shared' else
                  f'{node} {labels.get(label, "")}'.strip())
         action = personal = hide = ''
-        if level in ('warn', 'block'):
-            text = '容量严重不足' if critical else '容量过低'
+        if level in ('warn', 'critical', 'block'):
+            text = {'warn': '容量预警', 'critical': '严重警告', 'block': '容量严重不足'}[level]
+            avail = info.get('available_bytes')
             if type(avail) in (int, float) and avail >= 0:
-                text += '，剩余 ' + fmt_bytes(avail)
-            if critical:
-                text += '，已暂停派发新任务'
+                text += f'，剩余 {avail / 1e9:.2f} GB（{fmt_bytes(avail)}）'
+            limit = info.get('warn_gb' if level == 'warn' else
+                             'critical_gb' if level == 'critical' else 'stop_gb')
+            if label == 'shared':
+                text += '，低于总容量的 ' + {'warn': '10%', 'critical': '5%', 'block': '1%'}[level]
+            elif type(limit) in (int, float):
+                text += f'，低于 {limit:g} GB'
+            text += '，已暂停派发新任务' if level == 'block' else '，未触发磁盘停派'
             personal, action = storage_action(sess, node, label)
-            if not critical:
+            if level == 'warn':
                 hide = ('<button type="button" class="btn btn-secondary" data-storage-ignore '
                         'title="在此浏览器暂时忽略 7 天">暂时忽略</button>')
         else:
-            text = ('按近期增长，预计 %.1f 小时内达到容量告警线，当前仍可派发' % avail
+            text = ('按近期增长，预计 %.1f 小时内达到容量告警线，当前仍可派发' % info['hours_to_warn']
                     if level == 'trend' else '磁盘监测数据已过期' if level == 'stale' else '无法读取容量')
-        key = 'shared' if label == 'shared' else node + '-' + label
-        tone = 'err' if critical else 'warn'
+        tone = 'err' if urgent else 'warn'
         rows.append(
             f'<div class="notice storage-{tone}" data-storage-key="{html.escape(key, quote=True)}" '
-            f'data-level="{level}" role="{"alert" if critical else "status"}">'
+            f'data-level="{level}" role="{"alert" if urgent else "status"}">'
             f'<div class="storage-message"><strong>{html.escape(title)}</strong>'
             f'<span>{html.escape(text)}</span>{personal}</div>'
             f'<div class="storage-actions">{action}{hide}</div></div>'
         )
-    return ''.join(rows)
+    if len(rows) <= 1:
+        return ''.join(rows)
+    urgent = any(item[4] in ('critical', 'block') for item in alerts.values())
+    return ('<details class="storage-group"' + (' open' if urgent else '') + '>'
+            '<summary>存储提醒 · <span data-storage-count>' + str(len(rows)) +
+            '</span> 项，点击展开或收起</summary>' + ''.join(rows) + '</details>')
 
 
 def storage_header(sess, *, assets=True):
@@ -1368,6 +1388,10 @@ def storage_header(sess, *, assets=True):
 STORAGE_UI = """
 <style>
 #lab-storage{max-width:1360px;margin:auto;padding:0 24px}
+#lab-storage .storage-group{margin-top:12px}
+#lab-storage .storage-group summary{cursor:pointer;padding:10px 14px;border-radius:8px;font-weight:600;
+  color:var(--warn-fg);background:var(--warn-bg)}
+#lab-storage .storage-group:has(.storage-err) summary{color:var(--err-fg);background:var(--err-bg)}
 #lab-storage .notice{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;margin:12px 0 0;
   color:var(--warn-fg);background:var(--warn-bg);border-color:var(--warn-dot)}
 #lab-storage .storage-err{background:var(--err-bg);color:var(--err-fg);border-color:var(--err-dot)}
@@ -1382,10 +1406,19 @@ STORAGE_UI = """
 (function(){
   const root=()=>document.getElementById('lab-storage');
   const key=row=>'lab:storage:v1:'+root().dataset.scope+':'+row.dataset.storageKey;
+  const regroup=()=>{
+    const group=root()?.querySelector('details.storage-group');
+    if(!group)return;
+    const rows=group.querySelectorAll('[data-storage-key]');
+    if(!rows.length){group.remove();return;}
+    if(rows.length===1){group.replaceWith(rows[0]);return;}
+    group.querySelector('[data-storage-count]').textContent=rows.length;
+  };
   const apply=()=>{
     for(const row of root().querySelectorAll('[data-level="warn"]')){
       try{if(Number(localStorage.getItem(key(row)))>Date.now())row.remove();}catch(_){}
     }
+    regroup();
   };
   apply();
   if(window.labStorageRefresh)return;
@@ -1393,7 +1426,10 @@ STORAGE_UI = """
     const dst=root(), src=doc.getElementById('lab-storage');
     if(!dst||!src)return;
     if(dst.dataset.scope!==src.dataset.scope){dst.replaceChildren();return;}
+    const open=dst.querySelector('details.storage-group')?.open;
     if(dst.innerHTML!==src.innerHTML)dst.innerHTML=src.innerHTML;
+    const group=dst.querySelector('details.storage-group');
+    if(group && open && !group.open)group.open=true;
     apply();
   };
   document.addEventListener('click',e=>{
@@ -1401,6 +1437,7 @@ STORAGE_UI = """
     if(!row)return;
     try{localStorage.setItem(key(row),String(Date.now()+7*86400000));}catch(_){}
     row.remove();
+    regroup();
   });
   if(location.pathname==='/'||location.pathname==='/jobs')return;
   let pending=false;
@@ -2872,12 +2909,12 @@ def get_cached_user_disk(primary_user, bindings):
 def _merge_storage_guard_meta(node, fs_dict):
     """Attach lab-storage-guard level/warn_gb/stop_gb metadata from /run/lab-gpu-state/<node>.json."""
     st = read_node_state_json(node) or {}
-    gdisks = (st.get("storage") or {}).get("disks") or {}
+    report = st.get("storage") or {}
     out = {}
     for k in ("system", "data", "shared"):
         base = dict(fs_dict.get(k) or {}) if isinstance(fs_dict, dict) else {}
-        g = gdisks.get(k) if isinstance(gdisks, dict) else None
-        if isinstance(g, dict):
+        g = disk_signal(report, k)
+        if g:
             if not base and isinstance(g.get("available_bytes"), (int, float)):
                 base = {
                     "mount": g.get("path")
@@ -2891,9 +2928,12 @@ def _merge_storage_guard_meta(node, fs_dict):
                     "used_bytes": 0,
                     "used_pct": None,
                 }
-            base["level"] = g.get("level", "ok")
-            base["warn_gb"] = g.get("warn_gb")
-            base["stop_gb"] = g.get("stop_gb")
+            base["level"] = g.get("level", "unknown")
+            base["guard_path"] = g.get("path")
+            for field in ("warn_gb", "critical_gb", "stop_gb"):
+                base[field] = g.get(field)
+        elif base:
+            base["level"] = "unknown"
         if k in ("system", "data"):
             per_user = node in PER_USER_NODES
             metrics = st.get("host_metrics") or {}
@@ -2925,6 +2965,15 @@ def _merge_storage_guard_meta(node, fs_dict):
                 else:
                     base["mount"] = "/"
         if base:
+            # Cached personal scans can be older than the current guard.
+            avail = g.get("available_bytes")
+            if (type(avail) is int and avail >= 0 and g.get("level") in ("ok","warn","critical","block")):
+                cap = int(base.get("used_bytes") or 0) + int(base.get("avail_bytes") or 0)
+                base["avail_bytes"] = avail
+                if 0 < cap and avail <= cap:
+                    base["used_bytes"] = cap - avail
+                    base["used_pct"] = round(100 * (cap - avail) / cap, 1)
+            base.setdefault("level", "unknown")
             out[k] = base
     return out
 
@@ -2946,7 +2995,11 @@ def get_cluster_fs_snapshot(disk_data=None):
                     if disk.get(field) is not None:
                         item[field] = disk[field]
             pools[name] = item
+        if shared:
+            shared["level"] = nodes.get("@@HEAD@@", {}).get("shared", {}).get("level", "unknown")
         if pools:
+            # The combined pool total is informational. Apply the actual /shared
+            # mount's percentage policy, not a percentage of three summed disks.
             shared["pools"] = pools
             for field in ("avail_bytes", "used_bytes", "total_bytes"):
                 shared[field] = sum(int(x.get(field) or 0) for x in pools.values())
@@ -2957,10 +3010,11 @@ def get_cluster_fs_snapshot(disk_data=None):
     now = time.time()
     with STATE_LOCK:
         if CLUSTER_FS_CACHE["nodes"] and (now - float(CLUSTER_FS_CACHE["ts"]) < CLUSTER_FS_TTL):
-            return {
-                "nodes": _clone_tree(CLUSTER_FS_CACHE["nodes"]),
-                "shared": _clone_tree(CLUSTER_FS_CACHE["shared"]) if CLUSTER_FS_CACHE["shared"] else None,
-            }
+            cached = _clone_tree(CLUSTER_FS_CACHE)
+        else:
+            cached = None
+    if cached is not None:
+        return get_cluster_fs_snapshot({"cluster_fs": cached})
     nodes_fs = {}
     shared_fs = None
     local_n = _local_slurm_node()
@@ -3465,8 +3519,17 @@ def _disk_audit_snapshot(sess, disk_data):
                 disk["same_disk_as"] = "@@HEAD@@/data"
             if isinstance(d.get("available_bytes"), int):
                 disk["free_GB"] = round(d["available_bytes"] / 1e9, 3)
-            if disk["level"] in ("warn", "block"):
-                result["alerts"].append(key)
+            if disk["level"] in ("warn", "critical", "block"):
+                # The exporting node can report the same device as /data and /shared.
+                alias = (kind == 'shared' and type(d.get('device')) is int
+                         and d['device'] == (disks.get('data') or {}).get('device'))
+                other = n + '/data'
+                if alias and other in result["alerts"]:
+                    if DISK_PRIORITY[disk["level"]] >= DISK_PRIORITY[result["disks"][other]["level"]]:
+                        result["alerts"].remove(other)
+                        result["alerts"].append(key)
+                else:
+                    result["alerts"].append(key)
                 if isinstance(d.get("warn_gb"), (int, float)) and "free_GB" in disk:
                     disk["gap_to_warning_GB"] = round(
                         max(0, d["warn_gb"] - d["available_bytes"] / 1e9), 3
@@ -3542,23 +3605,11 @@ def render_disk_page(sess, disk_data=None, msg_ok="", msg_err=""):
         )
     cfs = get_cluster_fs_snapshot(disk_data)
 
-    def _cap_style(fs_obj, is_system=False):
-        avail = int(fs_obj.get("avail_bytes", 0))
-        pct = fs_obj.get("used_pct")
-        lvl = str(fs_obj.get("level") or "ok")
-        if (
-            lvl in ("block", "warn")
-            or (is_system and avail < 25 * 1024**3)
-            or (pct is not None and pct >= 95.0)
-        ):
-            return "cap-seg-other-err", "var(--err-fg)", "err", "空间紧张"
-        if (
-            (is_system and avail < 80 * 1024**3)
-            or (not is_system and not fs_obj.get("is_submount") and avail < 600 * 1024**3)
-            or (pct is not None and pct >= 85.0)
-        ):
-            return "cap-seg-other-warn", "var(--warn-fg)", "warn", "空间偏紧"
-        return "cap-seg-other-ok", "var(--ok-fg)", "ok", "空间充足"
+    def _cap_style(fs_obj):
+        level = fs_obj.get("level", "unknown")
+        tone = disk_tone(level)
+        color = f"var(--{tone}-fg)" if tone != "unknown" else "var(--text-muted)"
+        return ("cap-seg-other-" + tone, color, tone, DISK_TEXT.get(level, DISK_TEXT["unknown"]))
 
     def _build_stacked_cap_bar(fs_obj, my_bytes, other_bar_cls, my_note_prefix="我的占用"):
         total = int((fs_obj or {}).get("total_bytes", 0))
@@ -3604,7 +3655,9 @@ def render_disk_page(sess, disk_data=None, msg_ok="", msg_err=""):
         avail = int(fs_obj.get("avail_bytes", 0))
         total = int(fs_obj.get("total_bytes", 0))
         pct = fs_obj.get("used_pct")
-        bar_cls, txt_col, _, _ = _cap_style(fs_obj, is_system=is_system)
+        bar_cls, txt_col, _, alert_label = _cap_style(fs_obj)
+        if not is_system and fs_obj.get("guard_path") == "/shared":
+            alert_label = "/shared · " + alert_label
         eff_bar_my = bar_my_bytes if bar_my_bytes is not None else my_bytes
         bar_html, my_pct = _build_stacked_cap_bar(
             fs_obj, eff_bar_my, bar_cls, my_note_prefix=bar_my_note
@@ -3629,7 +3682,7 @@ def render_disk_page(sess, disk_data=None, msg_ok="", msg_err=""):
         return (
             f'<div class="cap-item">'
             f'<div class="cap-row-top"><span>{title_html}</span>'
-            f'<span class="cap-avail num" style="color:{txt_col}">剩余 {fmt_bytes(avail)}</span></div>'
+            f'<span class="cap-avail num" style="color:{txt_col}">{html.escape(alert_label)} · 剩余 {fmt_bytes(avail)}</span></div>'
             f'{bar_html}'
             f'<div class="cap-meta"><span>{html.escape(left_meta)}</span>{right_meta}</div>'
             f'</div>'
@@ -3758,7 +3811,7 @@ def render_disk_page(sess, disk_data=None, msg_ok="", msg_err=""):
     if not shared_incomplete:
         sh_fs = cfs.get("shared")
         sh_bar_cls, sh_col, sh_b_cls, sh_b_txt = (
-            _cap_style(sh_fs or {}, is_system=False)
+            _cap_style(sh_fs or {})
             if sh_fs
             else ("cap-seg-other-ok", "var(--ok-fg)", "info", "全集群共享")
         )
@@ -3811,7 +3864,7 @@ def render_disk_page(sess, disk_data=None, msg_ok="", msg_err=""):
                 <span style="font-size:14px;font-weight:600">联合共享存储</span>
                 <code class="mono">/shared</code>
                 <span class="tag-mono">3×SATA HDD 联合池</span>
-                <span class="chip {sh_b_cls}"><span class="dot {sh_b_cls}"></span>{sh_b_txt} · 推荐主力存放</span>
+                <span class="chip {sh_b_cls}"><span class="dot {sh_b_cls}"></span>入口盘 · {sh_b_txt}</span>
               </div>
               <div class="cap-avail num" style="font-size:16px;color:{sh_col}">联合剩余 {sh_avail_txt}</div>
             </div>
@@ -3839,20 +3892,14 @@ def render_disk_page(sess, disk_data=None, msg_ok="", msg_err=""):
                         sys_mtag += " · " + device
                     else:
                         dat_mtag += " · " + device
-        lvl_s = (
-            _cap_style(sys_f, is_system=True)
-            if sys_f
-            else ("cap-seg-other-ok", "var(--ok-fg)", "ok", "正常")
-        )
-        lvl_d = (
-            _cap_style(dat_f, is_system=False)
-            if dat_f
-            else ("cap-seg-other-ok", "var(--ok-fg)", "ok", "正常")
-        )
+        lvl_s = _cap_style(sys_f or {})
+        lvl_d = _cap_style(dat_f or {})
         if "err" in (lvl_s[2], lvl_d[2]):
-            nb_cls, nb_txt = "err", "磁盘空间紧张"
+            nb_cls, nb_txt = "err", "磁盘停派" if "暂停派发" in (lvl_s[3],lvl_d[3]) else "严重警告"
         elif "warn" in (lvl_s[2], lvl_d[2]):
-            nb_cls, nb_txt = "warn", "部分盘偏紧"
+            nb_cls, nb_txt = "warn", "容量预警"
+        elif "unknown" in (lvl_s[2],lvl_d[2]):
+            nb_cls, nb_txt = "info", "容量待核实"
         else:
             nb_cls, nb_txt = "ok", "空间正常"
 

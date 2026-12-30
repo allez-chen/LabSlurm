@@ -208,8 +208,55 @@ class Mounts(unittest.TestCase):
         self.assertEqual(last['level'], 'ok')
         self.assertNotIn('hours_to_warn', sample(4, 80))
         self.assertNotIn('hours_to_warn', sample(5, 11, dev=2))
-        self.assertEqual(guard.level(guard.GB, 10, 2), 'block')
-        self.assertEqual(guard.level(5 * guard.GB, 10, 2), 'warn')
+
+    def test_strict_disk_thresholds(self):
+        for n in (1, 2, 4, 8):
+            with patch.dict(guard.NODES, example=(n, '/mnt/store')):
+                rules = guard.policy('example')
+            for key, amount in (('system',20), ('data',50)):
+                max_free = 1000 * guard.GB
+                thresholds = guard.limits(rules[key][1],max_free)
+                warning = n * amount * guard.GB
+                self.assertEqual(thresholds,(warning,warning//2,warning//10))
+                for t, exact, below in zip(thresholds,('ok','warn','critical'),
+                                            ('warn','critical','block')):
+                    self.assertEqual(guard.level(t,*thresholds),exact)
+                    self.assertEqual(guard.level(t-1,*thresholds),below)
+            self.assertIsNone(rules['shared'][1])
+        for total in (1000000, 1000001, 19919929344000, 19919929344001):
+            thresholds = guard.limits(None,total)
+            for i,pct in enumerate((10,5,1)):
+                t=thresholds[i]
+                self.assertLess(100*(t-1),total*pct)
+                self.assertGreaterEqual(100*t,total*pct)
+                self.assertEqual(guard.level(t,*thresholds),('ok','warn','critical')[i])
+                self.assertEqual(guard.level(t-1,*thresholds),('warn','critical','block')[i])
+        with self.assertRaises(OSError):
+            guard.limits(None,0)
+
+    def test_live_measurement_uses_configured_devices_and_bavail(self):
+        from types import SimpleNamespace as NS
+        node=next(iter(guard.POOL_HOSTS))
+        paths=['/','/data','/shared']
+        mounts='\n'.join('1 1 0:3 / '+p+' rw - ext4 dev rw' for p in paths)
+        available={'/':39,'/data':100,'/shared':50}
+        def fs(path):
+            return NS(f_blocks=1000, f_bavail=available[path], f_bfree=600, f_frsize=guard.GB)
+        with patch.dict(guard.NODES,{node:(4,'/data')}),patch.object(
+                guard.Path,'read_text',return_value=mounts),patch.object(
+                guard.os,'statvfs',side_effect=fs),patch.object(guard.os,'stat',return_value=NS(st_dev=99)):
+            sample=guard.measure(node)['disks']
+            self.assertEqual(sample['system']['level'],'critical')
+            self.assertEqual(sample['data']['level'],'warn')
+            self.assertFalse(sample['data']['migration_due'])
+            self.assertEqual(sample['shared']['level'],'warn')
+            self.assertEqual(sample['shared']['stop_gb'],10)
+            available.update({'/':8,'/data':99,'/shared':9})
+            sample=guard.measure(node)['disks']
+            self.assertEqual(sample['system']['level'],'critical')
+            self.assertTrue(sample['data']['migration_due'])
+            self.assertEqual(sample['shared']['level'],'block')
+
 
 
 class Review(unittest.TestCase):

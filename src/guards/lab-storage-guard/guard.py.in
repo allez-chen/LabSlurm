@@ -35,32 +35,49 @@ _RE_MPS_HOME = re.compile(r"^home-([1-9][0-9]{0,8})-[A-Za-z0-9_]+$")
 
 
 def policy(node):
-    n, data = NODES[node]
-    warn, stop = (200, 20) if node in POOL_HOSTS else (10 * n, 2 * n)
-    return {"system": ("/", 10, 2), "data": (data, warn, stop), "shared": ("/shared", 50, 10)}
+    # Use configured physical GPUs. A missing device must never lower the guard.
+    count, data = NODES[node]
+    return {"system": ("/", 20 * count * GB), "data": (data, 50 * count * GB),
+            "shared": ("/shared", None)}
 
 
-def level(available, warn, stop, *, inclusive_warning=False):
-    if available < stop * GB:
+def limits(warning, total):
+    """First whole byte outside each strict lower band. Never round via GB."""
+    if total <= 0:
+        raise OSError("invalid filesystem capacity")
+    if warning is None:
+        return tuple((total * pct + 99) // 100 for pct in (10, 5, 1))
+    return warning, warning // 2, warning // 10
+
+
+def level(available, warning, critical, stop):
+    if available < stop:
         return "block"
-    return "warn" if available < warn * GB or (inclusive_warning and available == warn * GB) else "ok"
+    if available < critical:
+        return "critical"
+    return "warn" if available < warning else "ok"
 
 
 def measure(node):
     mounts = {line.split()[4] for line in Path("/proc/self/mountinfo").read_text().splitlines()}
     disks = {}
-    for label, (path, warn, stop) in policy(node).items():
-        rec = dict(path=path, warn_gb=warn, stop_gb=stop)
+    for label, (path, warning) in policy(node).items():
+        rec = dict(path=path)
         try:
             if path not in mounts:
                 raise OSError("mount missing")
             fs = os.statvfs(path)
+            total = fs.f_blocks * fs.f_frsize
             avail = fs.f_bavail * fs.f_frsize
-            pool_disk = label == "data" and node in POOL_HOSTS
+            warn, critical, stop = limits(warning, total)
             rec.update(
-                available_bytes=avail, device=os.stat(path).st_dev, level=level(avail, warn, stop, inclusive_warning=pool_disk)
+                available_bytes=avail, total_bytes=total, device=os.stat(path).st_dev,
+                level=level(avail, warn, critical, stop),
+                warn_gb=warn / GB, critical_gb=critical / GB, stop_gb=stop / GB,
             )
-            if pool_disk:
+            if label == "shared":
+                rec.update(warn_pct=10, critical_pct=5, stop_pct=1)
+            if label == "data" and node in POOL_HOSTS:
                 rec.update(migrate_gb=MIGRATE_GB, migration_due=avail < MIGRATE_GB * GB)
         except OSError as e:
             rec.update(level="unknown", error=str(e))
@@ -403,7 +420,7 @@ def growth(report, previous):
     now = int(report['timestamp'])
     out = {}
     for name, row in report['disks'].items():
-        if row.get('level') not in ('ok','warn','block') or 'device' not in row:
+        if row.get('level') not in ('ok','warn','critical','block') or 'device' not in row:
             continue
         old = previous.get(name, {})
         history = old.get('points', []) if old.get('device') == row['device'] else []

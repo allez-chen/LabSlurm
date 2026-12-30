@@ -191,6 +191,41 @@ class StorageWarnings(unittest.TestCase):
         self.assertIn('已暂停派发新任务',html)
         self.assertNotIn('暂时忽略',html)
 
+    def test_critical_visible_but_not_a_stop(self):
+        self.put(A,'data','critical')
+        html = self.render(None,assets=False)
+        self.assertIn('严重警告',html)
+        self.assertIn('role="alert"',html)
+        self.assertNotIn('暂时忽略',html)
+        self.assertNotIn('已暂停派发',html)
+
+    def test_alias_deduplication_and_local_device_scope(self):
+        self.put(A,'data','warn')
+        self.put(B,'data','warn')
+        for k in (A,B):self.data[k]['storage']['disks']['data']['device']=50
+        self.data[A]['storage']['disks']['shared']=dict(device=50,level='critical',available_bytes=1)
+        self.data[B]['storage']['disks']['shared']=dict(device=70,level='warn',available_bytes=2)
+        html=self.render(None,assets=False)
+        self.assertEqual(html.count('data-storage-key='),2)
+        self.assertIn('data-storage-key="shared"',html)
+        self.assertIn('data-storage-key="'+B+'-data"',html)
+        self.assertIn('严重警告',html)
+        self.assertIn('<details class="storage-group" open>',html)
+        self.assertEqual(html.count('data-storage-ignore'),1)
+        self.assertIn('低于总容量的 5%',html)
+        self.data[A]['storage']['disks']['data']['level']='block'
+        html=self.render(None,assets=False)
+        self.assertEqual(html.count('data-storage-key='),2)
+        self.assertIn('已暂停派发',html)
+
+    def test_trend_does_not_hide_a_warning(self):
+        self.put(A,'shared','ok')
+        self.data[A]['storage']['disks']['shared']['hours_to_warn']=5
+        self.put(B,'shared','warn')
+        html=self.render(None,assets=False)
+        self.assertIn('容量预警',html)
+        self.assertNotIn('预计',html)
+
     def test_recovery_and_staleness(self):
         self.put(A,'data','block',NOW-121)
         html = self.render(None,assets=False)

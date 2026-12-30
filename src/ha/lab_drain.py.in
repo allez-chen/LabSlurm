@@ -75,7 +75,7 @@ def disk_ready(report, node, now):
         return False
     disks = report.get('disks')
     return isinstance(disks, dict) and all(
-        isinstance(disks.get(k), dict) and disks[k].get('level') in ('ok', 'warn')
+        isinstance(disks.get(k), dict) and disks[k].get('level') in ('ok', 'warn', 'critical')
         for k in DISKS
     )
 
