@@ -292,7 +292,7 @@ class Preferences(unittest.TestCase):
             node
             for node in tree.body
             if isinstance(node, ast.FunctionDef)
-            and node.name in {'render_jobs_page', 'render_dashboard'}
+            and node.name in {'render_jobs_page', 'render_dashboard', 'format_drain_reason'}
         ]
         handler = next(c for c in tree.body if isinstance(c, ast.ClassDef) and c.name == 'Handler')
         functions.extend(

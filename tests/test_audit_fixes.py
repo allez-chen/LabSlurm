@@ -878,7 +878,7 @@ while True:
                 },
                 'get_shards_per_gpu_map': lambda: {'gpua': 8},
                 'ensure_slurm_user': lambda u: True,
-                'render_nav': lambda active, sess=None, current_path='/': '<nav class="app-nav"><a href="/">集群总览</a></nav>',
+                'render_nav': lambda active, sess=None, current_path='/', page_alerts='': '<nav class="app-nav"><a href="/">集群总览</a></nav>' + page_alerts,
             }
             sess = {
                 'login_user': 'operatora',

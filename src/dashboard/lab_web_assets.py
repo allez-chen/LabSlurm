@@ -135,7 +135,11 @@ a{color:var(--info-fg)}
 .set-row:last-child{border-bottom:none}
 .set-title{font-size:13.5px;font-weight:600;color:var(--text-primary);display:flex;align-items:center;gap:8px}
 .set-desc{font-size:12.5px;color:var(--text-secondary);margin-top:3px}
-.main-wrap{max-width:1360px;margin:0 auto;padding:22px 24px 48px}
+.main-wrap,.lab-alerts{max-width:1360px;margin:0 auto;padding:22px 24px 48px}
+.wrap>.lab-alerts{padding-block:0}
+.lab-alerts{display:flow-root;overflow-wrap:anywhere}
+.lab-alerts :is(#lab-cluster-alerts,#lab-page-alerts)>:is(.notice,.alert-err,.alert-ok){margin:12px 0 0;flex-wrap:wrap}
+#lab-page-alerts .notice>*{min-width:0;max-width:100%}
 .page-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;margin-bottom:16px}
 .page-title{margin:0;font-size:19px;font-weight:600;letter-spacing:-0.015em;color:var(--text-primary)}
 .page-sub{margin:3px 0 0;font-size:12.5px;color:var(--text-muted)}
@@ -284,7 +288,7 @@ input.uinput:focus,select.uinput:focus,textarea.uinput:focus{border-color:var(--
 .choice-title{font-size:13px;font-weight:500;color:var(--text-primary);line-height:1.35}
 .choice-desc{font-size:11.5px;color:var(--text-muted);line-height:1.4}
 .drain-note{background:var(--warn-bg);border-bottom:1px solid var(--warn-border);color:var(--text-secondary);padding:9px 16px;font-size:12px;line-height:1.5}
-@media(max-width:960px){.grid-2,.choices{grid-template-columns:1fr}.app-header-inner{padding:0 14px}.main-wrap{padding:16px 14px 36px}.cluster-live,.brand-sep{display:none}}
+@media(max-width:960px){.grid-2,.choices{grid-template-columns:1fr}.app-header-inner{padding:0 14px}.main-wrap,.lab-alerts{padding:16px 14px 36px}.cluster-live,.brand-sep{display:none}}
 @media(max-width:650px){.kpi-cell{border-right:none;border-bottom:1px solid var(--border-subtle)}}
 """
 )
@@ -317,7 +321,7 @@ COMMON_CSS += r"""
 .mobile-tools{display:none}
 @media(max-width:760px){
   html{scroll-padding-top:98px}
-  .main-wrap{padding:14px 12px calc(32px + env(safe-area-inset-bottom));overflow-wrap:anywhere}
+  .main-wrap,.lab-alerts{padding:14px 12px calc(32px + env(safe-area-inset-bottom));overflow-wrap:anywhere}
   .page-head{gap:10px;margin-bottom:12px}
   .page-title{font-size:18px}
   .toolbar,.panel-title-group,.set-row>*{min-width:0;max-width:100%}
@@ -530,7 +534,8 @@ COMMON_JS = """
       el = document.createElement('div');
       el.id = 'lab-client-err';
       el.className = 'notice err';
-      const main = form.closest('dialog') || document.querySelector('.main-wrap') || document.querySelector('.wrap');
+      const main = form.closest('dialog') || document.getElementById('lab-page-alerts')
+        || document.querySelector('.main-wrap') || document.querySelector('.wrap');
       if (main) main.prepend(el);
     }
     el.textContent = msg;

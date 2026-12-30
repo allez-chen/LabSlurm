@@ -160,7 +160,7 @@ class StorageWarnings(unittest.TestCase):
         from types import SimpleNamespace
         tree = ast.parse((root / 'source/server.py').read_text())
         body = [n for n in tree.body if
-                (isinstance(n, ast.FunctionDef) and n.name in ('storage_banners', 'storage_header', 'storage_action'))
+                (isinstance(n, ast.FunctionDef) and n.name in ('storage_banners', 'storage_header', 'storage_action', 'render_nav', 'cluster_alerts', 'format_drain_reason'))
                 or (isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'STORAGE_UI')]
         self.data = {}
         api = dict(html=html, hashlib=hashlib, time=SimpleNamespace(time=lambda:NOW),
@@ -168,6 +168,15 @@ class StorageWarnings(unittest.TestCase):
                    disk_notice_usage=lambda *_:'您的占用为 1 GB')
         exec(compile(ast.Module(body=body,type_ignores=[]),'storage','exec'),api)
         self.render = api['storage_header']
+        api.update(sanitize_next_url=lambda path, default: path,
+                   dashboard=SimpleNamespace(installed_version=lambda: 'test'),
+                   lab_notices=SimpleNamespace(render=lambda *_: '<div id="lab-notices"></div>'))
+        import re
+        from urllib.parse import quote
+        self.status = {}
+        api.update(re=re, quote=quote, collect_status=lambda: self.status,
+                   lab_drain=SimpleNamespace(is_reboot=lambda *_: False))
+        self.nav = api['render_nav']
 
     def put(self, node, key, level, ts=NOW):
         self.data[node] = dict(storage=dict(timestamp=ts,disks={key:dict(level=level,available_bytes=2)}))
@@ -218,7 +227,44 @@ class StorageWarnings(unittest.TestCase):
         self.assertEqual(html.count('data-storage-key='),2)
         self.assertIn('已暂停派发',html)
 
-    def test_trend_does_not_hide_a_warning(self):
+    def test_navigation_groups_storage_personal_and_page_alerts(self):
+        self.put(A, 'data', 'warn')
+        header = self.nav(page_alerts='<div class="notice">queue issue</div>')
+        tags = ['</header>', 'class="lab-alerts"', 'id="lab-storage"', '容量预警',
+                'id="lab-notices"', 'id="lab-page-alerts"', 'queue issue']
+        offsets = [header.index(tag) for tag in tags]
+        self.assertEqual(offsets, sorted(offsets))
+        self.assertEqual(header.count('queue issue'), 1)
+
+    def test_cluster_incidents_on_all_pages_and_recovery(self):
+        self.status.update(queue_error=True, slurm_nodes={A:dict(state='drng',reason='disk <check>'),
+                                                        B:dict(state='down',reason='repair')})
+        for route in ('/', '/jobs', '/docs', '/account/disk', '/login', '/admin'):
+            body = self.nav(current_path=route)
+            self.assertEqual(body.count('暂时无法读取实时队列'), 1)
+            self.assertEqual(body.count('排空维护中'), 1)
+            self.assertIn('disk &lt;check&gt;', body)
+            self.assertIn('节点离线', body)
+        self.status.clear()
+        self.assertNotIn('排空维护中', self.nav())
+
+    def test_disk_block_and_drain_not_duplicated(self):
+        self.put(A, 'system', 'block')
+        self.status.update(nodes=self.data, slurm_nodes={A:dict(state='drain',reason='lab_storage_low_system')})
+        body = self.nav()
+        self.assertEqual(body.count('暂停派发新任务'), 1)
+        self.assertNotIn('排空维护中', body)
+
+    def test_healthy_legacy_samples_are_silent(self):
+        for node, key, hours in [(A, 'system', 60.0), (B, 'shared', 60.8)]:
+            self.put(node, key, 'ok')
+            self.data[node]['storage']['disks'][key]['hours_to_warn'] = hours
+        for sess in (None, dict(is_personal=True)):
+            body = self.render(sess, assets=False)
+            self.assertNotIn('data-storage-key', body)
+            self.assertNotIn('存储提醒', body)
+
+    def test_healthy_peer_does_not_hide_a_warning(self):
         self.put(A,'shared','ok')
         self.data[A]['storage']['disks']['shared']['hours_to_warn']=5
         self.put(B,'shared','warn')

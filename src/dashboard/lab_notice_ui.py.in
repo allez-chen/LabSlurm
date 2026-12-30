@@ -105,21 +105,22 @@ def _direct_warning(cards):
 '''
 
 
-def render(sess, current_path, alerts, *, direct=()):
+def render(sess, current_path, alerts, *, direct=(), fragment=False):
     """Always include an anchor for the page's existing silent refresh."""
     public = _safe_url(current_path, _PUBLIC)
     csrf = str(sess.get('csrf') or '') if sess and sess.get('is_personal') else ''
     prompt = _guest(public) if not sess and public else ''
     cards = (_direct_warning(direct) + _alerts(alerts)) if csrf else ''
-    return (
-        _STYLE + prompt + f'<div id="lab-notices" data-csrf="{escape(csrf)}" '
-        f'data-signed-in="{int(bool(sess))}">{cards}</div>' + _SCRIPT
+    block = (
+        f'<div id="lab-notices" data-csrf="{escape(csrf)}" '
+        f'data-signed-in="{int(bool(sess))}">{cards}</div>'
     )
+    return block if fragment else _STYLE + prompt + block + _SCRIPT
 
 
 _STYLE = """
 <style>
-#lab-notices .direct-alert{display:flex;align-items:center;gap:22px;margin:14px 0 0;padding:15px 17px;border:1px solid var(--warn-border);border-left:3px solid var(--warn-dot);background:var(--warn-bg);border-radius:10px}
+#lab-notices .direct-alert{display:flex;align-items:center;gap:22px;margin:12px 0 0;padding:15px 17px;border:1px solid var(--warn-border);border-left:3px solid var(--warn-dot);background:var(--warn-bg);border-radius:10px}
 .direct-body{flex:1;min-width:0}
 .direct-label,.direct-title,.direct-foot{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .direct-label{color:var(--warn-fg);font-size:14px;font-weight:600;line-height:1.5;gap:7px}
@@ -130,7 +131,7 @@ _STYLE = """
 .direct-foot{margin-top:4px;font-size:13px;gap:5px;color:var(--text-primary)}
 .direct-foot code{background:var(--bg-surface);border:1px solid var(--border-default);border-radius:4px;font-size:12px;padding:0 5px}
 .direct-foot a{margin-left:6px;font-weight:500;font-size:12.5px;text-decoration:none}
-@media(max-width:760px){#lab-notices .direct-alert{padding:12px 13px;margin-top:10px}.direct-title{gap:4px}.direct-label{font-size:13.5px}.direct-row{margin-top:9px}.direct-foot{margin-top:6px;justify-content:flex-start}.direct-foot a{margin-left:auto}}
+@media(max-width:760px){#lab-notices .direct-alert{padding:12px 13px}.direct-title{gap:4px}.direct-label{font-size:13.5px}.direct-row{margin-top:9px}.direct-foot{margin-top:6px;justify-content:flex-start}.direct-foot a{margin-left:auto}}
 #lab-guest{color:var(--text-primary);background:var(--bg-surface);border:1px solid var(--border-default);border-radius:16px;padding:24px;width:min(390px,calc(100vw - 28px));max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px);overflow:auto;overscroll-behavior:contain;box-shadow:0 24px 72px #0005}
 #lab-guest:not([open]){display:none}
 #lab-guest::backdrop{background:rgba(0,0,0,.55);backdrop-filter:blur(3px)}
@@ -145,8 +146,7 @@ html:has(#lab-guest[open]){overflow:hidden}
 #lab-guest .btn{flex:1;height:40px;font-size:14px;justify-content:center}
 #lab-guest .btn-primary{background:var(--accent-hover)}
 #lab-guest .btn-primary:hover{background:var(--accent)}
-#lab-notices{max-width:1360px;margin:0 auto;padding:0 24px}
-#lab-notices .ln-box{position:relative;margin-top:14px;overflow:hidden;border:1px solid var(--border-default);border-radius:10px;background:var(--bg-surface);box-shadow:var(--shadow-card)}
+#lab-notices .ln-box{position:relative;margin-top:12px;overflow:hidden;border:1px solid var(--border-default);border-radius:10px;background:var(--bg-surface);box-shadow:var(--shadow-card)}
 #lab-notices ul{list-style:none;padding:0;margin:0}
 #lab-notices .ln-item{--tone:var(--info-fg);display:grid;grid-template-columns:8px minmax(0,1fr) auto;align-items:center;gap:12px;padding:12px 16px}
 #lab-notices .ln-warn{--tone:var(--warn-fg)}
@@ -167,12 +167,9 @@ html:has(#lab-guest[open]){overflow:hidden}
 #lab-notices button:hover{background:var(--bg-hover);color:var(--text-primary)}
 #lab-notices button:disabled{cursor:wait;opacity:.65}
 #lab-notices .ln-feedback:not(:empty){padding:9px 16px;color:var(--err-fg)}
-@media(max-width:960px){#lab-notices{padding:0 14px}}
 @media(max-width:760px){
  #lab-guest{padding:18px}
  #lab-guest .uinput{font-size:16px;height:42px}
- #lab-notices{padding:0 12px}
- #lab-notices .ln-box{margin-top:10px}
  #lab-notices .ln-item{grid-template-columns:8px minmax(0,1fr);padding:12px;gap:8px 9px}
  #lab-notices .ln-dot{align-self:start;margin-top:7px}
  #lab-notices .ln-actions{grid-column:2;justify-content:flex-end}

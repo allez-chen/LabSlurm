@@ -789,7 +789,7 @@ def render_admin_page(ctx, admin_sess, qs=None, msg_ok="", msg_err=""):
 <title>运维管理控制台 · lab-gpu</title>
 <style>{ctx['COMMON_CSS']}\n{ADMIN_CSS}</style>{ctx['COMMON_JS']}</head>
 <body><div class="wrap">
-{ctx['render_nav']("admin", sess=admin_sess, current_path=ROUTE)}
+{ctx['render_nav']("admin", sess=admin_sess, current_path=ROUTE, page_alerts=alert_html)}
 <main class="main-wrap">
 <div class="page-head">
   <div>
@@ -804,7 +804,6 @@ def render_admin_page(ctx, admin_sess, qs=None, msg_ok="", msg_err=""):
     <a class="btn btn-secondary" href="/register">+ 注册新用户</a>
   </div>
 </div>
-{alert_html}
 {kpi_html}
 {body_html}
 </main>

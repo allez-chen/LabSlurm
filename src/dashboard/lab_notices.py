@@ -1,7 +1,6 @@
 import re, hmac, hashlib, time, sys, secrets, collections, threading
 
 _SIGNING_KEY = secrets.token_bytes(32)
-from urllib.parse import urlsplit
 import lab_notice_jobs as jobs, lab_notice_settings as settings, lab_notice_state as state, lab_notice_ui as ui
 import lab_notice_disk as disk
 import lab_direct_warning
@@ -148,7 +147,7 @@ def dismiss(sess, form, api):
     return 200
 
 
-def render(sess, path, api):
+def render(sess, path, api, *, fragment=False):
     alerts = []
     direct = ()
     try:
@@ -162,13 +161,6 @@ def render(sess, path, api):
             for provider in (settings, jobs):
                 try:
                     for row in provider.build(sess, api):
-                        url = urlsplit(row['href'])
-                        if url.path == urlsplit(path).path and url.path in (
-                            '/account/email',
-                            '/account/servers',
-                            '/account/disk',
-                        ):
-                            continue
                         ident = token(scope, sess['csrf'], row['id'])
                         if ident[1:41] in hidden:
                             continue
@@ -189,4 +181,4 @@ def render(sess, path, api):
                 print('notice home summary unavailable', type(exc).__name__, file=sys.stderr)
     except Exception as e:
         print('notices unavailable', type(e).__name__, file=sys.stderr)
-    return ui.render(sess, path, alerts, direct=direct)
+    return ui.render(sess, path, alerts, direct=direct, fragment=fragment)

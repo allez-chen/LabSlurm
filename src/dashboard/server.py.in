@@ -1293,15 +1293,15 @@ def query_user_history(user, limit=30, login_node=None, login_uid=None):
 
 
 def storage_banners(sess, now=None):
-    """Rank actual mount alarms above forecasts and deduplicate shared views."""
+    """Rank current mount alarms and deduplicate shared views."""
     now = time.time() if now is None else now
     labels = {'system': '系统盘', 'data': '数据盘', 'shared': '共享存储'}
-    order = {'block': 0, 'critical': 1, 'warn': 2, 'unknown': 3, 'stale': 4, 'trend': 5}
+    order = {'block': 0, 'critical': 1, 'warn': 2, 'unknown': 3, 'stale': 4}
     alerts = {}
 
     def add(node, label, key, level, info):
-        # Same severity: use the least remaining capacity (or shortest forecast).
-        val = info.get('hours_to_warn' if level == 'trend' else 'available_bytes')
+        # Same severity: use the least remaining capacity.
+        val = info.get('available_bytes')
         rank = (order[level], val if type(val) in (int, float) else float('inf'), label != 'shared')
         if key not in alerts or rank < alerts[key][0]:
             alerts[key] = (rank, node, label, key, level, info)
@@ -1324,11 +1324,8 @@ def storage_banners(sess, now=None):
                 continue
             level = info.get('level')
             if level == 'ok':
-                hours = info.get('hours_to_warn')
-                if type(hours) not in (float, int) or not 0 <= hours <= 72:
-                    continue
-                level = 'trend'
-            elif level not in ('warn', 'critical', 'block'):
+                continue
+            if level not in ('warn', 'critical', 'block'):
                 level = 'unknown'
             # Device IDs only have meaning within one node's report.
             alias = (label == 'data' and isinstance(shared, dict)
@@ -1358,8 +1355,7 @@ def storage_banners(sess, now=None):
                 hide = ('<button type="button" class="btn btn-secondary" data-storage-ignore '
                         'title="在此浏览器暂时忽略 7 天">暂时忽略</button>')
         else:
-            text = ('按近期增长，预计 %.1f 小时内达到容量告警线，当前仍可派发' % info['hours_to_warn']
-                    if level == 'trend' else '磁盘监测数据已过期' if level == 'stale' else '无法读取容量')
+            text = '磁盘监测数据已过期' if level == 'stale' else '无法读取容量'
         tone = 'err' if urgent else 'warn'
         rows.append(
             f'<div class="notice storage-{tone}" data-storage-key="{html.escape(key, quote=True)}" '
@@ -1387,7 +1383,6 @@ def storage_header(sess, *, assets=True):
 
 STORAGE_UI = """
 <style>
-#lab-storage{max-width:1360px;margin:auto;padding:0 24px}
 #lab-storage .storage-group{margin-top:12px}
 #lab-storage .storage-group summary{cursor:pointer;padding:10px 14px;border-radius:8px;font-weight:600;
   color:var(--warn-fg);background:var(--warn-bg)}
@@ -1399,7 +1394,7 @@ STORAGE_UI = """
   overflow-wrap:anywhere;line-height:1.6;font-size:13px}
 #lab-storage .storage-actions{display:flex;flex-wrap:wrap;gap:8px;margin-left:auto}
 #lab-storage .btn{font-family:inherit;font-size:12.5px;min-height:34px;text-decoration:none}
-@media(max-width:760px){#lab-storage{padding:0 12px}#lab-storage .notice{padding:10px 12px}
+@media(max-width:760px){#lab-storage .notice{padding:10px 12px}
 #lab-storage .storage-message{flex-direction:column}#lab-storage .btn{min-height:38px}}
 </style>
 <script>
@@ -1425,6 +1420,8 @@ STORAGE_UI = """
   window.labStorageRefresh=function(doc){
     const dst=root(), src=doc.getElementById('lab-storage');
     if(!dst||!src)return;
+    const health=document.getElementById('lab-cluster-alerts'), incoming=doc.getElementById('lab-cluster-alerts');
+    if(health && incoming && health.innerHTML!==incoming.innerHTML)health.innerHTML=incoming.innerHTML;
     if(dst.dataset.scope!==src.dataset.scope){dst.replaceChildren();return;}
     const open=dst.querySelector('details.storage-group')?.open;
     if(dst.innerHTML!==src.innerHTML)dst.innerHTML=src.innerHTML;
@@ -1446,9 +1443,13 @@ STORAGE_UI = """
     pending=true;
     const c=new AbortController(), timer=setTimeout(()=>c.abort(),8000);
     try{
-      const r=await fetch('/api/storage-alerts',{credentials:'same-origin',cache:'no-store',headers:{'X-Lab-Session':window.labReadSid?.() || ''},
+      const r=await fetch('/api/page-alerts',{credentials:'same-origin',cache:'no-store',headers:{'X-Lab-Session':window.labReadSid?.() || ''},
         redirect:'error',signal:c.signal});
-      if(r.ok)window.labStorageRefresh(new DOMParser().parseFromString(await r.text(),'text/html'));
+      if(r.ok){
+        const doc=new DOMParser().parseFromString(await r.text(),'text/html');
+        window.labStorageRefresh(doc);
+        window.labRefreshNotices?.(doc);
+      }
     }catch(_){}finally{clearTimeout(timer);pending=false;}
   }
   setInterval(refresh,30000);
@@ -1458,7 +1459,65 @@ STORAGE_UI = """
 """
 
 
-def render_nav(active="", sess=None, current_path="/"):
+def format_drain_reason(raw_reason):
+    raw = (raw_reason or "").strip()
+    m_r = re.match(r"^(.*?)(?:\s*\[([^\]]+)\])?$", raw)
+    core = (m_r.group(1) if m_r else raw).strip()
+    low = core.lower()
+    if low in ("", "none", "(null)"):
+        return "管理员维护排空（暂停派发新任务）", ""
+    if core == "lab_gpu_inventory_fault":
+        return "显卡数量异常或监测中断，已暂停派发。请核查显卡和存储依赖。", ""
+    if core == "lab_xid154_node_reboot_required":
+        return "显卡驱动要求整机重启（Xid 154），已暂停派发。请先核查存储依赖。", ""
+    if lab_drain.is_reboot({'DRAIN'}, core):
+        return "重启排空，禁止从本机提交新作业。已有作业可能仍依赖本机存储，请在重启前核对。", core
+    if "waiting_4gb_shard_upgrade" in low or "4gb_shard" in low:
+        return (
+            "等待当前在跑 Slurm 任务结束后自动升级 4 GiB 细粒度分片（升级完成后自动恢复接单）",
+            core,
+        )
+    if "applying_4gb_shards" in low:
+        return "正在热切换 4 GiB 细粒度分片配置（数秒内自动恢复接单）", core
+    return core, core
+
+def cluster_alerts(status=None):
+    """Public scheduler health only. Job and account details stay in their own views."""
+    if status is None:
+        try:
+            status = collect_status()
+        except Exception as exc:
+            print('cluster notices unavailable', type(exc).__name__, file=sys.stderr)
+            status = {'queue_error': True}
+    rows = []
+    if status.get('queue_error'):
+        rows.append('<div class="notice warn">暂时无法读取实时队列，不能据此判断作业已结束。</div>')
+    for node in NODES:
+        sn = status.get('slurm_nodes', {}).get(node, {})
+        state = str(sn.get('state', '')).lower()
+        down = 'down' in state
+        if not down and 'drain' not in state and 'drng' not in state:
+            continue
+        reason, code = format_drain_reason(sn.get('reason', ''))
+        if not down and code.startswith('lab_storage_low_'):
+            storage = (status.get('nodes', {}).get(node) or {}).get('storage') or {}
+            stamp = storage.get('timestamp')
+            disks = storage.get('disks')
+            if (isinstance(stamp, (int, float)) and -5 <= time.time() - stamp <= 120
+                    and isinstance(disks, dict) and any(isinstance(d, dict) and d.get('level') == 'block'
+                                                      for d in disks.values())):
+                continue
+            reason = '可用存储空间过低，恢复后自动解除本项限制'
+        title = '节点离线' if down else '排空维护中'
+        tone = 'err' if down else 'warn'
+        rows.append(
+            f'<div class="notice {tone}"><strong>{html.escape(node)} · {title}，暂停派发新任务</strong>'
+            f'<div class="notice-body">{html.escape(reason)}</div></div>'
+        )
+    return '<div id="lab-cluster-alerts" aria-live="polite">' + ''.join(rows) + '</div>'
+
+
+def render_nav(active="", sess=None, current_path="/", *, page_alerts="", status=None):
     items = [
         ("/", "集群总览", active == "home"),
         ("/jobs", "作业队列", active == "jobs"),
@@ -1532,7 +1591,12 @@ def render_nav(active="", sess=None, current_path="/"):
         f'<nav class="app-nav" aria-label="主导航">{"".join(tabs)}</nav>'
         f'<div class="header-right">{repo_btn}{theme_btn}{right_user}</div>'
         '</div></header>'
-    ) + storage_header(sess) + lab_notices.render(sess, current_path, globals())
+        '<div class="lab-alerts" role="region" aria-label="提醒与通知">'
+        + cluster_alerts(status)
+        + storage_header(sess)
+        + lab_notices.render(sess, current_path, globals())
+        + f'<div id="lab-page-alerts" aria-live="polite">{page_alerts}</div></div>'
+    )
 
 
 TABLE_SCROLL_JS = r'''
@@ -1620,31 +1684,8 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
     }
     job_users = {j["id"]: j["user"] for j in st.get("jobs", [])}
     node_cards = []
-    drain_banners = []
     user_proc_cnt = 0
     user_vram_mib = 0.0
-
-    def format_drain_reason(raw_reason):
-        raw = (raw_reason or "").strip()
-        m_r = re.match(r"^(.*?)(?:\s*\[([^\]]+)\])?$", raw)
-        core = (m_r.group(1) if m_r else raw).strip()
-        low = core.lower()
-        if low in ("", "none", "(null)"):
-            return "管理员维护排空（暂停派发新任务）", ""
-        if core == "lab_gpu_inventory_fault":
-            return "显卡数量异常或监测中断，已暂停派发。请核查显卡和存储依赖。", ""
-        if core == "lab_xid154_node_reboot_required":
-            return "显卡驱动要求整机重启（Xid 154），已暂停派发。请先核查存储依赖。", ""
-        if lab_drain.is_reboot({'DRAIN'}, core):
-            return "重启排空，禁止从本机提交新作业。已有作业可能仍依赖本机存储，请在重启前核对。", core
-        if "waiting_4gb_shard_upgrade" in low or "4gb_shard" in low:
-            return (
-                "等待当前在跑 Slurm 任务结束后自动升级 4 GiB 细粒度分片（升级完成后自动恢复接单）",
-                core,
-            )
-        if "applying_4gb_shards" in low:
-            return "正在热切换 4 GiB 细粒度分片配置（数秒内自动恢复接单）", core
-        return core, core
 
     node_part_map = @@NODE_PART@@
     for n in NODES:
@@ -1675,42 +1716,9 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
             if waiting_jobs
             else " · 未发现占用资源的用户作业，等待维护检查"
         )
-        bypass_tip = (
-            "；排空期允许临时绕过 Slurm 直连本机空闲卡启动（升级期间不重启宿主机、不终止非 Slurm 进程，升级恢复后自动纳入整卡保护）。"
-            if is_upgrade_drain
-            else ""
-        )
-        # Disk pressure has a site-wide banner; retain other drain reasons.
         if str(reason_code).startswith("lab_storage_low_"):
             reason_zh = "可用存储空间过低，恢复后自动解除本项限制"
             waiting_txt = ""
-        blocked_disk = any(isinstance(x, dict) and x.get('level') == 'block'
-                           for x in ((nd.get('storage') or {}).get('disks') or {}).values())
-        if is_draining and not (blocked_disk and str(reason_code).startswith("lab_storage_low_")):
-            rc_html = (
-                f'<span class="mono" style="font-size:11.5px;color:var(--text-muted)">{html.escape(reason_code)}</span>'
-                if reason_code
-                else ""
-            )
-            drain_banners.append(
-                f'<div class="notice">'
-                f'<div class="notice-head"><span class="notice-title">'
-                f'<span class="chip warn"><span class="dot warn"></span>DRAINING</span>'
-                f'<span class="mono">{html.escape(n)}</span>'
-                f'<span>排空维护中 · 暂停派发新 Slurm 任务</span></span>{rc_html}</div>'
-                f'<div class="notice-body">排空原因：{html.escape(reason_zh)}{html.escape(waiting_txt)}；其余正常节点正常调度{bypass_tip}</div>'
-                f'</div>'
-            )
-        elif is_down:
-            drain_banners.append(
-                f'<div class="notice err">'
-                f'<div class="notice-head"><span class="notice-title">'
-                f'<span class="chip err"><span class="dot err"></span>OFFLINE</span>'
-                f'<span class="mono">{html.escape(n)}</span>'
-                f'<span>当前处于 {html.escape(sn_state)} 状态</span></span></div>'
-                f'<div class="notice-body">原因：{html.escape(reason_zh)}</div>'
-                f'</div>'
-            )
         rows = []
         for g in nd.get("gpus", []):
             slr, active_leg, stub_leg = split_gpu_procs(g)
@@ -1957,7 +1965,7 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
 
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(identity_label(selected_user) + ' - ') if selected_user else ''}集群总览 · lab-gpu</title><style>{COMMON_CSS}</style>{COMMON_JS}</head><body><div class="wrap">
-{render_nav("home", sess=sess, current_path=cur_dash_path)}
+{render_nav("home", sess=sess, current_path=cur_dash_path, status=st, page_alerts=history_card)}
 <main class="main-wrap">
 <div class="page-head">
   <h1 class="page-title">集群总览</h1>
@@ -1968,7 +1976,6 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
 </div>
 <div id="dash-live">
 <style id="host-metrics-live-css">{HOST_METRICS_CSS}</style>
-{''.join(drain_banners)}
 <div class="kpi-ledger">
   <div class="kpi-cell"><div class="kpi-label"><span class="dot neutral"></span>集群总 GPU</div><div class="kpi-val num">{total_gpus}</div><div class="kpi-foot">@@NODE_COUNT@@ 台服务器 · 配置 @@GPU_COUNT@@ 张 GPU</div></div>
   <div class="kpi-cell"><div class="kpi-label"><span class="dot ok"></span>空闲可分配</div><div class="kpi-val num">{free_gpus}</div><div class="kpi-foot">可直接申请单卡或 MPS 分片</div></div>
@@ -1977,7 +1984,6 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
   <div class="kpi-cell"><div class="kpi-label"><span class="dot warn"></span>非调度占用</div><div class="kpi-val num">{legacy_gpus}</div><div class="kpi-foot">自动防撞卡占位保护</div></div>
 </div>
 {''.join(node_cards)}
-{history_card}
 </div>
 </main></div>
 <script>
@@ -2024,9 +2030,9 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
       const offsets = tableOffsets();
       const srcSt = doc.querySelector('head style'), dstSt = document.querySelector('head style');
       if (srcSt && dstSt && dstSt.textContent !== srcSt.textContent) dstSt.textContent = srcSt.textContent;
-      for (const id of ['dash-filter-extra', 'dash-live']) {{
+      for (const id of ['lab-page-alerts', 'dash-filter-extra', 'dash-live']) {{
         const src = doc.getElementById(id), dst = document.getElementById(id);
-        if (src && dst) dst.innerHTML = src.innerHTML;
+        if (src && dst && (id !== 'lab-page-alerts' || src.innerHTML !== dst.innerHTML)) dst.innerHTML = src.innerHTML;
       }}
       window.refreshLabMobile();
       document.querySelectorAll('details[data-ref]').forEach(el=>{{ if(openedRefs.has(el.dataset.ref))el.open=true; }});
@@ -2083,18 +2089,14 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
     }
     snap = lab_notice_jobs.snapshot(globals())
     now = int(time.time())
+    recent_alerts = []
     recent_html = je.recent(
         snap,
         st['jobs'],
         identity_label,
         alias_names,
         now,
-        limit=views.RECENT_LIMIT,
-    )
-    warning = (
-        '<div class="notice warn">暂时无法读取实时队列，不能据此判断作业已结束。</div>'
-        if st.get('queue_error')
-        else ''
+        limit=views.RECENT_LIMIT, alerts=recent_alerts,
     )
     job_rows = {}
     estimates = views.forecasts(now)
@@ -2280,7 +2282,7 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
 
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{html.escape(identity_label(selected_user) + ' - ') if selected_user else ''}作业队列 · lab-gpu</title><style>{COMMON_CSS}{je.CSS}{lab_queue_wait.CSS}</style>{COMMON_JS}</head><body><div class="wrap">
-{render_nav("jobs", sess=sess, current_path=cur_jobs_path)}
+{render_nav("jobs", sess=sess, current_path=cur_jobs_path, status=st, page_alerts="".join(recent_alerts) + history_card)}
 <main class="main-wrap">
 <div class="page-head">
   <h1 class="page-title">作业队列</h1>
@@ -2290,7 +2292,6 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
   </div>
 </div>
 <div id="jobs-live">
-{warning}
 <div class="kpi-ledger">
   <div class="kpi-cell"><div class="kpi-label"><span class="dot info"></span>运行中作业 (R)</div><div class="kpi-val num">{run_cnt}</div><div class="kpi-foot">当前正在执行的用户 Slurm 作业</div></div>
   <div class="kpi-cell"><div class="kpi-label"><span class="dot warn"></span>排队等待中 (PD)</div><div class="kpi-val num">{pd_cnt}</div><div class="kpi-foot">{'全队列按当前优先级排位，实际启动还取决于资源匹配' if mine_mode and pd_cnt else '按 Fair-Share 与节点余量自动派发'}</div></div>
@@ -2299,7 +2300,6 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
 </div>
 {views.panels(job_rows)}
 {recent_html}
-{history_card}
 </div>
 </main></div>
 <script>
@@ -2346,9 +2346,9 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
       const offsets = tableOffsets();
       const srcSt = doc.querySelector('head style'), dstSt = document.querySelector('head style');
       if (srcSt && dstSt && dstSt.textContent !== srcSt.textContent) dstSt.textContent = srcSt.textContent;
-      for (const id of ['jobs-filter-extra', 'jobs-live']) {{
+      for (const id of ['lab-page-alerts', 'jobs-filter-extra', 'jobs-live']) {{
         const src = doc.getElementById(id), dst = document.getElementById(id);
-        if (src && dst) dst.innerHTML = src.innerHTML;
+        if (src && dst && (id !== 'lab-page-alerts' || src.innerHTML !== dst.innerHTML)) dst.innerHTML = src.innerHTML;
       }}
       window.refreshLabMobile();
       document.querySelectorAll('details[data-ref]').forEach(el=>{{ if(openedRefs.has(el.dataset.ref))el.open=true; }});
@@ -2708,7 +2708,7 @@ def render_login_page(
 
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{page_title} · lab-gpu</title><style>{COMMON_CSS}</style>{COMMON_JS}</head><body><div class="wrap">
-{render_nav("login", sess=sess, current_path="/login")}
+{render_nav("login", sess=sess, current_path="/login", page_alerts=alert_html)}
 <main class="main-wrap">
 <div class="page-head">
   <div>
@@ -2716,7 +2716,6 @@ def render_login_page(
     {page_sub_html}
   </div>
 </div>
-{alert_html}
 {content}
 </main></div></body></html>"""
 
@@ -2831,7 +2830,7 @@ def render_account_page(acct_sess, msg_ok="", msg_err="", job_query="", recent_e
 
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>我的用卡统计 · lab-gpu</title><style>{COMMON_CSS}{je.CSS}</style>{COMMON_JS}</head><body><div class="wrap">
-{render_nav("account", sess=acct_sess, current_path="/account")}
+{render_nav("account", sess=acct_sess, current_path="/account", page_alerts=alert_html)}
 <main class="main-wrap">
 <div class="page-head">
   <div>
@@ -2839,7 +2838,6 @@ def render_account_page(acct_sess, msg_ok="", msg_err="", job_query="", recent_e
     <p class="page-sub">调度账户 <span class="mono">{html.escape(info['account'])}</span> · 关联账号：{html.escape(bound_str)}</p>
   </div>
 </div>
-{alert_html}
 <div class="kpi-ledger">
   <div class="kpi-cell"><div class="kpi-label"><span class="dot {tier_dot}"></span>Fair-Share 公平分</div><div class="kpi-val num">{my['fs']:.3f}</div><div class="kpi-foot">满分 1.000 · {tier_txt}</div></div>
   <div class="kpi-cell"><div class="kpi-label"><span class="dot info"></span>排队优先级排名</div><div class="kpi-val num">第 {my['rank']} / {my['total_users']} 名</div><div class="kpi-foot">{(f"共 {my['tied']} 人并列第 {my['rank']} · 越靠前越优先") if my['tied'] > 1 else "按 Fair-Share 实时计算 · 越靠前越优先"}</div></div>
@@ -3599,7 +3597,7 @@ def render_disk_page(sess, disk_data=None, msg_ok="", msg_err=""):
     pending = (disk_data or {}).get("pending") or []
     if problems and not pending:
         detail = "、".join(f"{n} {why}" for n, why in problems.items())
-        alert_html = (
+        alert_html += (
             f'<div class="notice" role="status"><strong>{html.escape(detail)}</strong>'
             '<div class="notice-body">仅显示已取得的结果，暂不显示全集群合计。可点击「重新扫描磁盘」重试。</div></div>'
         )
@@ -4003,7 +4001,7 @@ def render_disk_page(sess, disk_data=None, msg_ok="", msg_err=""):
     if disk_data is None:
         return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>磁盘用量 · lab-gpu</title><style>{COMMON_CSS}</style>{COMMON_JS}</head><body><div class="wrap">
-{render_nav("disk", sess=sess, current_path="/account/disk")}
+{render_nav("disk", sess=sess, current_path="/account/disk", page_alerts=alert_html + sys_banner)}
 <main class="main-wrap">
 <div class="page-head"><div>
   <h1 class="page-title">磁盘用量</h1>
@@ -4018,7 +4016,6 @@ def render_disk_page(sess, disk_data=None, msg_ok="", msg_err=""):
     <button type="submit" class="btn btn-primary">开始扫描</button>
   </form>
 </div></div>
-{alert_html}
 {zone1_html}
 </main></div></body></html>"""
 
@@ -4214,7 +4211,7 @@ def render_disk_page(sess, disk_data=None, msg_ok="", msg_err=""):
 
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>磁盘用量 · lab-gpu</title><style>{COMMON_CSS}</style>{COMMON_JS}</head><body><div class="wrap">
-{render_nav("disk", sess=sess, current_path="/account/disk")}
+{render_nav("disk", sess=sess, current_path="/account/disk", page_alerts=alert_html + sys_banner)}
 <main class="main-wrap">
 <div class="page-head">
   <div>
@@ -4234,8 +4231,6 @@ def render_disk_page(sess, disk_data=None, msg_ok="", msg_err=""):
     </form>
   </div>
 </div>
-{alert_html}
-{sys_banner}
 {zone1_html}
 {zone2_html}
 {'' if pending else zone3_html}
@@ -4282,10 +4277,10 @@ def render_bind_page(sess, message="", error=False):
         )
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>跨机账号绑定 · lab-gpu</title><style>{COMMON_CSS}</style>{COMMON_JS}</head><body><div class="wrap">
-    {render_nav("bind",sess=sess,current_path="/bind")}
+    {render_nav("bind",sess=sess,current_path="/bind", page_alerts=notice)}
     <main class="main-wrap"><div class="page-head"><div><h1 class="page-title">跨机账号绑定</h1>
     <p class="page-sub">主账号 {html.escape(owner)} · 使用本人在其他服务器上已有的账号绑定，用户名和 UID 可以不同。密码仅用于本次验证。</p></div>
-    <a class="btn btn-secondary" href="/settings">返回账户设置</a></div>{notice}
+    <a class="btn btn-secondary" href="/settings">返回账户设置</a></div>
     {''.join(cards)}
     <p class="page-sub">还没有目标服务器的账号？请联系管理员<a href="/register">注册账号</a>后再绑定。</p></main></div></body></html>"""
 
@@ -4331,7 +4326,7 @@ def render_register_page(admin_sess, msg_ok="", msg_err="", result_rows=None, se
     init_cnt = sum(1 for n in reg_order if n in selected_set)
     return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>用户注册 · lab-gpu</title><style>{COMMON_CSS}</style>{COMMON_JS}</head><body><div class="wrap">
-{render_nav("register", sess=admin_sess, current_path="/register")}
+{render_nav("register", sess=admin_sess, current_path="/register", page_alerts=alert_html)}
 <main class="main-wrap">
 <div class="page-head">
   <div>
@@ -4340,7 +4335,6 @@ def render_register_page(admin_sess, msg_ok="", msg_err="", result_rows=None, se
   </div>
   <div class="toolbar"><a class="btn btn-secondary" href="/login">返回账户设置</a></div>
 </div>
-{alert_html}
 {res_html}
 <div class="panel">
   <div class="panel-head"><h3 class="panel-title">创建集群账号</h3><span class="panel-meta">仅在勾选的服务器上创建账号</span></div>
@@ -4407,7 +4401,7 @@ def email_page(sess, form=None):
         form,
         COMMON_CSS,
         COMMON_JS,
-        lambda act="email": render_nav(act, sess=sess, current_path=lab_email.ROUTE),
+        lambda act, alerts: render_nav(act, sess=sess, current_path=lab_email.ROUTE, page_alerts=alerts),
     )
 
 
@@ -4474,6 +4468,12 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
 
+        if path == "/api/page-alerts":
+            sess = get_web_session(self.headers)
+            fragment = (cluster_alerts() + storage_header(sess, assets=False)
+                        + lab_notices.render(sess, path, globals(), fragment=True))
+            self._send(200, fragment.encode('utf-8'), 'text/html; charset=utf-8')
+            return
         if path == "/api/storage-alerts":
             sess = get_web_session(self.headers)
             self._send(200, storage_header(sess, assets=False).encode('utf-8'),

@@ -192,22 +192,17 @@ class Mounts(unittest.TestCase):
         self.assertIn('slurm_lab_nfs_io_errors{node="gpua",operation="COMMIT"} 6', text)
         self.assertFalse(metrics.nfs_sample_valid(dict(timestamp=50, nfs={'x': good}), 171))
 
-    def test_pressure_forecast_never_changes_level(self):
-        prior = {}
-
-        def sample(i, free, dev=1):
-            nonlocal prior
-            disk = dict(device=dev, level='ok', available_bytes=free * guard.GB, warn_gb=10)
-            prior = guard.growth(dict(timestamp=600 * i, disks=dict(system=disk)), prior)
-            return disk
-
-        for i in range(3):
-            self.assertNotIn('hours_to_warn', sample(i, 60 - i))
-        last = sample(3, 57)
-        self.assertEqual(last['hours_to_warn'], 7.8)
-        self.assertEqual(last['level'], 'ok')
-        self.assertNotIn('hours_to_warn', sample(4, 80))
-        self.assertNotIn('hours_to_warn', sample(5, 11, dev=2))
+    def test_storage_sample_only_writes_current_status(self):
+        with tempfile.TemporaryDirectory() as root:
+            status = Path(root) / 'status.json'
+            disk = dict(device=1, level='ok', available_bytes=55 * guard.GB, warn_gb=40)
+            with patch.object(guard, 'REPORT', status), patch.object(guard, 'nfs_counters', return_value={}), \
+                    patch.object(guard, 'read_status', wraps=guard.read_status) as read, \
+                    patch.object(guard, 'store', wraps=guard.store) as store, contextlib.redirect_stdout(io.StringIO()):
+                guard.apply(dict(node='example', timestamp=1200, disks=dict(system=disk)))
+                read.assert_called_once_with(status)
+                self.assertEqual(store.call_count, 1)
+            self.assertEqual(json.loads(status.read_text())['disks']['system'], disk)
 
     def test_strict_disk_thresholds(self):
         for n in (1, 2, 4, 8):

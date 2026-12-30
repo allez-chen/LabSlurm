@@ -314,16 +314,18 @@ def render(s, form, css, js, nav):
     esc = html.escape
     csrf = s.setdefault('email_csrf', secrets.token_urlsafe(32))
     hidden = f'<input type="hidden" name="csrf" value="{csrf}">'
-    header = (
-        f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
-        f'<meta name="viewport" content="width=device-width,initial-scale=1">'
-        f'<title>邮箱提醒 · lab-gpu</title><style>{css}</style>{js}</head>'
-        f'<body><div class="wrap">{nav("email")}<main class="main-wrap">'
-        f'<div class="page-head"><div><h1 class="page-title">邮箱提醒</h1>'
-        f'<p class="page-sub">当前账号 <span class="mono">{esc(s["login_user"])}@{esc(s["login_node"])}</span> · 作业状态变更推送（最后一条状态更新后等待 {subscriptions.QUIET_WINDOW // 60} 分钟合并发送，验证码即时发送）</p></div>'
-        f'<div class="toolbar"><a class="btn btn-secondary" href="/login">返回账户设置</a></div></div>'
-        f'<div class="mailwrap">'
-    )
+    def header(alerts):
+        return (
+            f'<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>邮箱提醒 · lab-gpu</title><style>{css}</style>{js}</head>'
+            f'<body><div class="wrap">{nav("email", alerts)}<main class="main-wrap">'
+            f'<div class="page-head"><div><h1 class="page-title">邮箱提醒</h1>'
+            f'<p class="page-sub">当前账号 <span class="mono">{esc(s["login_user"])}@{esc(s["login_node"])}</span> · 作业状态变更推送（最后一条状态更新后等待 {subscriptions.QUIET_WINDOW // 60} 分钟合并发送，验证码即时发送）</p></div>'
+            f'<div class="toolbar"><a class="btn btn-secondary" href="/login">返回账户设置</a></div></div>'
+            f'<div class="mailwrap">'
+        )
+
     tail = '</div></main></div></body></html>'
     op = (form or {}).get('action', 'get')
     is_active = False
@@ -331,8 +333,7 @@ def render(s, form, css, js, nav):
         is_active = active()
         if not is_active:
             return (
-                header
-                + '<div class="alert-err">当前为备控节点，请从 <a style="color:#fff;text-decoration:underline" href="http://@@VIP@@/account/email">集群主入口</a> 查看或修改邮箱设置。</div>'
+                header('<div class="alert-err">当前为备控节点，请从 <a style="text-decoration:underline" href="http://@@VIP@@/account/email">集群主入口</a> 查看或修改邮箱设置。</div>')
                 + tail
             )
         uid = identity(s['login_node'], s['uid'], s['login_user'], *identities())
@@ -374,8 +375,7 @@ def render(s, form, css, js, nav):
             else '暂时无法读取本地邮箱设置，请稍后重试。'
         )
         return (
-            header
-            + f'<div class="alert-err">{msg} <a href="{ROUTE}" style="color:#fff;text-decoration:underline">返回设置</a></div>'
+            header(f'<div class="alert-err">{msg} <a href="{ROUTE}" style="text-decoration:underline">返回设置</a></div>')
             + tail
         )
 
@@ -407,19 +407,20 @@ def render(s, form, css, js, nav):
             '</div>'
         )
 
-    content = ''
+    alerts = ''
     if not is_active:
-        content += '<div class="notice err">当前为备控节点，请从 <a href="http://@@VIP@@/account/email">集群主入口</a> 修改邮箱提醒设置。</div>'
+        alerts += '<div class="notice err">当前为备控节点，请从 <a href="http://@@VIP@@/account/email">集群主入口</a> 修改邮箱提醒设置。</div>'
     elif not transport_ok and '不可用' not in d.get('msg', ''):
-        content += '<div class="notice err">服务暂时不可用：当前无法连接后端邮件服务器，暂时无法发送验证码或邮件提醒，请稍后再试。</div>'
+        alerts += '<div class="notice err">服务暂时不可用：当前无法连接后端邮件服务器，暂时无法发送验证码或邮件提醒，请稍后再试。</div>'
 
     if d.get('msg'):
         err = any(
             x in d['msg']
             for x in ('错误', '上限', '不正确', '失效', '间隔', '用尽', '不可用', '失败', '异常')
         )
-        content += f'<div class="notice {"err" if err else "ok"}">{esc(d["msg"])}</div>'
+        alerts += f'<div class="notice {"err" if err else "ok"}">{esc(d["msg"])}</div>'
 
+    content = ''
     req_disabled = ' disabled' if (not is_active or not transport_ok) else ''
     req_label_first = '服务暂时不可用' if (is_active and not transport_ok) else '发送 6 位验证码'
     req_label_change = '服务暂时不可用' if (is_active and not transport_ok) else '发送验证码'
@@ -492,7 +493,7 @@ def render(s, form, css, js, nav):
             + '</div></div></form>'
         )
 
-    return header + content + tail
+    return header(alerts) + content + tail
 
 
 if __name__ == '__main__':

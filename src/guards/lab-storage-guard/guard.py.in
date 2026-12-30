@@ -26,7 +26,6 @@ SCTL = "/opt/lab-slurm/25.11.9/bin/scontrol"
 LOG_CACHE_BIN = "/usr/libexec/lab-fast-logs/lab_log_cache.py"
 REPORT = Path("/run/lab-storage-guard/status.json")
 REVIEW_STATUS = Path('/var/lib/lab-orphan-recovery/status.json')
-HISTORY = REPORT.with_name('growth.json')
 ORPHAN_GRACE_SECONDS = 2 * 3600
 _RE_JOB_CGROUP = re.compile(r"^job_([1-9][0-9]{0,8})$")
 _RE_LOG_SPOOL = re.compile(r"^lab-log-([1-9][0-9]{0,8})-[a-z0-9_]+$")
@@ -415,35 +414,6 @@ def store(path, data, mode=0o644):
     os.replace(f.name, path)
 
 
-def growth(report, previous):
-    """Bounded 10-minute buckets. A forecast can never block or resume dispatch."""
-    now = int(report['timestamp'])
-    out = {}
-    for name, row in report['disks'].items():
-        if row.get('level') not in ('ok','warn','critical','block') or 'device' not in row:
-            continue
-        old = previous.get(name, {})
-        history = old.get('points', []) if old.get('device') == row['device'] else []
-        history = [[t,x] for t,x in history if 0 <= now-t <= 6*3600 and t//600 < now//600]
-        history.append([now, row['available_bytes']])
-        out[name] = dict(device=row['device'], points=history[-37:])
-        duration = now - history[0][0]
-        if len(history) < 4 or duration < 1800 or history[-1][0]-history[-2][0] > 1200:
-            continue
-        if any(b[0]-a[0] > 1200 for a,b in zip(history,history[1:])):
-            continue
-        used = (history[0][1]-history[-1][1]) / GB
-        rate = used * 3600 / duration
-        declines = sum(b[1] < a[1] for a,b in zip(history,history[1:]))
-        if rate < .1 or declines * 3 < (len(history)-1)*2:
-            continue
-        hours = (row['available_bytes']/GB - row['warn_gb']) / rate
-        row['growth_gb_hour'] = round(rate, 2)
-        if row['level']=='ok' and 0 < hours <= 72:
-            row['hours_to_warn'] = round(hours, 1)
-    return out
-
-
 def nfs_counters(mountinfo, mountstats, previous):
     """Only count each remote filesystem once, even when several views share it."""
     paths = {'/shared', '/shared_pools/p_5090', '/shared_pools/p_ada', '/shared_pools/p_pro6000'}
@@ -502,10 +472,6 @@ def apply(report):
     last = read_status(REPORT)
     prev = last.get('disks', {})
     try:
-        store(HISTORY, growth(report, read_status(HISTORY)), 0o600)
-    except (OSError, ValueError, AttributeError, KeyError, TypeError):
-        print(node, 'disk growth history unavailable', flush=True)
-    try:
         counters = nfs_counters(Path('/proc/self/mountinfo').read_text(),
                                 Path('/proc/self/mountstats').read_text(), last.get('nfs',{}))
         report['nfs'] = counters
@@ -523,8 +489,7 @@ def apply(report):
         print(node, 'NFS counters unavailable', flush=True)
     store(REPORT,report)
     for key, d in disks.items():
-        if (d["level"] != prev.get(key, {}).get("level")
-                or ('hours_to_warn' in d) != ('hours_to_warn' in prev.get(key,{}))):
+        if d["level"] != prev.get(key, {}).get("level"):
             print(node, key, d, flush=True)
 
 

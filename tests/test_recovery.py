@@ -66,6 +66,11 @@ class Recovery(unittest.TestCase):
         with patch.object(c,'load',return_value=data):
             def page(active=(),filters=None):
                 return j.recent(dict(error=True),active,lambda u,n:u,filters,now,limit=10)
+            alerts = []
+            body = j.recent(dict(error=True), [], lambda u,n:u, None, now, limit=10, alerts=alerts)
+            self.assertIn('记账服务暂不可用', alerts[0])
+            self.assertNotIn('记账服务暂不可用', body)
+            self.assertIn('只读快照', body)
             self.assertIn('只读快照',page())
             self.assertIn('#91',page())
             self.assertNotIn('#91',page([dict(id=91)]))
