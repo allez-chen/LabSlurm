@@ -1,7 +1,10 @@
-"""Node-local elastic RAM policy. Annotated managed GPU jobs are eligible."""
+"""Node-local elastic RAM policy for annotated managed jobs."""
 
 import os, sys, time, json, signal, subprocess, re, datetime, tempfile, threading, socket
 from pathlib import Path
+
+sys.path.insert(0, '/opt/lab-slurm/bin')
+from lab_slurm_gres import cpu_only
 
 G = 1024**3
 M = 1024**2
@@ -75,6 +78,7 @@ def joblist(n, reservations=None):
             continue
         j, uid, node, mem, cpu, acct, start, submit, gpu, state, comment = line.split('|', 10)
         mem_is_mib = bool(_RE_MEM_MIB.fullmatch(mem))
+        managed_cpu = cpu_only(uid, gpu, comment)
         if reservations is not None and node == n and uid.isdigit() and j.isdigit():
             reservations[j] = (uid, int(mem[:-1]) * M) if mem_is_mib else (uid, 2**62)
         if (
@@ -86,7 +90,7 @@ def joblist(n, reservations=None):
             or not mem_is_mib
             or not comment.endswith((';LAB_RAM=E1;', ';LAB_RAM=E2;'))
             or 'LEGACY_HOLD' in comment
-            or not _RE_MANAGED_GPU.fullmatch(gpu)
+            or not (managed_cpu or _RE_MANAGED_GPU.fullmatch(gpu))
         ):
             continue
         if uid == '@@DISPATCH_UID@@':
@@ -99,7 +103,7 @@ def joblist(n, reservations=None):
             sub = int(datetime.datetime.fromisoformat(submit).timestamp())
         except ValueError:
             continue
-        if sub < CUTOVER or t < sub or not _RE_ELASTIC_COMMENT.fullmatch(comment):
+        if sub < CUTOVER or t < sub or not (managed_cpu or _RE_ELASTIC_COMMENT.fullmatch(comment)):
             continue
         req = int(mem[:-1]) * M
         if req < 1:

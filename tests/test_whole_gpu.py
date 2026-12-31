@@ -1,6 +1,5 @@
 """Offline queue and native placement tests. No Slurm daemon or GPU required."""
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -51,6 +50,17 @@ class Whole(unittest.TestCase):
     def grant(until, index=1):
         return dict(node='gpub', index=index, until=until, shards=2)
 
+    def test_same_second_samples_keep_reservations(self):
+        packet = self.devices['gpub']
+        for field in ('timestamp', 'data_timestamp'):
+            for delta, expected in ((-25.01, False), (-25, True), (0.95, True),
+                                    (3, True), (3.1, False), (float('nan'), False)):
+                packet[field] = NOW + delta
+                self.assertEqual('gpub' in self.choose(), expected, (field, delta))
+            packet[field] = NOW + 0.8
+        packet['apps_query_ok'] = False
+        self.assertNotIn('gpub', self.choose())
+
     def test_confidence_changes_whole_and_shard_targets(self):
         for slot in self.alloc.values():
             slot['user_jobs'][0]['shards'] = 3
@@ -88,8 +98,8 @@ class Whole(unittest.TestCase):
         self.assertEqual(pending.ranking_estimate(job,dict(live,eta=NOW+101),{},NOW)[0],NOW+127)
         self.assertEqual(pending.ranking_estimate(job,dict(raw,low_confidence=False),{},NOW),
                          (raw['eta'],raw['prob']))
-        for patch in (dict(capped=True),dict(node='other'),dict(start=NOW),dict(eta=NOW)):
-            self.assertEqual(pending.ranking_estimate(job,dict(raw,**patch),{},NOW),
+        for change in (dict(capped=True),dict(node='other'),dict(start=NOW),dict(eta=NOW)):
+            self.assertEqual(pending.ranking_estimate(job,dict(raw,**change),{},NOW),
                              (NOW+14100,None))
         self.assertIsNone(pending.ranking_estimate(dict(job,st='ST'),raw,{},NOW)[0])
 
@@ -180,7 +190,7 @@ class Whole(unittest.TestCase):
         busy = {(n,1):dict(user_jobs=[dict(id='53',shards=3)], used_shards=3)}
         def observe(t, old, alloc, resources=(8,38912), head=w, holds=(), live=other):
             packet = self.devices[n]
-            packet['timestamp'] = packet['data_timestamp'] = t
+            packet['timestamp'] = packet['data_timestamp'] = t + 0.75
             return pending.whole_chances(t, [head], age, prior, old, {'42':new, '53':live},
                                          alloc, {n:resources}, {n:packet}, holds, set())
         self.assertEqual(observe(NOW,{}, {},head=dict(w, start=NOW-7199)), {})
@@ -711,6 +721,7 @@ int main(void) {
             text[text.index('static unsigned lab_loan_width'):text.index('static int lab_read')],
             text[text.index('#define LAB_SLICE_GIB'):text.index('#include "limit.h"')],
             text[text.index('#include "ram_floor.h"'):text.index('static bool lab_active')],
+            text[text.index('static bool lab_ram_admit'):text.index('static bool lab_filter_inner')],
         ]
         with tempfile.TemporaryDirectory() as tmp:
             program = Path(tmp) / 'simulate.c'
@@ -746,8 +757,12 @@ typedef struct {void *gres_data;} gres;
 typedef struct {gres *gres_state_node,*gres_state_job;} sock_gres_t;
 static job_record_t owner, waiter, anchor;
 static char slots[1024], fence[128], aged[256], signal_record[256], fills[320];
+static char ram[128];
+#define MEM_PER_CPU (UINT64_C(1)<<63)
+#define NO_VAL64 (UINT64_MAX-1)
 static int held, second, entire;
 static int lab_read(const char *p,char *out,size_t n) {
+    if(strstr(p,"/run/lab-admission/"))return snprintf(out,n,"%s",ram);
     char *s=strstr(p,"mock/mode")?mode_file:strstr(p,"fill.")?fills:strstr(p,"eff-")?signal_record:strstr(p,"aged.")?aged:strstr(p,"whole.")?fence:strstr(p,".slots")?slots:"";
     return snprintf(out,n,"%s",s);
 }
@@ -791,6 +806,17 @@ int main(void) {
     meta a={0,now-1900,1024}, b={0,now-60,1024};
     owner=(job_record_t){42,500,931,WAIT_RESOURCES,60,&a,"LAB_VRAM=96;LAB_AUTO=1;LAB_MPS=0;",true};
     job_record_t job={17,200,931,WAIT_RESOURCES,10,&b,"LAB_VRAM=4;LAB_AUTO=1;LAB_MPS=1;",true};
+    job_record_t cpu=job;
+    cpu.comment="LAB_OWNER=demo;LAB_CPU_ONLY=1;LAB_MPS=0;LAB_RAM=E2;";
+    assert(!lab_cpu_admit(&cpu,"gpub",0));
+    strcpy(mode_file,"enforce\n");
+    assert(!lab_cpu_admit(&cpu,"gpub",0));
+    snprintf(ram,sizeof(ram),"v1 %ld 2048 1024",now);
+    assert(lab_cpu_admit(&cpu,"gpub",2048));
+    assert(!lab_cpu_admit(&cpu,"gpub",2049));
+    snprintf(ram,sizeof(ram),"v1 %ld 2048 1024",now-55);
+    assert(!lab_cpu_admit(&cpu,"gpub",1024));
+    assert(lab_cpu_admit(&job,"gpub",1024));
     uint64_t allocated[]={0,1}, capacity[]={24,24};
     gres_node_state_t ns={2,allocated,capacity,NULL};
     gres_job_state_t js={1};
@@ -1012,6 +1038,16 @@ int main(void) {
     for(int i=0;i<1000;i++)assert(!lab_should_log(&job,"other",1,"same",now+59,&skipped));
     assert(lab_should_log(&job,"other",1,"same",now+60,&skipped) && skipped==1000);
     assert(lab_should_log(&job,"other",-1,"changed",now+61,&skipped) && skipped==0);
+    assert(lab_should_log(&job,"other",-1,"second",now+61,&skipped));
+    for(int i=0;i<58;i++)
+        assert(!lab_should_log(&job,"other",-1,i%2?"second":"changed",now+61,&skipped));
+    assert(lab_should_log(&job,"other",-2,"changed",now+61,&skipped) && skipped==58);
+    assert(lab_should_log(&job,"other",0,"chosen",now+61,&skipped));
+    assert(lab_should_log(&job,"other",-1,"changed",now+61,&skipped));
+    job.details->submit_time++;
+    assert(lab_should_log(&job,"other",-1,"changed",now+61,&skipped));
+    job.details->submit_time--;
+    assert(lab_should_log(&job,"other",-1,"changed",now+60,&skipped));
     /* A returning cohort must not authorize arbitrary mode changes. */
     aged[0]=0;
     memcpy(strstr(slots,"1 100000"),"6 100000",8);

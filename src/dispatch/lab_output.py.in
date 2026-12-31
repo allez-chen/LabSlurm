@@ -118,12 +118,16 @@ def existing(path):
         return None
 
 
+class PoolUnavailable(OSError):
+    launch_error = 'pool'
+
+
 def route_dir(path, owner, node, reserve=0):
     rel = canonical(path, owner)
     if not rel or len(rel.parts) < 2:
         return None
     if not os.path.ismount(SHARED.parent):
-        raise OSError('shared mount is not available')
+        raise PoolUnavailable('shared mount is not available')
     dest = SHARED / owner / rel
     if existing(dest):
         if not dest.is_dir():
@@ -173,7 +177,7 @@ def route_dir(path, owner, node, reserve=0):
                 if dest.is_dir():
                     return str(dest), os.path.realpath(dest), 'existing'
                 raise
-    raise OSError('no writable storage pool above safety floor for new output') from last
+    raise PoolUnavailable('no writable storage pool above safety floor for new output') from last
 
 
 def publish_log(path, owner, root):

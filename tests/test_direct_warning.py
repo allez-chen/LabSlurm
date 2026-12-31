@@ -10,7 +10,7 @@ import lab_direct_warning as direct
 import lab_notices as notices
 import lab_notice_ui as ui
 
-from lab_metrics import split_gpu_procs
+from lab_metrics import split_gpu_procs, nfs_recent
 A, B = 'gpua', 'gpub'
 NOW = 1702625150
 
@@ -163,7 +163,7 @@ class StorageWarnings(unittest.TestCase):
                 (isinstance(n, ast.FunctionDef) and n.name in ('storage_banners', 'storage_header', 'storage_action', 'render_nav', 'cluster_alerts', 'format_drain_reason'))
                 or (isinstance(n, ast.Assign) and getattr(n.targets[0], 'id', '') == 'STORAGE_UI')]
         self.data = {}
-        api = dict(html=html, hashlib=hashlib, time=SimpleNamespace(time=lambda:NOW),
+        api = dict(html=html, hashlib=hashlib, time=SimpleNamespace(time=lambda:NOW), nfs_recent=nfs_recent,
                    NODES=(A,B), read_node_state_json=self.data.get, fmt_bytes=lambda x: str(x)+' GB',
                    disk_notice_usage=lambda *_:'您的占用为 1 GB')
         exec(compile(ast.Module(body=body,type_ignores=[]),'storage','exec'),api)
@@ -254,6 +254,20 @@ class StorageWarnings(unittest.TestCase):
         body = self.nav()
         self.assertEqual(body.count('暂停派发新任务'), 1)
         self.assertNotIn('排空维护中', body)
+
+    def test_nfs_history_below_navigation_without_private_information(self):
+        recent = dict(WRITE=[0,2,NOW-7200],COMMIT=[12,0,NOW-100])
+        report = dict(timestamp=NOW,nfs_recent=recent,nfs={'secret': dict(path='/private')})
+        self.status.update(nodes={A:dict(storage=report)})
+        for route in ('/', '/jobs', '/account', '/login', '/docs'):
+            body = self.nav(current_path=route)
+            self.assertEqual(body.count('近 24 小时有 NFS 写入异常'),1)
+            self.assertLess(body.index('</header>'),body.index('WRITE 超时 0 次、错误 2 次'))
+            self.assertIn('COMMIT 超时 12 次',body)
+            self.assertNotIn('/private',body)
+            self.assertNotIn('暂停派发',body)
+        recent.update(WRITE=[0,2,NOW-86400], COMMIT=[1,0,NOW+12])
+        self.assertNotIn('NFS 写入异常',self.nav())
 
     def test_healthy_legacy_samples_are_silent(self):
         for node, key, hours in [(A, 'system', 60.0), (B, 'shared', 60.8)]:

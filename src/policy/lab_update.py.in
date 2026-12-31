@@ -198,6 +198,8 @@ def candidates(body, nodes, mps_nodes, preview):
 
 
 def resource_plan(row, opts, body, signature, old, allowed, secret):
+    if body.get('cpu_only') or ';LAB_CPU_ONLY=1;' in row['tag']:
+        raise Refused('GPU placement updates are unavailable for CPU-only jobs')
     now = int(time.time())
     tag = dict(kv.split('=', 1) for kv in row['tag'].split(';') if kv)
     vram = opts.vram if opts.vram is not None else int(tag['LAB_VRAM'])

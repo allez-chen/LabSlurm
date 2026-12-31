@@ -43,12 +43,30 @@ ERRORS = {
     'error': '未分类异常',
     'failed': '步骤返回非零',
 }
+# Keep STAGES and ERRORS stable for running collectors which retain open
+# descriptors. More specific codes use the cgroup-checked audit channel.
+ROUTE_ERRORS = {
+    'storage': '共享存储节点健康检查或 NFS 探测未通过',
+    'resolve': '无法解析实际存储路径，请检查上级目录和符号链接',
+    'mount': '共享存储挂载缺失或类型不符',
+    'endpoint': '共享存储服务端与预期不符',
+    'pool': '没有满足写入权限和空间要求的输出池',
+}
 SOCK = '/run/lab-failure-collector.sock'
 
 
 def failure(e):
     import errno
 
+    # Only fixed codes cross the collector socket. Never include a path or
+    # exception text, even when the output file cannot be opened.
+    kind = getattr(e, 'launch_error', None)
+    if isinstance(kind, str) and kind in ROUTE_ERRORS:
+        if kind in ('resolve', 'pool') and isinstance(e.__cause__, OSError):
+            cause = failure(e.__cause__)
+            if cause != 'error':
+                return cause
+        return kind
     k = getattr(e, 'errno', None)
     if k in (errno.ENOENT, errno.ENOTDIR):
         return 'missing'
@@ -69,6 +87,8 @@ def failure(e):
 
 def mark(stage, kind='ok'):
     try:
+        if stage in ('route', 'storage') and kind in ROUTE_ERRORS:
+            kind = 'reject'
         job = os.environ.get('SLURM_JOB_ID', '')
         if not re.fullmatch('[1-9][0-9]{0,8}', job) or stage not in STAGES or kind not in ERRORS:
             return

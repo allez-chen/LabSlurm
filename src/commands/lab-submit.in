@@ -197,24 +197,23 @@ def prepare_access(cmd, mps_env, out_dirs_abs):
 
 def main():
     p = argparse.ArgumentParser(
-        description="Queue-first Slurm GPU submitter with cross-user shared MPS and single-node multi-GPU support"
+        description="Queue-first Slurm submission for managed CPU, shared GPU and single-node multi-GPU jobs"
     )
+    p.add_argument("--cpu-only", action="store_true",
+                   help="CPU-only evaluation or preprocessing. No GPU reservation, GPU access or MPS.")
     p.add_argument(
         "--vram",
         type=int,
-        default=12,
         help="Per-GPU VRAM budget in GiB including user margin (default 12, max 192). 4 GiB slices per shared device, rounded up independently.",
     )
     p.add_argument(
         "--gpus",
         type=int,
-        default=1,
         help="Distinct GPUs on one node. --vram is per GPU. Multi-GPU uses equal CUDA shares, MPS off. Use --exclusive-gpu for full devices.",
     )
     p.add_argument(
         "--compute",
         choices=["auto", "light", "normal", "heavy"],
-        default="auto",
         help="auto (default) requests VRAM shards and uses predicted co-location impact. Manual light and normal size shards by VRAM. heavy uses max(VRAM shards, compute shards) and may take a whole GPU.",
     )
     p.add_argument(
@@ -230,7 +229,6 @@ def main():
     p.add_argument(
         "--type",
         choices=["C", "CG"],
-        default="C",
         help="C (default): CUDA or non-rendering IsaacLab, even if nvidia-smi shows C+G. Use --dry-run to verify shared_MPS=ON. CG: active camera, video, GUI or RTX rendering only (no MPS). Check config even with --headless.",
     )
     p.add_argument("--qos", default=None, help=argparse.SUPPRESS)
@@ -294,6 +292,16 @@ def main():
         '--strict', dest='strict_node', choices=sorted(NODE_META), help='Strict node, same as -w'
     )
     args = p.parse_args()
+    if args.cpu_only:
+        if (any(v is not None for v in (args.gpus, args.vram, args.compute, args.type))
+                or args.exclusive_gpu or args.check_nccl or args.prefer):
+            p.error("--cpu-only cannot use GPU options or --prefer. Use Auto or --strict NODE.")
+        args.gpus, args.vram, args.type, args.no_mps = 0, 0, 'CPU', True
+    else:
+        args.gpus = 1 if args.gpus is None else args.gpus
+        args.vram = 12 if args.vram is None else args.vram
+        args.type = args.type or 'C'
+    args.compute = args.compute or 'auto'
     print(
         '[lab-submit] Training: check progress reporting before every run. Verify delivery after start: /opt/lab-slurm/bin/lab-progress --status JOB_ID (expect advancing). '
         'See http://@@VIP@@/llms.txt',
@@ -308,7 +316,7 @@ def main():
         print('[lab-submit] Estimate only; the hard limit stays at 7 days.')
         args.time = '7-00:00:00'
 
-    if not 1 <= args.gpus <= MAX_GPUS:
+    if not args.cpu_only and not 1 <= args.gpus <= MAX_GPUS:
         p.error(f"--gpus must be between 1 and {MAX_GPUS}")
     if args.check_nccl and args.gpus < 2:
         p.error("--check-nccl needs at least two GPUs")
@@ -323,7 +331,7 @@ def main():
     if not cpu_auto and not re.fullmatch('[1-9][0-9]{0,2}', args.cpus):
         p.error("--cpus expects auto or a positive integer")
     args.cpus = max(2, 2 * args.gpus) if cpu_auto else int(args.cpus)
-    if args.vram < 1 or not 1 <= args.cpus <= MAX_CPUS:
+    if (not args.cpu_only and args.vram < 1) or not 1 <= args.cpus <= MAX_CPUS:
         p.error(f"VRAM must be >= 1 GiB and CPUs must be in 1..{MAX_CPUS}")
     cmd = args.cmd
     if cmd and cmd[0] == "--":
@@ -364,7 +372,7 @@ def main():
     auto_ram = args.mem.strip().lower() == "auto"
     if auto_ram:
         cold_ram = max(lab_auto.COLD_GIB, 4 * args.gpus)
-        args.mem = f"{12 * args.gpus}G" if args.strict_mem else f"{cold_ram}G"
+        args.mem = f"{12 * max(1, args.gpus)}G" if args.strict_mem else f"{cold_ram}G"
     try:
         args.mem = lab_request.normalize(args.mem)
         req_mem_gb = parse_mem_gb(args.mem)
@@ -379,7 +387,7 @@ def main():
     cpu_key = lab_auto.fingerprint(primary_user, cmd, os.getcwd(), args.vram, 0, args.type, args.no_mps, args.gpus)
     if cpu_auto:
         suggested, hist = lab_cpu.suggestion(index, cpu_key)
-        args.cpus = max(suggested, 2 * args.gpus)
+        args.cpus = max(suggested, 2 * max(1, args.gpus))
         if args.nodelist:
             args.cpus = min(args.cpus, NODE_META[args.nodelist]["max_cpus"])
         print(
@@ -431,7 +439,7 @@ def main():
 
     req_compute = 0 if auto_compute else COMPUTE_REQ_UNITS[args.compute]
     allocations = {
-        n: compute_allocation_for_node(
+        n: ('none', False, 0, 0, 0, 'cpu') if args.cpu_only else compute_allocation_for_node(
             NODE_META[n], args.vram, args.exclusive_gpu, req_compute, args.compute, args.gpus
         )
         for n in eligible_nodes
@@ -512,7 +520,7 @@ def main():
         )
         preferred = ''
     widths = {n: allocations[n][4] for n in target_nodes}
-    full_nodes = [n for n in target_nodes if not allocations[n][1]]
+    full_nodes = [n for n in target_nodes if not args.cpu_only and not allocations[n][1]]
     whole = len(full_nodes) == len(target_nodes)
     use_mps = want_mps and not whole
     if args.forward_ml_auth and use_mps:
@@ -529,6 +537,8 @@ def main():
     )
     if args.gpus > 1:
         plan['gpus'] = args.gpus
+    if args.cpu_only:
+        plan, gres = None, 'none'
     whole_label = f'{args.gpus}x whole' if args.gpus > 1 else 'whole'
     print(
         '[lab-submit] Placement:',
@@ -538,7 +548,7 @@ def main():
             else f'Prefer {preferred} {plan["wait"]}s' if preferred else 'Auto'
         ),
         '| candidates:',
-        ', '.join(n + '=' + (whole_label if n in full_nodes else f'{args.gpus} x {w} shards' if args.gpus > 1 else f'{w} shards') for n, w in widths.items()),
+        ', '.join(n + '=' + ('CPU only' if args.cpu_only else whole_label if n in full_nodes else f'{args.gpus} x {w} shards' if args.gpus > 1 else f'{w} shards') for n, w in widths.items()),
     )
     mps_label = ("ON (shared only)" if full_nodes else "ON") if use_mps else "OFF"
     if full_nodes:
@@ -565,7 +575,7 @@ def main():
                 )
     if auto_compute or auto_ram:
         mode = (
-            "auto (VRAM shards, throughput-based placement)"
+            "CPU only (no GPU)" if args.cpu_only else "auto (VRAM shards, throughput-based placement)"
             if auto_compute
             else "manual:" + args.compute
         )
@@ -673,7 +683,7 @@ def main():
     inner_cmd = (["env"] + mps_env + ["/opt/lab-slurm/bin/lab-shared-mps"] + cmd) if use_mps else cmd
     exec_cmd = pool_prefix + inner_cmd
     broker_req = {
-        "placement": plan,
+        **({"cpu_only": True, "gpus": 0} if args.cpu_only else {"placement": plan}),
         "nodes": target_nodes,
         "node": target_nodes[0],
         "partition": part_arg,

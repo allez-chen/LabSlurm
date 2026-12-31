@@ -114,6 +114,8 @@ def unwrap(cmd):
 def apply_edit(payload, token, j, node, secret, signature):
     if not token.startswith(PREFIX):
         return
+    if payload.get('cpu_only'):
+        raise Refused('Cannot attach GPU placement to a CPU-only job')
     record = decode(secret, token, j)
     if not hmac.compare_digest(signature, record['signature']) or node not in record['targets']:
         raise Refused('Execution payload or node mismatch')

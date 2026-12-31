@@ -67,6 +67,18 @@ class Sampling(unittest.TestCase):
         ]:
             self.assertEqual(cpu.retry_delay(row, reason, gen, 1900, kind)['after'], 1960)
 
+    def test_affinity_backoff_survives_thread_churn(self):
+        row = {}
+        now = 2000
+        for generation, delay in enumerate((60, 120, 240, 480, 900, 900)):
+            row = cpu.retry_delay(row, 'affinity did not follow', generation, now,
+                                  'shared' if generation % 2 else 'borrow')
+            self.assertEqual(row['after'], now + delay)
+            now += delay
+        for op, t in [('return', now), ('borrow', now+1801), ('shared', 1)]:
+            other = cpu.retry_delay(row, 'affinity did not follow', 10, t, op)
+            self.assertEqual(other['after'], t + 60)
+
     def test_resize_counts_and_fresh_generation(self):
         a = cpu.Agent.__new__(cpu.Agent)
         a.apply = True
@@ -96,7 +108,8 @@ class Sampling(unittest.TestCase):
             self.assertEqual(r['ids'], [0, 1])
             gen.return_value = 5
             write.side_effect = None
-            self.assertTrue(resize(165))
+            self.assertFalse(resize(165))
+            self.assertTrue(resize(190))
             self.assertEqual(r['resizes'], dict(attempts=3, rollbacks=2, expand=1))
 
     def test_real_slot_layout(self):

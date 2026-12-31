@@ -33,6 +33,29 @@ def launches_mps(cmd):
     return i < len(cmd) and cmd[i] == '/opt/lab-slurm/bin/lab-shared-mps'
 
 
+def cpu_isolated(env, devices=Path('/dev')):
+    """Verify Slurm device confinement as the target user before exec."""
+    if os.geteuid() == 0 or any(env.get(k) for k in ('SLURM_JOB_GPUS', 'SLURM_STEP_GPUS')):
+        return False
+    # An empty CUDA_VISIBLE_DEVICES is only a hint. Refuse launch if any
+    # physical adapter can actually be opened with these credentials.
+    for dev in devices.iterdir():
+        if not re.fullmatch(r'nvidia[0-9]+', dev.name):
+            continue
+        try:
+            fd = os.open(dev, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOFOLLOW)
+        except PermissionError:
+            continue
+        except OSError:
+            return False
+        os.close(fd)
+        return False
+    env.update(CUDA_VISIBLE_DEVICES='', NVIDIA_VISIBLE_DEVICES='void')
+    for name in ('CUDA_MPS_PIPE_DIRECTORY', 'CUDA_MPS_LOG_DIRECTORY', 'GPU_DEVICE_ORDINAL'):
+        env.pop(name, None)
+    return True
+
+
 def main():
     global phase
     import lab_route as route
@@ -212,7 +235,10 @@ def main():
         if not gate.drain.node_ready(local_node):
             sys.exit("LabSlurm: local health unavailable at launch. Training not started.")
         phase = 'storage'
-        gate.verify_routes(routed, local_node)
+        try:
+            gate.verify_routes(routed, local_node)
+        except (gate.StorageUnavailable, OSError, ValueError) as e:
+            abort(phase, e, 126, pw)
     if cmd[:2] == ['/opt/lab-slurm/bin/lab-pool-exec', '--out-dir']:
         # Older queued payloads did not carry a routing mode.
         cmd.insert(1, '--explicit-only')
@@ -230,7 +256,7 @@ def main():
                 cmd, path, primary_user, local_node, job_id, restored, expand,
                 instance=instance, routed=routed, shared_home=shared_home
             )
-        except (ValueError, OSError) as e:
+        except (ValueError, OSError, gate.StorageUnavailable) as e:
             abort(phase, e, 126, pw)
     try:
         if req.get('v') == 2:
@@ -243,7 +269,7 @@ def main():
         os.dup2(fd, 2)
         if fd > 2:
             os.close(fd)
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, gate.StorageUnavailable) as e:
         abort(phase, e, 126, pw)
     # Nothing from the submitter's environment is used while privileged.
     # Observation is optional; never delay exec for a missing collector.
@@ -284,6 +310,12 @@ def main():
         except OSError as exc:
             print('[lab-cache] local defaults unavailable:', type(exc).__name__, file=sys.stderr)
     count = req.get('gpu_count', 1)
+    if req.get('cpu_only') or count == 0:
+        phase = 'command'
+        if req.get('cpu_only') is not True or count != 0 or mps or not cpu_isolated(os.environ):
+            mark(phase, 'mapping')
+            print('[lab-cpu] GPU isolation unavailable. Command not started.', file=sys.stderr)
+            sys.exit(126)
     if count > 1:
         phase = 'multigpu'
         import lab_launch_trace
@@ -307,13 +339,16 @@ def main():
 
 
 def abort(stage, exc, code, pw=None):
-    mark(phase, trace.failure(exc) if trace and isinstance(exc, Exception) else 'reject')
+    reason = trace.failure(exc) if trace and isinstance(exc, Exception) else 'reject'
+    mark(stage, reason)
     import syslog
 
     job = os.environ.get('SLURM_JOB_ID', '0')
     msg = f'[lab-dispatch] job={job} {stage}: {exc}'
     print(msg, file=sys.stderr, flush=True)
     kind = 'env' if isinstance(exc, (FileNotFoundError, NotADirectoryError)) else 'access'
+    if stage in ('route', 'storage'):
+        kind = reason
     syslog.openlog('lab-dispatch-status', syslog.LOG_PID, syslog.LOG_AUTHPRIV)
     syslog.syslog(syslog.LOG_ERR, f'job={job} stage={stage} class={kind}')
     if pw is not None and job.isdigit() and os.geteuid() == pw.pw_uid:

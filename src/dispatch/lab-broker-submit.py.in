@@ -416,12 +416,25 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
         return 1
 
     gres_s = str(req.get("gres", "")).strip()
-    if not re.fullmatch(r"(?:gpu:(?:[1-9]|1[0-6])|shard:[1-9][0-9]{0,2})", gres_s):
+    cpu_only = req.get('cpu_only', False)
+    if type(cpu_only) is not bool:
+        return 1
+    if cpu_only:
+        if (gres_s != 'none' or req.get('gpus') != 0 or req.get('vram_gib') != 0
+                or req.get('use_mps') is not False or req.get('check_nccl') is not False
+                or req.get('auto_compute') is not True or not req.get('profile_key')
+                or req.get('sched_mode') not in ('auto', 'pin')
+                or (req.get('sched_mode') == 'pin' and len(req_nodes) != 1)
+                or any(field in req for field in ('placement','compute_tier','exclusive_gpu'))
+                or '/opt/lab-slurm/bin/lab-shared-mps' in cmd):
+            sys.stderr.write("CPU-only submission contains inconsistent GPU options.\n")
+            return 1
+    elif not re.fullmatch(r"(?:gpu:(?:[1-9]|1[0-6])|shard:[1-9][0-9]{0,2})", gres_s):
         sys.stderr.write(f"lab-submit-broker: invalid gres {gres_s!r}\n")
         return 1
     gpus_i = int(gres_s.split(":", 1)[1]) if gres_s.startswith("gpu:") else 1
     declared = req.get("gpus", gpus_i)
-    if (type(declared) is not int or not 1 <= declared <= 16
+    if (type(declared) is not int or (not cpu_only and not 1 <= declared <= 16)
             or (gres_s.startswith("gpu:") and declared != gpus_i)
             or (declared > 1 and (not isinstance(req.get("placement"),dict)
                                   or req["placement"].get("gpus") != declared))):
@@ -440,6 +453,11 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
     if not (1 <= cpus_i <= MAX_CPUS):
         sys.stderr.write(f"lab-submit-broker: cpus out of range (1..{MAX_CPUS})\n")
         return 1
+    if cpu_only:
+        import lab_plan
+        if any(cpus_i > lab_plan.HARDWARE[n][3] for n in req_nodes):
+            sys.stderr.write("CPU request exceeds node capacity.\n")
+            return 1
 
     try:
         mem_s = lab_request.normalize(req.get("mem", "12G"), req_nodes)
@@ -502,6 +520,7 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
         "storage_paths": req.get("storage_paths", []),
         "exclusive_gpu": bool((req.get("placement") or {}).get("exclusive", bool(gres_s.startswith("gpu:")))),
         "gpu_count": gpus_i,
+        "cpu_only": cpu_only,
         "multi_widths": (req["placement"]["widths"] if gpus_i > 1 and gres_s.startswith("shard:") else {}),
         "check_nccl": req.get('check_nccl') is True and gpus_i > 1,
         "cpu_auto": cpu_auto,
@@ -596,6 +615,8 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
         sys.stderr.write("Invalid dispatch metadata\n")
         return 1
     mps_tag = f"LAB_MPS={int(use_mps_b)};LAB_VRAM={vram};"
+    if cpu_only:
+        mps_tag = 'LAB_CPU_ONLY=1;LAB_MPS=0;'
     if gpus_i > 1:
         mps_tag += f"LAB_GPUS={gpus_i};"
     if not automatic:
@@ -645,7 +666,7 @@ def _execute_request(origin_node, caller_user, caller_uid, argv, stdin_text, aud
     sb += [
         "-J",
         raw_jn,
-        f"--gres={gres_s}",
+        *([] if cpu_only else [f"--gres={gres_s}"]),
         f"--cpus-per-task={cpus_i}",
         f"--mem={mem_s}",
         f"--time={tlim_s}",

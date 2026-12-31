@@ -248,7 +248,14 @@ def _evidence():
                     if actor and actor == e.get('local_user') and _RE_ACTOR.fullmatch(actor):
                         result.append([j, ts_i, f"cli:{e['tool']}:{actor}:{uid}"])
                 result.append([j, ts_i, e['tool']])
-            if layer == 'step' and e.get('launch_class') in ('env', 'access', 'oom'):
+            if layer == 'step' and e.get('stage') in ('storage', 'route'):
+                from lab_launch_trace import ERRORS, ROUTE_ERRORS
+                reason = e.get('launch_class')
+                if reason == 'env':
+                    reason = 'missing'
+                if isinstance(reason, str) and (reason in ROUTE_ERRORS or reason in ERRORS and reason != 'ok'):
+                    result.append([j, ts_i, 'launch:' + e['stage'] + ':' + reason])
+            elif layer == 'step' and e.get('launch_class') in ('env', 'access', 'oom'):
                 result.append([j, ts_i, e['launch_class']])
     if lab_retry_view is not None:
         try:
@@ -304,7 +311,7 @@ def read_ledger():
 
 
 def launch_detail(x, events):
-    from lab_launch_trace import STAGES, ERRORS
+    from lab_launch_trace import STAGES, ERRORS, ROUTE_ERRORS
 
     start = x.get('start')
     end = x.get('end')
@@ -315,13 +322,17 @@ def launch_detail(x, events):
         if node != x['node'] or not start <= at <= end + 2:
             continue
         m = _RE_LAUNCH.fullmatch(kind)
-        if m and m[1] in STAGES and m[2] in ERRORS:
-            rows.append((at, m[1], m[2]))
+        if m and m[1] in STAGES:
+            if m[1] in ('route', 'storage') and m[2] in ROUTE_ERRORS:
+                rows.append((at, True, m[1], m[2]))
+            elif m[2] in ERRORS:
+                rows.append((at, False, m[1], m[2]))
     if not rows:
         return
-    at, stage, reason = max(rows)
+    at, detailed, stage, reason = max(rows)
     if reason != 'ok' and abs(end - at) <= 5:
-        return STAGES[stage] + '失败', 'err', ERRORS[reason] + '（启动阶段记录）'
+        message = (ROUTE_ERRORS if detailed else ERRORS)[reason]
+        return STAGES[stage] + '失败', 'err', message + '（启动阶段记录）'
     if x['elapsed'] <= 60:
         return '快速失败', 'err', '最后记录的阶段为' + STAGES[stage] + '，具体原因未确认'
 

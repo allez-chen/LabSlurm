@@ -8,7 +8,7 @@ import lab_drain
 from lab_ram import gpu_holds
 from lab_auto import signature
 from lab_gpu_admit import blocked as legacy_blocked
-from lab_slurm_gres import query_slurm_gres_allocations
+from lab_slurm_gres import query_slurm_gres_allocations, cpu_only
 
 NODES = @@NODE_NAMES@@
 BASE = Path('/run/lab-dispatch')
@@ -415,12 +415,15 @@ def main():
     alloc = query_slurm_gres_allocations(timeout=3)
     if not alloc:
         # Distinguish an empty cluster from a broken accounting RPC.
-        if subprocess.check_output(
-            ['/opt/lab-slurm/25.11.9/bin/squeue', '-h', '-t', 'R,ST,S,CG,CF', '-o', '%b'],
+        active = subprocess.check_output(
+            ['/opt/lab-slurm/25.11.9/bin/squeue', '-h', '-t', 'R,ST,S,CG,CF', '-o', '%U|%b|%k'],
             text=True,
             timeout=3,
-        ).strip():
-            raise RuntimeError('allocation map missing')
+        )
+        for line in active.splitlines():
+            fields = line.split('|', 2)
+            if len(fields) != 3 or not cpu_only(*fields):
+                raise RuntimeError('allocation map missing')
     commits = commitments()
     now = int(time.time())
     for n in NODES:

@@ -6,6 +6,7 @@ from pathlib import Path
 NODES = @@NODE_NAMES@@
 PRIVATE = Path('/run/lab-private-ram')
 ROOT = Path('/run/lab-idle')
+AUTO = Path('/var/lib/lab-auto')
 WEB = 900
 MAIL = 1800
 GAP = 45
@@ -14,6 +15,7 @@ LABEL = {
     'start': '尚未检测到 GPU 进程',
     'low': '显存已占用，整卡计算活跃度低',
     'quiet': '计算和读写活动低',
+    'stall': '疑似停滞，请复核作业进度',
     'startup_nfs': '启动阶段反复观察到线程等待 NFS',
     'startup_io': '启动阶段 I/O 等待压力较高',
     'nfs': '持续等待 NFS 存储',
@@ -54,7 +56,7 @@ def io_pressure(path):
         return None
 
 
-def observe(groups):
+def observe(groups, clients=None):
     # Only the root probe sees process metadata. No task paths are exported.
     stop = time.monotonic() + 0.45
     result = {}
@@ -70,7 +72,9 @@ def observe(groups):
                 pids.update(int(v) for v in f.read_text().split() if int(v) > 0)
             if not pids or len(pids) > 256:
                 continue
-            cpu = io = 0
+            cpu = io = writes = 0
+            main = None
+            gpu_pids = (clients or {}).get(jid, ())
             nfs = False
             budget = [512]
             count = 0
@@ -87,13 +91,21 @@ def observe(groups):
                     usage = dict(l.split(': ') for l in (p / 'io').read_text().splitlines())
                     cpu += int(fields[11]) + int(fields[12])
                     io += int(usage['rchar']) + int(usage['wchar'])
+                    writes += int(usage['wchar'])
+                    if len(gpu_pids) == 1 and pid in gpu_pids:
+                        # /proc/PID/stat includes other threads. Use the leader
+                        # of the identified client and verify its start time.
+                        task = (p / 'task' / str(pid) / 'stat').read_text().rsplit(')', 1)[1].split()
+                        if task[19] == fields[19]:
+                            main = [pid, int(task[19]), (int(task[11]) + int(task[12])) / ticks]
                     count += 1
                     if not nfs:
                         nfs = thread_wait(p, wait_stop, budget)
                 except (FileNotFoundError, ProcessLookupError):
                     pass
             if count:
-                result[jid] = [path.stat().st_ino, cpu / ticks, io, nfs, io_pressure(path)]
+                result[jid] = [path.stat().st_ino, cpu / ticks, io, nfs, io_pressure(path),
+                               main, writes, time.monotonic()]
         except (OSError, IndexError, ValueError, KeyError):
             continue
     return result
@@ -125,7 +137,7 @@ def running():
     return rows
 
 
-def transition(prev, ts, identity, metrics, cards):
+def transition(prev, ts, identity, metrics, cards, progress=None):
     inode, cpu, io, nfs = metrics[:4]
     pressure = metrics[4] if len(metrics) > 4 else None
     if prev.get('key') != identity or not 0 <= ts - prev.get('ts', 0) <= GAP:
@@ -138,9 +150,19 @@ def transition(prev, ts, identity, metrics, cards):
     context = any(pids for util, pids in cards)
     low = all(0 <= util < 3 for util, pids in cards)
     mem = sum(sum(pids) for util, pids in cards)
+    # All new fields are optional during a rolling upgrade. A missing receipt
+    # or ambiguous client can never be evidence that a job stopped advancing.
+    if progress:
+        curr['point'] = progress[-1]
+    advancing = (progress and len(progress) >= 2 and progress[-1][1] > progress[-2][1]
+                 and -GAP <= ts - progress[-1][0] <= 120)
+    if not context and advancing and dt > 0 and cpu - prev['cpu'] >= dt * 0.2:
+        curr['cpu_phase'] = True
     # With multiple clients, busy cards cannot establish per-job idleness.
     reason = ''
-    if not context:
+    if advancing:
+        pass
+    elif not context:
         reason = 'start'
     elif low and mem > 2048:
         reason = 'low'
@@ -150,6 +172,20 @@ def transition(prev, ts, identity, metrics, cards):
     old = prev.get('pressure')
     stalled = (dt > 0 and old is not None and pressure is not None
                and 0.20 <= (pressure - old) / (dt * 1000000) <= 1.05)
+    if (context and mem > 2048 and len(metrics) >= 8 and metrics[5]
+            and progress and progress[-1][1] < progress[-1][2] and not nfs and not stalled):
+        main, writes, clock = metrics[5:8]
+        curr.update(main=main, writes=writes, clock=clock, mem=mem)
+        elapsed = clock - prev.get('clock', clock)
+        if (0 < elapsed <= GAP and prev.get('point') == curr['point']
+                and prev.get('main', [])[:2] == main[:2]
+                and 0.80 <= (main[2]-prev['main'][2])/elapsed <= 1.10
+                and 0 <= writes-prev['writes'] <= 1024*elapsed
+                and abs(mem-prev.get('anchor', prev['mem'])) <= 64):
+            curr['anchor'] = prev.get('anchor', prev['mem'])
+            curr['watch'] = prev.get('watch', prev['ts'])
+            if ts - curr['watch'] >= WEB and ts - progress[-1][0] >= WEB:
+                reason = 'stall'
     # A busy neighbour masks low card utilization. The early warning only
     # claims observed waits, never absence of progress or individual GPU load.
     if nfs and (not context or low):
@@ -166,15 +202,20 @@ def transition(prev, ts, identity, metrics, cards):
             return curr
     if 'nfs_since' in curr and ts - curr['nfs_since'] >= 300:
         reason = 'nfs'
-    if prev.get('reason', '').startswith('startup_'):
-        prev = {}
     if reason:
         curr['reason'] = reason
-        curr['since'] = prev.get('since', curr.get('nfs_since', ts) if reason == 'nfs' else ts)
+        if reason == 'stall':
+            curr['since'] = curr['watch']
+        elif reason == 'nfs':
+            curr['since'] = curr['nfs_since']
+        else:
+            curr['since'] = prev['since'] if prev.get('reason') == reason else ts
     return curr
 
 
-def calculate(queue, alloc, old, now, private=PRIVATE):
+def calculate(queue, alloc, old, now, private=PRIVATE, tracked=None):
+    from lab_forecast import merge_points
+
     positions = collections.defaultdict(list)
     for (node, idx), slot in alloc.items():
         for job in slot.get('user_jobs', []):
@@ -201,8 +242,13 @@ def calculate(queue, alloc, old, now, private=PRIVATE):
                     if not 0 <= util <= 100:
                         raise ValueError()
                     cards.append((util, [v for k, v in pids if k == j]))
-                out[j] = transition(old.get(j, {}), ts, key, metrics, cards)
-            except (KeyError, ValueError, TypeError, IndexError):
+                saved = (tracked or {}).get(j, {})
+                prior = (saved.get('points', []) if (saved.get('node'), saved.get('start')) == (n, start)
+                         else [])
+                fresh = packet.get('items', {}).get('_progress', {}).get(j, [])
+                points = merge_points(prior, fresh, start, now)
+                out[j] = transition(old.get(j, {}), ts, key, metrics, cards, points)
+            except (KeyError, ValueError, TypeError, IndexError, AttributeError):
                 continue
     return out
 
@@ -213,7 +259,11 @@ def sample(groups, node):
     if not d.get('probe_ok') or not d.get('apps_query_ok') or not -2 <= time.time() - ts <= 25:
         return {}
     gpu = {}
+    clients = collections.defaultdict(set)
     for g in d['gpus']:
+        for p in g['slurm_pids']:
+            if p.get('job_id') and p.get('pid'):
+                clients[str(p['job_id'])].add(int(p['pid']))
         gpu[str(g['slurm_idx'])] = [
             g['util_gpu'],
             [
@@ -222,7 +272,7 @@ def sample(groups, node):
                 if p.get('job_id') and p.get('pid')
             ],
         ]
-    return dict(ts=ts, valid=bool(gpu), gpu=gpu, jobs=observe(groups))
+    return dict(ts=ts, valid=bool(gpu), gpu=gpu, jobs=observe(groups, clients))
 
 
 def alerts(rows=None, now=None):
@@ -240,7 +290,7 @@ def badge(j, rows):
         return ''
     jid = str(j['id'])
     r = rows.get(jid)
-    if not r or not jid.isdigit():
+    if not r or not jid.isdigit() or r.get('reason') == 'stall':
         return ''
     try:
         begin = int(datetime.datetime.fromisoformat(j['started']).timestamp())
@@ -255,13 +305,39 @@ def badge(j, rows):
     return f'<span class="td-sub" style="display:block;color:{color}">#{jid} · {label} · {duration}</span>'
 
 
+def missing_clients(jobs, now):
+    """Public display only. No progress values or private diagnostics."""
+    rows = read(ROOT / 'state.json')
+    phases = {}
+    for job in jobs:
+        try:
+            if job['state'] != 'R':
+                continue
+            j = str(job['id'])
+            start = int(datetime.datetime.fromisoformat(job['started']).timestamp())
+            row = rows.get(j, {})
+            if (row.get('key', [])[:2] == [job['node'], start] and -3 <= now-row['ts'] <= GAP
+                    and row.get('cpu_phase')):
+                phases[j] = 'cpu_phase'
+            elif now - start >= WEB:
+                phases[j] = 'no_client'
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            continue
+    return phases
+
+
 def poll():
     sys.path.insert(0, '/opt/lab-slurm/bin')
     from lab_slurm_gres import query_slurm_gres_allocations
 
     path = ROOT / 'state.json'
     now = int(time.time())
-    state = calculate(running(), query_slurm_gres_allocations(timeout=4), read(path), now)
+    # The points file changes only on progress. The forecast heartbeat proves
+    # the controller is still collecting receipts for this observation.
+    heartbeat = read(AUTO / 'forecast.json').get('ts')
+    tracked = (read(AUTO / 'eta-progress.json') if type(heartbeat) in (int, float)
+               and -3 <= now-heartbeat <= 90 else {})
+    state = calculate(running(), query_slurm_gres_allocations(timeout=4), read(path), now, tracked=tracked)
     with tempfile.NamedTemporaryFile(mode='w', dir=ROOT, delete=False) as f:
         json.dump(state, f, separators=(',', ':'))
         os.fchmod(f.fileno(), 0o640)

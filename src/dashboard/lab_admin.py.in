@@ -12,7 +12,7 @@ import threading
 import time
 from urllib.parse import quote
 
-from lab_metrics import nfs_sample_valid
+from lab_metrics import nfs_sample_valid, nfs_recent
 
 ROUTE = "/admin"
 TABS = ("overview", "nodes", "jobs", "accounts", "system")
@@ -867,15 +867,13 @@ def _render_overview_tab(
         if not nfs_sample_valid(report, now):
             findings.append(('warn', f'{n} NFS 写入计数不完整',
                              '核对挂载类型、WRITE 和 COMMIT 计数以及采样时间。', ''))
-        clients = report.get('nfs') if isinstance(report, dict) else None
-        for client in clients.values() if isinstance(clients, dict) else ():
-            if not isinstance(client, dict):
+        for op, (timeouts, errors, last) in nfs_recent(report, now).items():
+            if not last:
                 continue
-            for op in ('WRITE','COMMIT'):
-                diff = client.get(op+'_delta')
-                if isinstance(diff,list) and len(diff)==3 and (diff[1] or diff[2]):
-                    findings.append(('err', f'{n} NFS {op} 异常',
-                                     f'本轮超时 {diff[1]}，写错误 {diff[2]}。核对目标盘和数据完整性。',''))
+            when = time.strftime('%m-%d %H:%M:%S', time.localtime(last))
+            findings.append(('err' if errors else 'warn', f'{n} NFS {op} 异常',
+                             f'近 24 小时观测到超时 {timeouts} 次，错误 {errors} 次，最近一次 {when}。'
+                             '请核对目标盘和数据完整性。',''))
     if st.get("queue_error"):
         findings.append(("err", "Slurm 队列查询异常", "squeue 返回错误，请检查本机 slurmctld 服务与 MUNGE 认证状态。", ""))
     for n in down_nodes:

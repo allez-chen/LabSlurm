@@ -233,7 +233,7 @@ def _owned(sess, x, meta, bindings, states, billing):
 
 def _alert(x, group, title, text, kind='warn'):
     j = x['j']
-    if group.startswith(('ram', 'gpu')):
+    if group.startswith(('ram', 'gpu', 'activity')):
         href, cta = '/jobs?mine=1#job-' + j, '查看作业'
     else:
         href, cta = '/account?job=' + j + '#job-history', '查看记录'
@@ -360,6 +360,21 @@ def _vram(x, meta, widths, now):
         )
 
 
+def _activity(x, rows):
+    r = rows.get(x['j'])
+    if (not r or r.get('reason') != 'stall'
+            or r.get('key', [])[:2] != [x['node'], x['start']]
+            or r['key'][3:5] != [x['uid'], x['acct']]):
+        return None
+    age = (r['ts'] - r['since']) // 60
+    item = _alert(x, 'activity-stall', '疑似停滞，请复核进度',
+                  f'连续 {age} 分钟未见进度增加，GPU 客户端主线程持续忙碌，'
+                  '显存平稳且写入很少。请核对训练或评估是否正常，系统不会自动停止作业。')
+    # Dismissing this episode must not hide a later one after recovery.
+    item['id'] += '-' + str(r['since'])
+    return item
+
+
 def _build(sess, api):
     if not sess or not sess.get('is_personal'):
         return []
@@ -384,6 +399,7 @@ def _build(sess, api):
     widths = api['get_shards_per_gpu_map']()
     ram = {}
     history = {}
+    activity = api['lab_idle'].alerts() if 'lab_idle' in api else {}
     for x in snap.get('rows', {}).values():
         try:
             key = _key(x['j'], x['uid'], x['acct'], x['sub'], x['start'], x['node'], x['restart'])
@@ -398,6 +414,7 @@ def _build(sess, api):
                     except (OSError, ValueError):
                         ram[n] = {}
                 for fn, args in (
+                    (_activity, (x, activity)),
                     (_memory, (x, meta, ram[n], now, api)),
                     (_vram, (x, meta, widths, now)),
                 ):

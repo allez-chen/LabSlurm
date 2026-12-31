@@ -8,6 +8,16 @@ import lab_hold
 
 SLURM_BIN_DEFAULT = "/opt/lab-slurm/25.11.9/bin"
 _ACTIVE_STATES = frozenset(("RUNNING", "COMPLETING", "STOPPED", "SUSPENDED", "CONFIGURING"))
+_CPU_TAG = re.compile(
+    r'LAB_OWNER=[a-zA-Z0-9._-]+;LAB_TARGET=[a-zA-Z0-9._-]+;LAB_MODE=(?:pin|auto);'
+    r'LAB_CPU_ONLY=1;LAB_MPS=0;LAB_AUTO=1;LAB_KEY=[0-9a-f]{32};(?:LAB_RAM=E[12];)?'
+)
+
+
+def cpu_only(uid, gres, tag):
+    """Require the broker identity, exact CPU mode and Slurm's empty %b."""
+    return (str(uid) == lab_hold.DISPATCH and gres in ('N/A', '(null)', '')
+            and bool(_CPU_TAG.fullmatch(tag or '')))
 
 _RE_JOB_SPLIT = re.compile(r"\n(?=JobId=)")
 _RE_JOB_ID = re.compile(r"\bJobId=(\d+)")

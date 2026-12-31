@@ -140,7 +140,8 @@ def queue_snapshot():
         )
         if not j.isdigit():
             continue
-        if st == "PD":
+        cpu_job = ';LAB_CPU_ONLY=1;' in tag
+        if st == "PD" and not cpu_job:
             reason = normalize(reason)
             pending[j] = (reason, part, gres)
             rows.append(
@@ -167,7 +168,7 @@ def queue_snapshot():
             limit=limit,
             cpus=int(cpus) if cpus.isdigit() else 0,
             vram=int(v[1]) if (v := re.search(r';LAB_VRAM=(\d+);', tag)) else 0,
-            auto=match[1] == '1',
+            auto=not cpu_job and match[1] == '1',
             key=match[2],
             perf=a.perf_key(acct, name, cpus, gres, match[2]),
             mps=int(m[1]),
@@ -488,12 +489,12 @@ def reconcile_history(root, now):
 
 
 def main():
-    now = int(time.time())
     live, pending, snapshot = queue_snapshot()
     state = read(ROOT / 'history.json')
     ram = {n: read(Path('/run/lab-private-ram') / (n + '.json')) for n in NODES}
     gpu = {n: read(Path('/run/lab-gpu-state') / (n + '.json')) for n in NODES}
     allocations = query_slurm_gres_allocations(timeout=3)
+    now = int(time.time())
     completed = {}
     tracked = {}
     index, offers, counts = update(state, live, now, ram, gpu, allocations, completed)

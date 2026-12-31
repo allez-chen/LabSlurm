@@ -391,8 +391,10 @@ unsigned lab_shared_count(job_record_t *job)
     return count>0 && count<=16 ? (unsigned)count : 0;
 }
 
-/* Keep the first decision, every change and a heartbeat within the queue
- * page's 90-second window. Evictions only cause additional log lines.
+/* Keep changes, but report each distinct rejection only once in a burst of
+ * same-second probes. A placement or new job instance ends the burst.
+ * Keep a heartbeat within the queue page's 90-second window.
+ * Evictions only cause additional log lines.
  * Allocation and retry events never pass through this cache. */
 #include <pthread.h>
 static bool lab_should_log(job_record_t *job, const char *node, int candidate,
@@ -402,7 +404,9 @@ static bool lab_should_log(job_record_t *job, const char *node, int candidate,
         uint64_t key, decision;
         time_t submitted, at;
         int candidate;
-        unsigned repeats;
+        unsigned repeats, count;
+        uint64_t recent[8];
+        int kinds[8];
     } entry_t;
     static entry_t cache[4096];
     static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
@@ -411,11 +415,25 @@ static bool lab_should_log(job_record_t *job, const char *node, int candidate,
     time_t submitted=job->details ? job->details->submit_time : 0;
     entry_t *e=&cache[key%4096];
     pthread_mutex_lock(&lock);
-    bool emit=e->key!=key || e->submitted!=submitted || e->decision!=decision ||
+    bool same=e->key==key && e->submitted==submitted;
+    bool burst=same && e->at==now && candidate<0 && e->candidate<0;
+    bool emit=!same || e->decision!=decision ||
               e->candidate!=candidate || now<e->at || now-e->at>=60;
+    if(emit && burst)
+        for(unsigned i=0;i<e->count;i++)
+            if(e->recent[i]==decision && e->kinds[i]==candidate) {
+                emit=false;
+                break;
+            }
     if(emit) {
-        *suppressed=(e->key==key && e->submitted==submitted) ? e->repeats : 0;
-        *e=(entry_t){key,decision,submitted,now,candidate,0};
+        *suppressed=same ? e->repeats : 0;
+        if(!burst)e->count=0;
+        if(candidate<0 && e->count<8) {
+            e->recent[e->count]=decision;
+            e->kinds[e->count++]=candidate;
+        }
+        e->key=key; e->submitted=submitted; e->decision=decision;
+        e->at=now; e->candidate=candidate; e->repeats=0;
     } else if(e->repeats<UINT32_MAX) e->repeats++;
     pthread_mutex_unlock(&lock);
     return emit;
@@ -755,6 +773,18 @@ static bool lab_ram_admit(job_record_t *job,const char *node,uint64_t allocated)
     if(!request || request==NO_VAL64 || (request & MEM_PER_CPU)) return false;
     uint64_t newer=allocated>base_mb ? allocated-base_mb : 0;
     return newer<=free_mb && request<=free_mb-newer;
+}
+
+/* Slurm skips GPU filtering when a job has no GRES. The same host RAM
+ * admission rules still apply to the broker's managed CPU-only requests. */
+static bool lab_cpu_admit(job_record_t *job,const char *node,uint64_t allocated)
+{
+    if(job->user_id!=@@DISPATCH_UID@@ || !job->comment ||
+       !strstr(job->comment,";LAB_CPU_ONLY=1;"))return true;
+    int mode=lab_mode();
+    if(mode<0){LAB_REJECT("policy_unavailable");return false;}
+    if(mode && !lab_ram_admit(job,node,allocated)){LAB_REJECT("ram_admission");return false;}
+    return true;
 }
 
 static bool lab_filter_inner(list_t *socks,job_record_t *job,const char *node,uint64_t allocated)

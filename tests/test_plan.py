@@ -101,6 +101,66 @@ class Submission(unittest.TestCase):
         c.enter_context(patch.object(plan, 'STATE', p))
         c.enter_context(patch.object(plan, 'HOME', p))
 
+    def test_cpu_only_submission_and_accounting_metadata(self):
+        import lab_hold, lab_slurm_gres, lab_elastic, lab_recovery
+        for opts in ([], ['--strict', A], ['-w', B, '--mem', '9G', '--cpus', '5'], ['--strict-mem']):
+            req = dry('source','--cpu-only',*opts)
+            self.assertEqual((req['gres'],req['gpus'],req['vram_gib']),('none',0,0))
+            self.assertFalse(req['use_mps'])
+            self.assertNotIn('placement',req)
+            self.assertEqual(req['cpu_auto'], '--cpus' not in opts)
+            with patch.object(stub, 'seal', return_value='authenticated') as seal:
+                code, submit = broker('source',req)
+                self.assertEqual(code,0)
+                payload = json.loads(seal.call_args.args[-1])
+            self.assertTrue(payload['cpu_only'])
+            self.assertEqual(payload['gpu_count'],0)
+            self.assertFalse(payload['exclusive_gpu'])
+            sb, script, *rest = submit.call_args.args
+            self.assertFalse(any(x.startswith('--gres') for x in sb))
+            self.assertNotIn('lab-placement',script)
+            self.assertTrue(any(x.startswith('--extra=cpu1-') for x in sb))
+            self.assertEqual(billing.dispatch_owner(' '.join(sb)),'test')
+            tag = sb[-1][len('--comment='):]
+            uid = lab_hold.DISPATCH
+            self.assertTrue(lab_slurm_gres.cpu_only(uid,'N/A',tag))
+            for invalid in (('12345','N/A',tag),(uid,'gres/shard:1',tag),(uid,'N/A',tag+'x')):
+                self.assertFalse(lab_slurm_gres.cpu_only(*invalid))
+            line = f'345|{uid}|gpua|4096M|2|u_test|2026-12-30T02:00:00|2026-12-30T01:00:00|N/A|R|{tag}'
+            with patch.object(lab_elastic,'cmd',return_value=line), patch.object(lab_elastic,'CUTOVER',1):
+                self.assertEqual('345' in lab_elastic.joblist(A), '--strict-mem' not in opts)
+            with patch.object(lab_recovery,'primary',side_effect=AssertionError), \
+                    patch.object(lab_recovery.subprocess,'run') as run:
+                lab_recovery.submit(sb,script,*rest)
+                run.assert_called_once_with(sb,input=script,text=True,capture_output=True)
+
+    def test_cpu_only_invalid_combinations(self):
+        for flag in (['--vram','12'],['--gpus','1'],['--compute','auto'],['--exclusive-gpu'],
+                     ['--type','C'],['--check-nccl'],['--prefer',B]):
+            with self.assertRaises(SystemExit):
+                dry('source','--cpu-only',*flag)
+        req = dry('source','--cpu-only')
+        for change in (dict(gres='gpu:1'),dict(gpus=1),dict(gpus=False),dict(cpu_only=1),
+                       dict(placement={}),dict(vram_gib=1),dict(use_mps=True),dict(check_nccl=True),
+                       dict(cmd=['env','/opt/lab-slurm/bin/lab-shared-mps','run']),
+                       dict(cpu_only=False),dict(cpus=256)):
+            code, submit = broker('source',dict(req,**change))
+            self.assertEqual(code,1,change)
+            submit.assert_not_called()
+
+    def test_cpu_only_requires_real_device_denial(self):
+        cli = load('source','lab-dispatch-exec.py')
+        import os
+        with tempfile.TemporaryDirectory() as tmp, patch.object(os,'geteuid',return_value=1111):
+            directory = P(tmp)
+            (directory/'nvidia0').touch()
+            env = dict(CUDA_VISIBLE_DEVICES='3', CUDA_MPS_PIPE_DIRECTORY='stale')
+            self.assertFalse(cli['cpu_isolated'](env,directory))
+            with patch.object(os,'open',side_effect=PermissionError):
+                self.assertFalse(cli['cpu_isolated'](dict(SLURM_JOB_GPUS='0'),directory))
+                self.assertTrue(cli['cpu_isolated'](env,directory))
+            self.assertEqual(env,dict(CUDA_VISIBLE_DEVICES='', NVIDIA_VISIBLE_DEVICES='void'))
+
     def test_modes(self):
         for b in units:
             for mode in (

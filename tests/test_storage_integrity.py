@@ -125,6 +125,36 @@ class Mounts(unittest.TestCase):
         self.assertEqual(changes['0:42']['WRITE_delta'], [0, 0, 5])
         reset = guard.nfs_counters(mounts, body.replace('333', '1'), first)
         self.assertNotIn('WRITE_delta', reset['0:42'])
+        replaced = guard.nfs_counters(mounts.replace('5 1 0:42','7 1 0:42'), body, first)
+        self.assertNotIn('WRITE_delta', replaced['0:42'])
+
+    def test_incidents_survive_clean_polls_missing_samples_and_reboot(self):
+        import lab_metrics as metrics
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / 'events.json'
+            def poll(ts, old, **deltas):
+                client = dict(soft=True,age=ts,WRITE=[105,0,51],COMMIT=[60,63,0],**deltas)
+                report = dict(node='gpua',timestamp=ts,nfs={'0:3':client})
+                guard.nfs_history(report, old, path)
+                return report
+            first = poll(2000,{})
+            self.assertFalse(path.exists())
+            t = poll(2030, first, COMMIT_delta=[0,12,0])
+            w = poll(2060, t, WRITE_delta=[0,0,2])
+            same = poll(2060, w, WRITE_delta=[0,0,2])
+            self.assertEqual(same['nfs_recent'],w['nfs_recent'])
+            after = poll(2090, {}, WRITE_delta=[0,0,0])
+            self.assertEqual(after['nfs_recent'],dict(WRITE=[0,2,2060], COMMIT=[12,0,2030]))
+            self.assertEqual(len(json.loads(path.read_text())['events']), 2)
+            with patch.object(metrics.time, 'time', return_value=2091):
+                text = metrics.render_metrics(dict(nodes=dict(gpua=dict(storage=after)),queue_error=True))
+            self.assertIn('slurm_lab_nfs_major_timeouts{node="gpua",operation="COMMIT"} 63', text)
+            self.assertIn('slurm_lab_nfs_timeouts_24h{node="gpua",operation="COMMIT"} 12', text)
+            self.assertIn('slurm_lab_nfs_errors_24h{node="gpua",operation="WRITE"} 2', text)
+            expired = poll(2030+86400, after)
+            self.assertEqual(expired['nfs_recent'], dict(WRITE=[0,2,2060],COMMIT=[0,0,0]))
+            self.assertEqual(metrics.nfs_recent(expired,2060+86400).get('WRITE'),None)
+            self.assertEqual(poll(2060+86400, expired)['nfs_recent']['WRITE'],[0,0,0])
 
     def test_automount_does_not_shadow_real_nfs_statistics(self):
         path = '/shared_pools/p_ada'
@@ -200,7 +230,7 @@ class Mounts(unittest.TestCase):
                     patch.object(guard, 'read_status', wraps=guard.read_status) as read, \
                     patch.object(guard, 'store', wraps=guard.store) as store, contextlib.redirect_stdout(io.StringIO()):
                 guard.apply(dict(node='example', timestamp=1200, disks=dict(system=disk)))
-                read.assert_called_once_with(status)
+                self.assertEqual([c.args[0] for c in read.call_args_list], [status, status.parent/'nfs-history.json'])
                 self.assertEqual(store.call_count, 1)
             self.assertEqual(json.loads(status.read_text())['disks']['system'], disk)
 
