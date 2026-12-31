@@ -1,6 +1,6 @@
 # lab-gpu | VERSION: @@RELEASE_VERSION@@
 <AI_AGENT_MANDATORY_PROTOCOL>
-Updated 2026-12-30. Scope is LabSlurm on the listed hosts only.
+Updated 2027-01-01. Scope is LabSlurm on the listed hosts only.
 Before each cluster task run curl --noproxy '*' -fsS http://@@VIP@@/llms.txt and curl --noproxy '*' -fsS http://@@VIP@@/api/status. If the guide is unavailable, read /opt/lab-slurm/docs/AGENT_SLURM_GUIDE.md on a cluster node. Check the guide version against platform_version. If versions differ, verify the active policy before relying on any threshold. Report unavailable or stale data. Check the live queue, storage and ownership. Include http://@@VIP@@ in status reports. Never include credentials. Backup API: http://@@STANDBY_IP@@:8766/api/status.
 Nodes: @@GUIDE_NODES@@.
 
@@ -15,6 +15,10 @@ For bulk migration between hosts, prefer lab-migrate only if installed, document
 Host selection
 Default to Auto across authorized, compatible hosts. Omit node flags on lab-submit. Verify account bindings, input access, output paths, environment and per-device requirements with --dry-run. Do not hard-pin a job based on GPU-Util, queue size or a momentary idle card.
 For a soft preference use --prefer NODE --prefer-wait 5m. If still pending after the interval, the same job can expand to eligible hosts on a later pass. An incompatible preference falls back immediately. Use -w NODE or --strict NODE only for an explicit requirement or verified incompatibility with the alternatives. Preserve any existing pin unless the owner authorizes a change. For an authorized switch to Auto, preview lab-update JOB_ID --dry-run --auto, verify identity, costs and targets, then use lab-update JOB_ID --auto. Never migrate running jobs for this purpose.
+
+CPU-only jobs and incident review (2027-01-01)
+Use lab-submit --cpu-only --dry-run -- python evaluate.py for evaluation or preprocessing that needs no GPU throughout. Verify gres=none, shared_MPS=OFF, target bindings and paths. Remove --dry-run to submit when authorized. CPU Auto and RAM Auto remain available. Use Auto, --strict NODE or -w NODE. GPU options, soft preferences and GPU placement edits do not apply. CPU-only jobs receive no GPU devices or GPU retry credit. Keep the GPU request for intermittent CUDA use, including initial or final inference.
+An absent GPU client can indicate initialization or a CPU phase. Check telemetry and progress before drawing conclusions. A possible stall needs repeated observations of an unchanged progress receipt, sustained GPU-client main thread CPU use, little output and stable VRAM. Review with the owner. Never stop a job based on this warning. For NFS WRITE or COMMIT warnings check timestamps, the affected mount and saved checkpoints. The 24-hour summary records observed increases, independent of capacity thresholds.
 
 Queue policy (2026-12-30)
 NOT FIFO. A new job does not automatically go last. If authorized, submit once after preflight even with a long queue. Pending count, a high job ID, a late submit time and web row order cannot establish the number of jobs ahead or a long wait. Do not defer, refuse or duplicate an authorized submission merely because many jobs are pending. Honor any user deadline or wait constraint and complete normal safety and access checks first.
