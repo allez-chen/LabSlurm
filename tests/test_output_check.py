@@ -290,6 +290,62 @@ class RuntimeSafetyTests(unittest.TestCase):
         self.assertEqual(prev['reason'], 'startup_io')
         self.assertNotEqual(idle.transition(prev, 210, ['a', 90], [1, 5, 0, False], [(90, [])])['reason'], 'startup_io')
 
+    def test_stall_is_per_client_and_requires_a_receipt(self):
+        import lab_idle as idle
+        import lab_notice_jobs as notices
+        key = ['gpua', 100, 121, '1093', 'u_alice', [1]]
+        points = [[110, 1, 30000]]
+        def sample(prev, ts, busy=90, progress=points, *, identity=key, mem=7986,
+                   client=444, main=1.0, writes=1, nfs=False):
+            metrics = [121, ts*1.06, ts*500, nfs, 0, [client, 5, ts*main], ts*writes, ts]
+            return idle.transition(prev, ts, identity, metrics, [(busy, [mem])], progress)
+
+        for busy in (0, 93):
+            row = {}
+            for t in range(500, 1400, 15):
+                row = sample(row, t, busy)
+                self.assertNotIn('1', idle.alerts({'1':row}, t))
+            row = sample(row, 1400, busy)
+            self.assertEqual(idle.alerts({'1':row}, 1401)['1']['reason'],'stall')
+            self.assertFalse(idle.badge(dict(id='1',state='R'),{'1':row}))
+            self.assertFalse(idle.alerts({'1':row}, 1446))
+            job = dict(j='1',uid='1093',acct='u_alice',node='gpua',start=100,sub=90,restart=0)
+            self.assertEqual(notices._activity(job,{'1':row})['group'], 'activity-stall')
+            for change in (dict(uid='1094'),dict(node='gpub'),dict(start=101),dict(acct='u_bob')):
+                self.assertIsNone(notices._activity(dict(job, **change),{'1':row}))
+            for change in (dict(mem=8051),dict(client=555),dict(main=0.4),dict(writes=3000),
+                           dict(nfs=True),dict(progress=None),dict(identity=['gpua', 201]),
+                           dict(progress=points+[[1410,2,30000]])):
+                self.assertNotIn('reason',sample(row,1415,**change))
+            self.assertNotIn('reason', sample(row, 1446))
+        row = {}
+        for t in range(500, 2500, 15):
+            row = sample(row,t,progress=[])
+        self.assertFalse(idle.alerts({'1':row},t))
+
+    def test_cpu_phase_and_identity_bound_progress(self):
+        import lab_idle as idle
+        from datetime import datetime
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            node = idle.NODES[0]
+            queue = {'12':(node,100,'1093','u_alice','')}
+            alloc = {(node,1):dict(user_jobs=[dict(id='12')])}
+            def read(ts, old, start=100):
+                sample = dict(ts=ts,valid=True,gpu={'1':[0,[]]},jobs={'12':[2,ts*2,0,False,0]})
+                (path/(node+'.json')).write_text(json.dumps(dict(items={'_idle_v1':sample})))
+                tracks = {'12':dict(node=node,start=start,points=[[130,1,30],[ts-1,4,30]])}
+                return idle.calculate(queue,alloc,old,ts,path,tracks)
+            row = read(1500, {})
+            row = read(1515,row)
+            self.assertTrue(row['12']['cpu_phase'])
+            self.assertNotIn('reason',row['12'])
+            self.assertEqual(read(1530,row,110)['12']['reason'],'start')
+            job = dict(id='12',state='R',node=node,started=datetime.fromtimestamp(100).isoformat())
+            with patch.object(idle,'read',return_value=row):
+                self.assertEqual(idle.missing_clients([job],1516),{'12':'cpu_phase'})
+                self.assertEqual(idle.missing_clients([job],1600),{'12':'no_client'})
+
     def test_local_cache_no_override(self):
         import lab_route as route
 

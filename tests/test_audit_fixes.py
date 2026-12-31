@@ -132,6 +132,9 @@ class AuditFixesTests(unittest.TestCase):
         item = events[0][-1]
         self.assertEqual((item['operation'], item['stage'], item['launch_class'], item['job']),
                          ('launch', 'input', 'access', '34'))
+        events = list(audit.parse([dict(row, MESSAGE=f'job=34 stage=route class={k}')
+                                   for k in ('endpoint','pool','private')]))
+        self.assertEqual([r[2]['launch_class'] for r in events], ['endpoint','pool'])
 
     def test_pool_discovery_shares_queue_only_before_migration(self):
         m = load_module('t_pool_queue', SRC / 'lab-pool-balancer.py')

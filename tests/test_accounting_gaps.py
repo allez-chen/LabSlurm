@@ -16,6 +16,40 @@ import lab_billing as b
 
 
 class Coverage(unittest.TestCase):
+    def test_cpu_only_cluster_still_bills_cpu_and_memory(self):
+        import lab_cpu, lab_hold, lab_vram_loan
+        tag = ('LAB_OWNER=demo;LAB_TARGET=auto;LAB_MODE=auto;LAB_CPU_ONLY=1;'
+               'LAB_MPS=0;LAB_AUTO=1;LAB_KEY='+'a'*32+';LAB_RAM=E2;')
+        n = 'gpua'
+        begin = '2026-12-30T12:00:00'
+        uid = lab_hold.DISPATCH
+        q = f'70|R|u_demo|q_demo|{n}|{b.PART[n]}|N/A|4|6G|{begin}|{uid}|{tag}|eval'
+        record = (f'70|{begin}|Unknown|RUNNING|cpu=4,mem=6G,billing=12|u_demo|q_demo|{n}|'
+                  f'60|{b.PART[n]}||{uid}|eval|sbatch --comment={tag}')
+        def calls(cmd, *args):
+            if cmd == 'sacct':
+                return record
+            if cmd == 'squeue':
+                return '' if 'PD' in args else q
+            return 'q_demo|1.0'
+        ctx = dict(_load_json_dict=lambda *_:{}, COLOC_LEDGER_RUN='',COLOC_LEDGER_SHARED='',
+                   _load_partition_billing_weights=lambda:{b.PART[n]:dict(cpu=3,mem=1,gpu=100,shard=12)},
+                   read_state_file=lambda *_:{})
+        with patch.object(b,'call',side_effect=calls), patch.object(b,'snapshot',side_effect=lambda:{
+                n:dict(total=4,active=True,spg=8,cpu=8,mem=25)}), \
+                patch.object(lab_vram_loan,'tokens',return_value={}), \
+                patch.object(lab_cpu,'read',return_value={}), patch.object(b.Path,'read_text',side_effect=OSError):
+            def sample():
+                return b.collect(ctx,b.epoch(begin)+60,{},{})[0]
+            data = sample()
+            self.assertFalse(data['missing'])
+            row = data['jobs']['70']
+            self.assertEqual((row['base'],row['pts'],row['share'],row['uuid']),(12,[0,12,6],1,''))
+            for q2 in (q.replace('N/A','gres/shard:1'),q.replace(tag,'')):
+                q = q2
+                with self.assertRaisesRegex(ValueError,'missing allocation map'):
+                    sample()
+
     def setUp(self):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)

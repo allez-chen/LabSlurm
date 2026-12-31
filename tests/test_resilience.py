@@ -17,6 +17,7 @@ import lab_storage_gate as gate
 import lab_xid_drain as xid
 import lab_log_cache as logs
 import lab_output as out
+import lab_launch_trace as trace
 
 NODE = xid.NODE
 NOW = 1900000000
@@ -93,15 +94,28 @@ class Health(unittest.TestCase):
                     patch.object(Path,'read_text',return_value=mounts) as proc, \
                     patch.object(os,'geteuid',return_value=1001), \
                     patch.object(gate,'unavailable',return_value=True) as check:
-                with self.assertRaises(gate.StorageUnavailable):
+                with self.assertRaises(gate.StorageUnavailable) as caught:
                     gate.verify_routes([base/'alias'/'next'],NODE)
+                self.assertEqual(trace.failure(caught.exception), 'storage')
                 check.assert_called_once_with({other}, cached=True)
                 with self.assertRaises(gate.StorageUnavailable):
                     gate.verify_routes([base/'alias'/'next'],NODE,fresh=True)
                 check.assert_called_with({other}, cached=False)
                 proc.return_value = ''
-                with self.assertRaises(gate.StorageUnavailable):
+                with self.assertRaises(gate.StorageUnavailable) as caught:
                     gate.resolved_hosts([pool/'out'], NODE)
+                self.assertEqual(trace.failure(caught.exception), 'mount')
+                proc.return_value = mounts.replace(gate.IP[other],gate.IP[NODE])
+                with self.assertRaises(gate.StorageUnavailable) as caught:
+                    gate.resolved_hosts([pool/'out'], NODE)
+                self.assertEqual(trace.failure(caught.exception), 'endpoint')
+                with patch.object(Path, 'lstat', side_effect=PermissionError(13, 'private')):
+                    with self.assertRaises(gate.StorageUnavailable) as caught:
+                        gate.resolved_hosts([pool/'out'], NODE)
+                self.assertEqual(trace.failure(caught.exception), 'access')
+                self.assertEqual(trace.failure(out.PoolUnavailable('private')), 'pool')
+                self.assertEqual(trace.failure(gate.StorageUnavailable('private', 'resolve')), 'resolve')
+                self.assertEqual(trace.failure(gate.StorageUnavailable('private', 'private')), 'error')
 
     def test_local_login_without_shared_home(self):
         cmd = [out.LAUNCH, '--local-first', '--', 'train']
@@ -119,6 +133,20 @@ class Health(unittest.TestCase):
             explicit = cmd[:2]+['--out-dir','/shared/users/local/results/demo']+cmd[2:]
             with self.assertRaises(gate.StorageUnavailable):
                 out.prepare(explicit,*args,routed=[],shared_home=False)
+
+    def test_specific_route_audit_with_running_socket_collector(self):
+        import lab_job_events as events
+        record = dict(node=NODE,start=101,end=103,elapsed=2)
+        for kind, text in trace.ROUTE_ERRORS.items():
+            with patch.dict(os.environ, SLURM_JOB_ID='125'), patch.object(trace.socket, 'socket') as create:
+                trace.mark('route', kind)
+                create.return_value.__enter__.return_value.sendto.assert_called_once_with(
+                    b'L 125 route reject', trace.SOCK)
+            rows = [(NODE,103,'launch:route:reject'), (NODE,103,'launch:route:'+kind)]
+            self.assertIn(text, events.launch_detail(record,rows)[2])
+            self.assertIsNone(events.launch_detail(record, [('other',103,'launch:route:'+kind)]))
+            self.assertIsNone(events.launch_detail(record, [(NODE,100,'launch:route:'+kind)]))
+            self.assertIsNone(events.launch_detail(record, [(NODE,103,'launch:exec:'+kind)]))
 
     def test_recycled_job_and_requeue(self):
         with tempfile.TemporaryDirectory() as work, patch.dict(os.environ,{}), \
