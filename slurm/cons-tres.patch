@@ -19,7 +19,14 @@
  
  typedef struct {
  	int action;
-@@ -644,6 +645,7 @@
+@@ -550 +551,5 @@
+-	if (job_ptr->gres_list_req) {
++	if (!test_only && !job_ptr->gres_list_req &&
++	    (!will_run || node_usage == select_node_usage) &&
++	    !lab_cpu_admit(job_ptr, node_ptr->name, node_usage[node_i].alloc_memory))
++		return NULL;
++	if (job_ptr->gres_list_req) {
+@@ -644,6 +649,7 @@
  			return NULL;
  		}
  
@@ -27,7 +34,7 @@
  		/* Favor nodes with more co-located GPUs */
  		node_ptr->sched_weight =
  			(node_ptr->sched_weight & 0xffffffffffffff00) |
-@@ -2646,7 +2648,7 @@
+@@ -2646,7 +2652,7 @@
  	list_for_each(job_list, _build_cr_job_list, &args);
  
  	/* Test with all preemptable jobs gone */
