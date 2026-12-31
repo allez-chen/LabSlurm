@@ -6,6 +6,7 @@ from collections import defaultdict, Counter
 from contextlib import closing
 import lab_billing_identity as billing_id
 import lab_hold
+from lab_slurm_gres import cpu_only
 from lab_wait_reason import RESOURCE_REASONS, normalize
 
 BASE = Path('/var/lib/lab-billing')
@@ -312,6 +313,7 @@ def collect(ctx, now, alloc, prev):
         key = (j, start_ts)
         history[key] = (start_ts, epoch(end), st, alloc_tres, a, q, n, part)
     current = {}
+    requires_gpu = False
     starts = {}
     cards = defaultdict(list)
     old = ctx['_load_json_dict']((ctx['COLOC_LEDGER_RUN'], ctx['COLOC_LEDGER_SHARED']))
@@ -339,7 +341,9 @@ def collect(ctx, now, alloc, prev):
             continue
         starts[j] = start_ts
         current[j] = (a, q, n, st, hold)
-    if current and not alloc:
+        if not cpu_only(uid, gres, tag):
+            requires_gpu = True
+    if requires_gpu and not alloc:
         raise ValueError('missing allocation map')
     for n, v in nodes.items():
         d = ctx['read_state_file'](n) or {}

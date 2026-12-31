@@ -443,6 +443,10 @@ def submit(sb, script, owner, account, nodes, parts):
     def run(args):
         return subprocess.run(args, input=script, text=True, capture_output=True)
 
+    # CPU-only submissions must neither claim a GPU retry nor consume a credit.
+    if any(arg.startswith('--comment=LAB_OWNER=') and ';LAB_CPU_ONLY=1;' in arg for arg in sb[-1:]):
+        return run(sb)
+
     owner = owner.lower()
     if (
         not primary()

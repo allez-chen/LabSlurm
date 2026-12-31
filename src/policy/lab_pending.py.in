@@ -257,6 +257,15 @@ def ranking_estimate(job, estimate, profiles, now):
     return eta + (delayed - eta + divisor - 1) // divisor, probs
 
 
+def _usable_probe(state, node, now):
+    # The producer uses fractional seconds and the reservation wire uses whole
+    # seconds. Apply the same bounded skew as the guard, to BOTH probe clocks.
+    return (lab_drain.placement_ready(state, node, now)
+            and state.get('probe_ok') is True and state.get('apps_query_ok') is True
+            and all(lab_drain.recent(state, node, now, 25, field)
+                    for field in ('timestamp', 'data_timestamp')))
+
+
 def card_inventory(now, live, devices, allocations, holds, disabled, profiles, unit, forecasts=None):
     """Estimate when each occupied share will return; never authorize dispatch."""
     retries = defaultdict(list)
@@ -267,16 +276,7 @@ def card_inventory(now, live, devices, allocations, holds, disabled, profiles, u
 
     cards = {}
     for node, state in devices.items():
-        if (
-            node in disabled
-            or not state.get('probe_ok')
-            or not state.get('apps_query_ok')
-            or not all(
-                type(state.get(k)) in (int, float) and 0 <= now - state[k] <= 25
-                for k in ('timestamp', 'data_timestamp')
-            )
-            or not lab_drain.placement_ready(state, node, now)
-        ):
+        if node in disabled or not _usable_probe(state, node, now):
             continue
         from lab_ram import gpu_holds
         try:
@@ -559,10 +559,7 @@ def whole_chances(now, jobs, accruing, previous, old, live, allocations, free,
     if not heads:
         return state
     for node, packet in devices.items():
-        if (node in disabled or node not in free or not packet.get('probe_ok')
-                or not packet.get('apps_query_ok') or not lab_drain.placement_ready(packet, node, now)
-                or not all(type(packet.get(k)) in (int, float) and 0 <= now-packet[k] <= 25
-                           for k in ('timestamp','data_timestamp'))):
+        if node in disabled or node not in free or not _usable_probe(packet, node, now):
             continue
         try:
             blocked = gpu_holds(node)

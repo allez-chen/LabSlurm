@@ -162,6 +162,8 @@ def learn(rows, now, owner_parser):
             continue
         if abs(finish - begin - int(duration)) > 5:
             continue
+        if ';LAB_CPU_ONLY=1;' in label:
+            continue
         mps = int(';LAB_MPS=1;' in label)
         key = f'{match[1]}.{node}.{mps}'
         aliases[key] = []
