@@ -25,6 +25,7 @@ MPS_UID = @@MPS_UID@@
 SCTL = "/opt/lab-slurm/25.11.9/bin/scontrol"
 LOG_CACHE_BIN = "/usr/libexec/lab-fast-logs/lab_log_cache.py"
 REPORT = Path("/run/lab-storage-guard/status.json")
+NFS_WINDOW = 24 * 3600
 REVIEW_STATUS = Path('/var/lib/lab-orphan-recovery/status.json')
 ORPHAN_GRACE_SECONDS = 2 * 3600
 _RE_JOB_CGROUP = re.compile(r"^job_([1-9][0-9]{0,8})$")
@@ -423,7 +424,7 @@ def nfs_counters(mountinfo, mountstats, previous):
         cols = lhs.split()
         fs, src, opts = rhs.split()[:3]
         if cols[4] in paths and fs in ('nfs', 'nfs4'):
-            devices[cols[4]] = (cols[2], fs, src, bool({'soft', 'softerr'} & set(opts.split(','))))
+            devices[cols[4]] = (cols[2], fs, src, bool({'soft', 'softerr'} & set(opts.split(','))), cols[0])
 
     # systemd automounts have an autofs record at the same path. Match the
     # protocol and export before choosing a representative for the filesystem.
@@ -436,7 +437,7 @@ def nfs_counters(mountinfo, mountstats, previous):
             if (len(parts) < 8 or parts[2:4] != ['mounted', 'on']
                     or parts[5:7] != ['with', 'fstype'] or parts[4] not in devices):
                 continue
-            _, fs, src, _ = devices[parts[4]]
+            _, fs, src, _, _ = devices[parts[4]]
             if parts[7] == fs and parts[1] == src:
                 current = candidates[parts[4]] = {}
         elif current is not None and parts:
@@ -449,13 +450,14 @@ def nfs_counters(mountinfo, mountstats, previous):
     # Preserve unknown devices so consumers cannot mistake missing data for zero.
     # Prefer a complete alias. Lexical order makes the choice stable across scans.
     result = {}
-    for path, (dev, _, _, soft) in sorted(devices.items()):
-        row = dict(candidates.get(path, {}), soft=soft, path=path)
+    for path, (dev, _, _, soft, mount_id) in sorted(devices.items()):
+        row = dict(candidates.get(path, {}), soft=soft, path=path, mount_id=mount_id)
         if dev not in result or len(row) > len(result[dev]):
             result[dev] = row
     for dev,row in result.items():
         old = previous.get(dev, {})
-        if (row['path'] != old.get('path') or 'age' not in old or 'age' not in row
+        if (row['path'] != old.get('path') or row['mount_id'] != old.get('mount_id')
+                or 'age' not in old or 'age' not in row
                 or row['age'] < old['age']):
             continue
         for op in ('WRITE','COMMIT'):
@@ -464,6 +466,46 @@ def nfs_counters(mountinfo, mountstats, previous):
                 if min(diff) >= 0:
                     row[op+'_delta'] = diff
     return result
+
+
+def nfs_history(report, last, path):
+    """Keep a local incident journal. Only per-operation totals go on the wire."""
+    now = int(report['timestamp'])
+    saved = read_status(path)
+    events = []
+    # Each record holds the deltas for one 30-second poll, across all mounts.
+    # Never replay cumulative counters, even after a reboot or a remount.
+    if saved.get('node') == report['node'] and isinstance(saved.get('events'), list):
+        for row in saved['events'][-4096:]:
+            if not (isinstance(row, list) and len(row) == 2 and type(row[0]) is int
+                    and now - NFS_WINDOW < row[0] <= now and isinstance(row[1], list)
+                    and 1 <= len(row[1]) <= 8):
+                continue
+            if all(isinstance(v, list) and len(v) == 4 and isinstance(v[0], str)
+                   and v[1] in ('WRITE', 'COMMIT')
+                   and all(type(x) is int and x >= 0 for x in v[2:]) and any(v[2:])
+                   for v in row[1]):
+                events.append(row)
+    changes = []
+    if (not events or events[-1][0] <= last.get('timestamp', 0)) and now > last.get('timestamp', 0):
+        for dev, client in report.get('nfs', {}).items():
+            for op in ('WRITE', 'COMMIT'):
+                diff = client.get(op + '_delta')
+                if diff and (diff[1] or diff[2]):
+                    changes.append([dev, op, diff[1], diff[2]])
+    if changes:
+        events.append([now, changes])
+    events = events[-4096:]
+    totals = {op: [0, 0, 0] for op in ('WRITE', 'COMMIT')}
+    for stamp, changes in events:
+        for dev, op, timeouts, errors in changes:
+            counts = totals[op]
+            counts[0] += timeouts
+            counts[1] += errors
+            counts[2] = max(stamp, counts[2])
+    report['nfs_recent'] = totals
+    if events != saved.get('events', []):
+        store(path, dict(node=report['node'], events=events), 0o640)
 
 
 def apply(report):
@@ -487,6 +529,13 @@ def apply(report):
                           'errors',delta[2],flush=True)
     except (OSError, ValueError, IndexError, AttributeError, KeyError, TypeError):
         print(node, 'NFS counters unavailable', flush=True)
+    # systemd supplies the persistent state directory. Keep a runtime
+    # fallback during a rolling unit upgrade and for standalone invocations.
+    directory = Path(os.environ.get('STATE_DIRECTORY') or REPORT.parent)
+    try:
+        nfs_history(report, last, directory / 'nfs-history.json')
+    except (OSError, ValueError, IndexError, AttributeError, KeyError, TypeError):
+        print(node, 'NFS history unavailable', flush=True)
     store(REPORT,report)
     for key, d in disks.items():
         if d["level"] != prev.get(key, {}).get("level"):
