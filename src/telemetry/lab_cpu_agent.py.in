@@ -410,12 +410,16 @@ def thread_generation(root, v1=V1):
 
 
 def retry_delay(last, reason, generation, now, operation):
-    repeated = (last.get('reason') == reason and last.get('generation') == generation
+    # A changing set of helper threads does not mean the application's
+    # affinity policy changed. This state is scoped to one job/start/cgroup.
+    sticky = operation in ('borrow', 'shared') and reason == 'affinity did not follow'
+    repeated = (last.get('reason') == reason and (sticky or last.get('generation') == generation)
                 and 0 <= now - last.get('ts', 0) <= 1800)
     count = min(5, last['count'] + 1) if repeated else 1
     # Never delay a return because an expansion failed.
     delay = min(900, 60 * 2**(count - 1)) if operation in ('borrow', 'shared') else 60
-    return dict(reason=reason, generation=generation, count=count, ts=now, after=now+delay)
+    return dict(reason=reason, generation=generation, count=count, ts=now, after=now+delay,
+                sticky=sticky)
 
 
 def change(root, ident, base, old, new, v1=V1):
@@ -656,8 +660,8 @@ class Agent:
         operation = 'expand' if why in ('borrow', 'shared') else why
         ident = (j, r['start'], r['inode'], operation)
         last = self.cool.get(ident, {})
-        if now < last.get('after', 0):
-            if now-last['ts'] < 60 or now-last.get('checked', 0) < WINDOW:
+        if last.get('ts', 0) <= now < last.get('after', 0):
+            if last.get('sticky') or now-last['ts'] < 60 or now-last.get('checked', 0) < WINDOW:
                 return False
             last['checked'] = now
             generation = thread_generation(groups[j])
