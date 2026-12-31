@@ -97,6 +97,10 @@ def unavailable(nodes, probe=True, *, cached=False):
 class StorageUnavailable(RuntimeError):
     """Transient storage faults must not fall through to a different log path."""
 
+    def __init__(self, message, kind='storage'):
+        super().__init__(message)
+        self.launch_error = kind
+
 
 def resolved_hosts(paths, local):
     """Run only after dropping credentials. Include the actual bind/NFS target."""
@@ -121,7 +125,7 @@ def resolved_hosts(paths, local):
                 actual.add(str(path.resolve(strict=True)))
                 break
         except (OSError, RuntimeError) as exc:
-            raise StorageUnavailable('cannot resolve storage path') from exc
+            raise StorageUnavailable('cannot resolve storage path', 'resolve') from exc
     mounts = {}
     for line in Path('/proc/self/mountinfo').read_text().splitlines():
         left, right = line.split(' - ', 1)
@@ -135,7 +139,7 @@ def resolved_hosts(paths, local):
         path = Path(name)
         root = next((r for r in ROOTS if name == r or name.startswith(r + '/')), None)
         if root and root not in mounts:
-            raise StorageUnavailable('required storage mount is absent')
+            raise StorageUnavailable('required storage mount is absent', 'mount')
         for base in (path, *path.parents):
             record = mounts.get(str(base))
             if not record:
@@ -145,12 +149,12 @@ def resolved_hosts(paths, local):
                 peer = peers.get(source.partition(':')[0])
                 if peer:
                     if root and peer != ROOTS[root]:
-                        raise StorageUnavailable('storage endpoint mismatch')
+                        raise StorageUnavailable('storage endpoint mismatch', 'endpoint')
                     targets.add(peer)
                 elif root:
-                    raise StorageUnavailable('unrecognized storage endpoint')
+                    raise StorageUnavailable('unrecognized storage endpoint', 'endpoint')
             elif root and (local != ROOTS[root] or fs not in ('ext4', 'xfs', 'btrfs')):
-                raise StorageUnavailable('unexpected storage mount')
+                raise StorageUnavailable('unexpected storage mount', 'mount')
             if root:
                 targets.add(ROOTS[root])
             break
