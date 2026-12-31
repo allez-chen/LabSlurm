@@ -9,6 +9,7 @@ sys.path.insert(0, '/opt/lab-slurm/bin')
 from lab_gpu_admit import blocked as legacy_blocked
 from lab_metrics import (
     split_gpu_procs,
+    nfs_recent,
     disk_signal, disk_tone, DISK_PRIORITY, DISK_TEXT,
     render_metrics,
     short_gpu_model,
@@ -20,7 +21,7 @@ from lab_metrics import (
     fmt_bytes,
     fmt_mtime_short,
 )
-from lab_slurm_gres import query_slurm_gres_allocations
+from lab_slurm_gres import query_slurm_gres_allocations, cpu_only
 import lab_billing_identity as billing_id
 import lab_hold
 import lab_profile
@@ -834,6 +835,7 @@ def _read_status():
                     "req_node": req_node,
                     "sched_mode": sched_mode,
                     "tres": parts[9],
+                    "cpu_only": cpu_only(uid_s, parts[9], comment),
                     "share_count": int(mg[1]) if ('shard:' in parts[9] and
                         (mg := re.search(r';LAB_GPUS=([1-9][0-9]?);',comment))) else 1,
                     "reason": parts[10],
@@ -851,6 +853,7 @@ def _read_status():
     now_check = time.time()
     import lab_cpu
 
+    phases = lab_idle.missing_clients(jobs, now_check)
     retry_state = je.gpu_retries(now_check)
     alloc_by_node = {}
     for (a_name, _a_idx), a_slot in alloc_map.items():
@@ -890,6 +893,8 @@ def _read_status():
                 }
                 for uj in slot.get("user_jobs", []):
                     if str(uj["id"]) not in existing_jids:
+                        phase = (phases.get(str(uj["id"]), 'starting')
+                                 if nd["telemetry_healthy"] and verified else 'unknown')
                         g.setdefault("slurm_pids", []).append(
                             {
                                 "pid": 0,
@@ -897,7 +902,10 @@ def _read_status():
                                 "type": "C",
                                 "job_id": str(uj["id"]),
                                 "mem_mib": 0.0,
-                                "proc": "slurm(启动中)",
+                                "phase": phase,
+                                "proc": {"unknown": "GPU 遥测或映射待核验", "starting": "等待 GPU 初始化",
+                                         "cpu_phase": "CPU 计算有进度，暂未检测到 GPU 客户端",
+                                         "no_client": "已分配，暂未检测到 GPU 客户端"}[phase],
                             }
                         )
             slot = slot or {}
@@ -953,7 +961,9 @@ def _read_status():
                 elif is_excl:
                     g_mode, g_par = "exclusive", False
                 elif not real_slr and starting_slr:
-                    g_mode, g_par = "starting", False
+                    modes = {p.get('phase', 'starting') for p in starting_slr}
+                    g_mode = next(m for m in ('unknown', 'no_client', 'starting', 'cpu_phase') if m in modes)
+                    g_par = False
                 elif mixed_modes:
                     g_mode = "mixed_mps"
                     g_par = bool(free_shards and not starting_slr and g.get("compute_default") is True)
@@ -1077,6 +1087,8 @@ def _read_status():
                 j["state"]
             ]
             sup_par = False
+        elif j.get("cpu_only"):
+            kind, sup_par = "cpu_only", False
         elif j.get("state") != "R":
             kind = "pending_excl" if job_is_excl else "pending_shard"
             sup_par = False
@@ -1084,7 +1096,8 @@ def _read_status():
             kind = "no_exclusive"
             sup_par = False
         elif not job_real_procs:
-            kind = "starting"
+            kind = (phases.get(jid, 'starting') if hit and g_mode not in ('stale', 'unknown')
+                    else 'unverified')
             sup_par = False
         elif g_mode == "mixed_mps":
             kind = "mixed_mps" if job_is_mps else "mixed_cuda"
@@ -1492,7 +1505,19 @@ def cluster_alerts(status=None):
     rows = []
     if status.get('queue_error'):
         rows.append('<div class="notice warn">暂时无法读取实时队列，不能据此判断作业已结束。</div>')
+    now = time.time()
     for node in NODES:
+        storage = (status.get('nodes', {}).get(node) or {}).get('storage')
+        incidents = [(op, t, e, at) for op, (t, e, at) in nfs_recent(storage, now).items() if at]
+        if incidents:
+            tone = 'err' if any(e for _, _, e, _ in incidents) else 'warn'
+            details = '，'.join(f'{op} 超时 {t} 次、错误 {e} 次' for op, t, e, _ in incidents)
+            minutes = max(0, int(now - max(r[3] for r in incidents)) // 60)
+            rows.append(
+                f'<div class="notice {tone}" role="alert"><strong>{html.escape(node)} · 近 24 小时有 NFS 写入异常</strong>'
+                f'<div class="notice-body">{details}，最近一次在 {minutes} 分钟前。'
+                '请核对这段时间写入的检查点和结果文件。</div></div>'
+            )
         sn = status.get('slurm_nodes', {}).get(node, {})
         state = str(sn.get('state', '')).lower()
         down = 'down' in state
@@ -1843,6 +1868,9 @@ def render_dashboard(st, selected_user="", sess=None, mine_mode=False):
                 par_cell = (
                     '<span class="chip err"><span class="dot err"></span>未开启 · 普通 CUDA</span>'
                 )
+            elif g_mode in ('cpu_phase', 'no_client'):
+                label = 'CPU 计算有进度' if g_mode == 'cpu_phase' else '未检测到 GPU 客户端'
+                par_cell = f'<span class="chip neutral">{label}</span><span class="td-sub">保留分配，暂不共卡</span>'
             elif g_mode == "starting":
                 par_cell = (
                     '<span class="chip neutral"><span class="dot neutral"></span>启动检测中</span>'
@@ -2188,6 +2216,12 @@ def render_jobs_page(st, selected_user="", sess=None, mine_mode=False):
             j_par_td = (
                 '<span class="chip violet"><span class="dot violet"></span>未开启 · 整卡独占</span>'
             )
+        elif jkind == 'cpu_only':
+            j_par_td = '<span class="chip neutral">纯 CPU · 不占 GPU</span>'
+        elif jkind in ('cpu_phase', 'no_client', 'unverified'):
+            label = {'cpu_phase':'CPU 计算有进度，暂无 GPU 客户端', 'no_client':'未检测到 GPU 客户端',
+                     'unverified':'GPU 遥测或映射待核验'}[jkind]
+            j_par_td = f'<span class="chip neutral">{label}</span><span class="td-sub">保留分配，暂不共卡</span>'
         elif jkind == "starting":
             j_par_td = (
                 '<span class="chip neutral"><span class="dot neutral"></span>启动中 · 待检测</span>'

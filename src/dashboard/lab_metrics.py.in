@@ -41,6 +41,31 @@ def nfs_sample_valid(disks, now):
     return True
 
 
+def nfs_recent(report, now):
+    """Validated 24-hour totals. Old nodes can only report the latest delta."""
+    result = {}
+    stamp = report.get('timestamp') if isinstance(report, dict) else None
+    if type(stamp) not in (float, int) or not -3 <= now - stamp <= 120:
+        return result
+    recent = report.get('nfs_recent')
+    for op in ('WRITE', 'COMMIT'):
+        if isinstance(recent, dict):
+            row = recent.get(op)
+            if (isinstance(row, list) and len(row) == 3 and all(type(x) is int and x >= 0 for x in row)
+                    and (row == [0, 0, 0] or (any(row[:2]) and 0 < row[2] <= stamp
+                                               and -3 <= now-row[2] < 86400))):
+                result[op] = row
+        elif isinstance(report.get('nfs'), dict):
+            for client in report['nfs'].values():
+                d = client.get(op + '_delta') if isinstance(client, dict) else None
+                if (isinstance(d, list) and len(d) == 3 and any(d[1:])
+                        and all(type(x) is int and x >= 0 for x in d)):
+                    row = result.setdefault(op, [0, 0, int(stamp)])
+                    row[0] += d[1]
+                    row[1] += d[2]
+    return result
+
+
 def render_metrics(st):
     lines = [
         "# HELP slurm_lab_gpu_total Total GPUs per node",
@@ -61,6 +86,10 @@ def render_metrics(st):
         ('gpu_sample_valid','Complete, recent GPU and PID inventory'),
         ('gpu_sample_age_seconds','Age of the effective GPU observation'),
         ('nfs_io_errors','Cumulative per-mount WRITE and COMMIT errors'),
+        ('nfs_major_timeouts','Cumulative per-mount WRITE and COMMIT major timeouts'),
+        ('nfs_timeouts_24h','Observed major timeouts in the last 24 hours'),
+        ('nfs_errors_24h','Observed errors in the last 24 hours'),
+        ('nfs_last_incident_seconds','Unix timestamp of the last observed incident in 24 hours'),
         ('nfs_soft_mounts','Distinct writable client filesystems using soft timeouts'),
         ('nfs_sample_valid','Fresh NFS counters are available'),
     ):
@@ -78,6 +107,11 @@ def render_metrics(st):
             for op in ('WRITE', 'COMMIT'):
                 total = sum(v[op][2] for v in clients)
                 lines.append(f'slurm_lab_nfs_io_errors{{node="{n}",operation="{op}"}} {total}')
+                total = sum(v[op][1] for v in clients)
+                lines.append(f'slurm_lab_nfs_major_timeouts{{node="{n}",operation="{op}"}} {total}')
+        for op, counts in nfs_recent(disks, now).items():
+            for metric, value in zip(('timeouts_24h', 'errors_24h', 'last_incident_seconds'), counts):
+                lines.append(f'slurm_lab_nfs_{metric}{{node="{n}",operation="{op}"}} {value}')
         gpus = nd.get('gpus') or []
         age_s = age(nd.get('data_timestamp', nd.get('timestamp')))
         generated = age(nd.get('timestamp'))

@@ -66,6 +66,8 @@ def concise(scope, csrf, rows):
             unit = '个任务' if not parts else '个'
             parts.append(f"{counts[status]} {unit}{label}")
     resources = []
+    if counts['activity-stall']:
+        resources.append(f"{counts['activity-stall']} 个任务疑似停滞，请复核进度")
     for prefix, name in [('gpu-', '显存'), ('ram-', '内存')]:
         total = len({x['job'] for x in tasks if x['group'].startswith(prefix)})
         if total:
